@@ -2577,9 +2577,16 @@ class Daemon:
         lead = self._leader_name(team)
         manager = team.manager_name()
         items = _work.load(team.paths)
-        if not items:
-            # Nothing to ask for: a team with no work has nothing for an idle seat to
-            # be given, so the nudge would be noise.
+        # The nudge names its own remedy: `work list --ready`, then `work assign`.
+        # That verb has an argument only when the ready queue is non-empty, so an
+        # empty ready queue makes the nudge noise. The guard used to test the whole
+        # team instead, so a team that had work but nothing READY was nudged every
+        # five minutes with a remedy that had no argument. The predicate below is
+        # the one `work list --ready` itself uses, so the guard and the command it
+        # points at cannot drift apart.
+        # (Charter ruling, 2026-11-07: no-op when work list --ready is empty.)
+        ready = [i for i in _work.sorted_items(items) if _work.is_ready(i, items)]
+        if not ready:
             return
         now = self.now_ms()
         for member in team.members():
@@ -2680,7 +2687,10 @@ class Daemon:
             return
         lines: List[str] = []
         if idle:
-            lines.append("- idle seats (they asked you for items to claim): {} "
+            # What this line carries is the idle seats and what each still holds.
+            # Nothing here measured a request, so it must not claim one: these
+            # seats are listed because they are idle, not because they asked.
+            lines.append("- idle seats (and what each still holds): {} "
                          "(give them work: work assign <W-ID> <member>)".format("; ".join(idle)))
         for item, why, action, _lane in mine:
             lines.append("- {} ({}): {} -> {}".format(item.id, item.status, why, action))

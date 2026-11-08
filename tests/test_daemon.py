@@ -2800,6 +2800,10 @@ class IdleAndSweepTests(unittest.TestCase):
                                  "at": "2026-10-31T00:01:00Z", "gen": 1})
         W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-1", "by": "alpha-worker",
                                  "at": "2026-10-31T00:05:00Z", "reason": "waiting on the plan seat"})
+        # The nudge is a no-op when the ready queue is empty (charter ruling,
+        # 2026-11-07), so the team needs something ready for the nudge to be
+        # about at all. W-2 is unowned and waits on nothing.
+        self.add_item(work_id="W-2")
         # the seat is idle in its pane
         self.d.agents["term_w1"]["agent_status"] = "idle"
         self.d._nudge_idle_agents_for_team(self.team())
@@ -2809,8 +2813,10 @@ class IdleAndSweepTests(unittest.TestCase):
         self.assertIn("ping", records[0]["text"])
 
     def test_an_idle_seat_with_nothing_asks_the_manager_for_items(self):
-        # The team has work; this seat holds none of it.
+        # The team has work; this seat holds none of it. There is also work READY
+        # to hand out, so asking for items is not asking for nothing.
         self.add_item(work_id="W-1", owner="alpha-reviewer")
+        self.add_item(work_id="W-2")
         self.d.agents["term_w1"]["agent_status"] = "idle"
         self.d._nudge_idle_agents_for_team(self.team())
         records = self.records("idle_agent", to="alpha-worker")
@@ -2819,12 +2825,56 @@ class IdleAndSweepTests(unittest.TestCase):
         self.assertIn("items to claim", records[0]["text"])
 
     def test_the_idle_manager_is_told_to_assign_the_ready_work(self):
+        # The manager is told to assign the READY work, so there has to be ready
+        # work: W-2 is unowned and waits on nothing.
         self.add_item(work_id="W-1", owner="alpha-worker")
+        self.add_item(work_id="W-2")
         self.d.agents["term_r1"]["agent_status"] = "idle"
         self.d._nudge_idle_agents_for_team(self.team())
         records = self.records("idle_agent", to="alpha-reviewer")
         self.assertEqual(len(records), 1)
         self.assertIn("work assign", records[0]["text"])
+
+    def test_an_empty_ready_queue_emits_no_idle_nudge(self):
+        # The nudge's remedy is `work list --ready` and then `work assign`. When
+        # that queue is empty the remedy has no argument, so the nudge is noise:
+        # the charter ruled it a no-op on 2026-11-07. Before the fix the guard
+        # tested the whole team instead of the queue, so this team -- which has
+        # work, but nothing ready -- was nudged every five minutes with a verb
+        # that had no argument.
+        from herdr_team import work as W
+
+        # W-2 is blocked, so it is not ready. W-1 is open and unowned but waits on
+        # W-2, so it is not ready either: the queue is empty even though the team
+        # has work, and even though one of the items has no owner.
+        self.add_item(work_id="W-2", owner="alpha-worker")
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-2", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:01:00Z", "gen": 1})
+        W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-2", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:05:00Z", "reason": "waiting on the plan seat"})
+        W.append(self.ts.team, {"op": W.OP_CREATE, "id": "W-1", "by": "human",
+                                 "at": "2026-10-31T00:06:00Z", "title": "Waiting work",
+                                 "deps": ["W-2"]})
+        # The fixture must really have an empty ready queue, or this test would
+        # pass for the wrong reason.
+        items = W.load(self.ts.team)
+        self.assertEqual([i.id for i in W.sorted_items(items) if W.is_ready(i, items)], [],
+                         "the fixture must have an empty ready queue")
+        # Both seats are idle; neither may be nudged.
+        self.d.agents["term_w1"]["agent_status"] = "idle"
+        self.d.agents["term_r1"]["agent_status"] = "idle"
+        self.d._nudge_idle_agents_for_team(self.team())
+        self.assertEqual(self.records("idle_agent"), [],
+                         "an empty ready queue must emit no idle nudge at all")
+
+    def test_the_sweep_does_not_claim_that_the_idle_seats_asked(self):
+        # The sweep line reports the idle seats and what each still holds. It
+        # never measured a request, so it must not say they asked for items.
+        self.add_item(work_id="W-1", owner=None)
+        self.d._nudge_manager_sweep_for_team(self.team())
+        text = "".join(r["text"] for r in self.records("manager_sweep"))
+        self.assertIn("idle seats", text)
+        self.assertNotIn("they asked", text)
 
     def test_a_working_seat_is_not_nudged(self):
         self.add_item(owner="alpha-worker")
@@ -2939,6 +2989,15 @@ class IdleAskedTests(unittest.TestCase):
                                  "at": "2026-10-31T00:00:00Z", "title": "Waiting work",
                                  "owner": "alpha-reviewer"})
 
+    def add_ready_work(self):
+        # The nudge is a no-op when the ready queue is empty (charter ruling,
+        # 2026-11-07), so the team needs something ready for the nudge to be
+        # about at all. W-2 is unowned and waits on nothing.
+        from herdr_team import work as W
+
+        W.append(self.ts.team, {"op": W.OP_CREATE, "id": "W-2", "by": "human",
+                                 "at": "2026-10-31T00:00:00Z", "title": "Unclaimed work"})
+
     def post_to_manager(self, text="any work for me?"):
         store.BoardStore(self.ts.team).append({
             "from": "alpha-worker", "from_kind": "claude", "from_terminal": "term_w1",
@@ -2948,6 +3007,7 @@ class IdleAskedTests(unittest.TestCase):
 
     def test_an_idle_seat_that_has_not_asked_is_told_to_ask(self):
         self.add_work()
+        self.add_ready_work()
         self.d._nudge_idle_agents_for_team(self.team())
         records = self.records("idle_agent")
         self.assertEqual(len(records), 1)
@@ -2956,6 +3016,7 @@ class IdleAskedTests(unittest.TestCase):
 
     def test_an_idle_seat_that_already_asked_is_not_asked_again(self):
         self.add_work()
+        self.add_ready_work()
         self.post_to_manager()
         self.d._nudge_idle_agents_for_team(self.team())
         self.assertEqual(self.records("idle_agent"), [], "it already asked; the sweep names it")
