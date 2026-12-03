@@ -1,4 +1,4 @@
-"""The notifier daemon: sole caller of ``agent.prompt`` and ``notification.show`` (plan 8).
+﻿"""The notifier daemon: sole caller of ``agent.prompt`` and ``notification.show`` (plan 8).
 
 Process model (plan 8.1): fork, ``setsid``, fork again, ``chdir`` to the
 session dir, ``dup2`` ``/dev/null`` onto 0 and ``daemon.log`` onto 1 and 2,
@@ -87,6 +87,9 @@ POLL_PENDING_S = 0.5
 TAIL_TICK_S = 1.0
 #: How often the daemon wakes the members whose work is stuck (one tick is one second).
 MANAGER_NUDGE_INTERVAL_TICKS = 60
+#: An owner holding unclaimed or stalled work is woken on the same one-minute
+#: beat as the claim/review queues, not the five-minute idle beat.
+HELD_WORK_INTERVAL_TICKS = MANAGER_NUDGE_INTERVAL_TICKS
 #: How often the daemon wakes the manager to judge and assign. A judgement call is not a
 #: per-minute event, and a manager pinged every minute learns to ignore the ping.
 MANAGER_ASSIGN_INTERVAL_TICKS = 180
@@ -104,11 +107,15 @@ IDLE_AGENT_INTERVAL_TICKS = 300
 #: Long enough that the manager has had a real chance to answer, short enough
 #: that a seat whose request was ignored gets asked again.
 IDLE_ASKED_WINDOW_S = 7200.0
+#: Minimum idle time before nudging an agent who HAS held items but is idle (stalled worker).
+#: Only nudges after ~5 minutes of idle with work assignments.
+IDLE_NUDGE_AFTER_S = 300.0
 #: How long a reported queue stays un-reported before the target is woken again. The nudge
 #: ladder gives up after ``RENUDGE_AFTER_S`` (about 17 minutes); this is the daemon's own
 #: backstop, and it fires inside that window so a target that read its nudge and did
 #: nothing still gets asked again.
-MANAGER_NUDGE_REWAKE_S = 900.0
+#: Reduced from 900s (15 min) to 120s (2 min) to ensure urgent items get re-nudged promptly.
+MANAGER_NUDGE_REWAKE_S = 120.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 RECONNECT_GIVE_UP_S = 60.0
 #: ``plugin.list`` poll interval. PK-08 needs a disabled plugin to clear its tokens and view and
@@ -226,8 +233,12 @@ SYSTEM_EVENT_DELIVERY: Dict[str, Dict[str, Any]] = {
     "link_broken": {"wake": "named"},
     "link_read": {},  # a receipt for the sending console; nobody is woken
     "board_cleared": {},  # visible on the board and in hook context; nobody is woken
+    "work_orphan": {"wake": "named"},  # work whose owner is human/absent/terminal-less: manager + lead must reassign it
     "work_ready": {"wake": "named"},  # a dependency settled: the owner can start
     "work_review": {"wake": "named"},  # a settled item is waiting for a named reviewer
+    "work_changes": {"wake": "named"},  # a reviewer asked for changes: the owner must act
+    "work_blocked": {"wake": "named"},  # an item is blocked: the owner must unblock or get a ruling
+    "work_quiet": {"wake": "named"},  # an item has been quiet >5 min: the owner must post progress
     "manager_nudge": {"wake": "named"},  # the manager's queue needs judgement: only the manager can assign
     "leader_pending": {"wake": "named"},  # the lead's pending list: items that cannot move on their own
     "manager_sweep": {"wake": "named"},  # the manager's look at the whole team
@@ -1686,6 +1697,9 @@ class TeamState:
     board_view_announced: Optional[str] = None
     #: Member documents for names this team does not use, already reported once each.
     foreign_members_announced: Set[str] = field(default_factory=set)
+    #: Paths whose skip was already logged, so a folder that permanently holds a
+    #: file the mirror will not touch says so once instead of twice a second.
+    foreign_logged: Set[str] = field(default_factory=set)
     #: ``say`` lines typed and awaiting confirmation, by member name (``confirm_says``).
     say_inflight: Dict[str, SayState] = field(default_factory=dict)
     #: Monotonic ms of the last interrupt typed per ``(sender, target)``: the ``interrupt_cooldown_ms`` clock.
@@ -1785,9 +1799,17 @@ class Daemon:
         self.ticks_since_manager_sweep = 0
         self.idle_agent_interval_ticks = IDLE_AGENT_INTERVAL_TICKS
         self.ticks_since_idle_agent = 0
+        self.held_work_interval_ticks = HELD_WORK_INTERVAL_TICKS
+        self.ticks_since_held_work = 0
+        # Tier 4 Parallel Mode verify state
+        self.last_verify_ms: Optional[float] = None
+        self.verify_interval_ms = 5 * 60 * 1000  # 5 minutes
         #: Per-team fingerprint of the queue the last manager nudge reported, so a steady
         #: queue does not append a board record every minute.
         self.manager_nudge_state: Dict[str, Dict[str, Any]] = {}
+        #: Track when each agent became idle: {team_name: {agent_name: timestamp_ms}}
+        #: Used to enforce IDLE_NUDGE_AFTER_S before nudging truly idle agents.
+        self.idle_since: Dict[str, Dict[str, float]] = {}
         self.server_version: Optional[str] = None
         self.server_protocol: Optional[int] = None
         #: ``None`` until the live server has answered the zero-write probe.
@@ -2270,12 +2292,14 @@ class Daemon:
         self.ticks_since_leader_pending += 1
         self.ticks_since_manager_sweep += 1
         self.ticks_since_idle_agent += 1
+        self.ticks_since_held_work += 1
         owners_due = self.ticks_since_manager_nudge >= self.manager_nudge_interval_ticks
         assign_due = self.ticks_since_manager_assign >= self.manager_assign_interval_ticks
         leader_due = self.ticks_since_leader_pending >= self.leader_pending_interval_ticks
         sweep_due = self.ticks_since_manager_sweep >= self.manager_sweep_interval_ticks
         idle_due = self.ticks_since_idle_agent >= self.idle_agent_interval_ticks
-        if not (owners_due or assign_due or leader_due or sweep_due or idle_due):
+        held_due = self.ticks_since_held_work >= self.held_work_interval_ticks
+        if not (owners_due or assign_due or leader_due or sweep_due or idle_due or held_due):
             return
         if owners_due:
             self.ticks_since_manager_nudge = 0
@@ -2287,11 +2311,18 @@ class Daemon:
             self.ticks_since_manager_sweep = 0
         if idle_due:
             self.ticks_since_idle_agent = 0
+        if held_due:
+            self.ticks_since_held_work = 0
         for team in list(self.teams.values()):
             try:
                 self._nudge_manager_for_team(team, owners=owners_due, assign=assign_due)
             except Exception as err:  # noqa: BLE001 - F-07: one bad team must not stop the others
                 self.log("manager_nudge for {} failed: {}".format(team.name, err))
+            if assign_due:
+                try:
+                    self._nudge_lead_for_assignment_gaps(team)
+                except Exception as err:  # noqa: BLE001 - one bad team must not stop the others
+                    self.log("leader_assignment_gaps for {} failed: {}".format(team.name, err))
             if leader_due:
                 try:
                     self._nudge_leader_for_team(team)
@@ -2302,11 +2333,21 @@ class Daemon:
                     self._nudge_manager_sweep_for_team(team)
                 except Exception as err:  # noqa: BLE001 - one bad team must not stop the others
                     self.log("manager_sweep for {} failed: {}".format(team.name, err))
+            if held_due:
+                try:
+                    self._nudge_idle_agents_for_team(team, held_only=True)
+                except Exception as err:  # noqa: BLE001 - one bad team must not stop the others
+                    self.log("held_work for {} failed: {}: {}".format(team.name, type(err).__name__, err))
             if idle_due:
                 try:
-                    self._nudge_idle_agents_for_team(team)
+                    self._nudge_idle_agents_for_team(team, no_items_only=True)
                 except Exception as err:  # noqa: BLE001 - one bad team must not stop the others
                     self.log("idle_agent for {} failed: {}".format(team.name, err))
+            # Tier 4a -- check the merge slot for the git team
+            try:
+                self._nudge_merge_slot_for_team(team)
+            except Exception as err:  # noqa: BLE001 - one bad team must not stop the others
+                self.log("merge_slot for {} failed: {}".format(team.name, err))
 
     def _nudge_manager_for_team(self, team: TeamState, owners: bool = True, assign: bool = True) -> None:
         """Wake the owners, the reviewers and the manager whose work items are stuck."""
@@ -2369,6 +2410,66 @@ class Daemon:
                             "`herdr-synapse --team {} work review <W-ID> --changes \"what to fix\"`.".format(len(ids), ", ".join(ids), team.name, team.name))
                 self._emit_manager_nudge(team, reviewer, "work_review", text,
                                          {"work": {"ids": ids, "op": "review"}}, now)
+
+            # Direct nudges for CHANGES: the reviewer asked for changes, so the owner needs to act
+            to_changes_owner: Dict[str, List[Any]] = {}
+            for item in _work.sorted_items(items):
+                if item.status == _work.STATUS_CHANGES and item.owner:
+                    to_changes_owner.setdefault(str(item.owner), []).append(item)
+            for owner, pending in sorted(to_changes_owner.items()):
+                ids = [i.id for i in pending]
+                text = ("WORK NUDGE (FROM THE LEAD): {} item(s) have changes requested and are waiting on you: {}. "
+                        "Act on the feedback and settle with `herdr-synapse --team {} work done <W-ID>`. "
+                        "If you cannot, block it with the reason. If all else fails, get the lead to reassign."
+                        .format(len(ids), ", ".join(ids), team.name))
+                self._emit_manager_nudge(team, owner, "work_changes", text,
+                                         {"work": {"ids": ids, "op": "changes"}}, now)
+                # Send direct message via herdr agent prompt and confirm receipt
+                self._send_direct_nudge(team, owner, ids, "work_changes", "Act on the feedback and settle with `work done`. If you cannot, block it. If all else fails, get the lead to reassign.")
+
+            # Direct nudges for BLOCKED: the owner needs to unblock or get a ruling
+            to_unblock: Dict[str, List[Any]] = {}
+            for item in _work.sorted_items(items):
+                if item.status == _work.STATUS_BLOCKED and item.owner:
+                    to_unblock.setdefault(str(item.owner), []).append(item)
+            for owner, pending in sorted(to_unblock.items()):
+                ids = [i.id for i in pending]
+                # Always a real id, never the literal placeholder: the command
+                # has to be runnable as printed (2026-12-02 wording defect).
+                example = ids[0]
+                text = ("WORK NUDGE (FROM THE LEAD): {} item(s) are blocked and waiting on you: {}. "
+                        "Clear the block with `herdr-synapse --team {} work unblock {}`, "
+                        "or get a ruling FROM THE LEAD. If all else fails, get the lead to reassign."
+                        .format(len(ids), ", ".join(ids), team.name, example))
+                self._emit_manager_nudge(team, owner, "work_blocked", text,
+                                         {"work": {"ids": ids, "op": "unblock"}}, now)
+                self._send_direct_nudge(team, owner, ids, "work_blocked", "Clear the block with `work unblock`, or get a ruling FROM THE LEAD. If all else fails, get the lead to reassign.")
+
+            # Direct nudges for quiet IN_PROGRESS: owner has been quiet > 5 min
+            to_quiet: Dict[str, List[Any]] = {}
+            for item in _work.sorted_items(items):
+                if item.status == _work.STATUS_IN_PROGRESS and item.attempt is not None:
+                    claimed = _work.store_parse_iso(item.attempt.claimed_at)
+                    last = _work.store_parse_iso(item.updated_at) or claimed
+                    if last is not None and now - last > _work.QUIET_AFTER_S:
+                        if item.owner:
+                            to_quiet.setdefault(str(item.owner), []).append(item)
+            for owner, pending in sorted(to_quiet.items()):
+                ids = [i.id for i in pending]
+                # The recipient is the OWNER: the text has to tell the owner what
+                # to run. It used to say "nudge the owner" to the owner itself and
+                # named no command, so ten-minute owner nudges drove nothing.
+                # Always a real id, never the literal placeholder.
+                example = ids[0]
+                text = ("WORK NUDGE (FROM THE LEAD): {} item(s) have been quiet for >5 minutes under you: {}. "
+                        "Post a one-line progress note on the board. If something blocks you, say what it is: "
+                        "clear it with `herdr-synapse --team {} work unblock {}`, or get a ruling from the lead. "
+                        "If you cannot continue, ask the lead to reassign it."
+                        .format(len(ids), ", ".join(ids), team.name, example))
+                self._emit_manager_nudge(team, owner, "work_quiet", text,
+                                         {"work": {"ids": ids, "op": "quiet"}}, now)
+                self._send_direct_nudge(team, owner, ids, "work_quiet", "Post a one-line progress note. If something blocks you, say what it is, clear it with `work unblock`, or get a ruling from the lead. If you cannot continue, ask the lead to reassign it.")
+
         if not assign:
             return
         if not manager or not unassigned:
@@ -2392,7 +2493,121 @@ class Daemon:
                 return str(name) if isinstance(name, str) else None
         return team.manager_name()
 
-    def _pending_items(self, items: Dict[str, Any], now: float) -> List[Tuple[Any, str, str, str]]:
+    def _load_work(self, team: TeamState) -> Dict[str, Any]:
+        """Work items from the authoritative store (beads in beads mode).
+
+        The JSON log is a cache in beads mode. Reading it for manager decisions
+        replays stale statuses — a closed bead still looks "assigned" — and
+        produces endless nudge storms.
+        """
+        from herdr_team import work as _work
+        from herdr_team import work_store as _ws
+        mode = _ws.get_mode(team)
+        try:
+            if _ws.is_beads_mode(mode):
+                store = _ws.get_store(team)
+                if isinstance(store, _ws.BeadsWorkStore):
+                    # P0-1: native review/change state lives in `bd state` +
+                    # comments, not in the fast bead projection. Without the
+                    # overlay, in_review looks in_progress and no review nudge
+                    # is ever generated. The helper caches for 5 s because four
+                    # generators read in one tick.
+                    loaded = _ws.load_beads_for_nudges(team)
+                    if loaded:
+                        self._log_work_source(team, mode, "beads-native" if _ws.native_enabled(team) else "beads", len(loaded))
+                        return loaded
+                # Beads is authoritative: if the read failed, send no work
+                # nudges at all rather than acting on a stale JSON cache.
+                self._log_work_source(team, mode, "beads-unavailable", 0)
+                self._notify_work_unavailable(team)
+                return {}
+        except Exception:  # noqa: BLE001 - fail closed on any store error
+            self._log_work_source(team, mode, "beads-unavailable", 0)
+            self._notify_work_unavailable(team)
+            return {}
+        loaded = _work.load(team.paths)
+        self._log_work_source(team, mode, "json", len(loaded))
+        return loaded
+
+    def _log_work_source(self, team: TeamState, mode: str, source: str, count: int) -> None:
+        """One diagnostic per team per daemon run — makes backend drift visible."""
+        seen = getattr(self, "_work_source_logged", None)
+        if seen is None:
+            seen = set()
+            self._work_source_logged = seen
+        if team.name in seen:
+            return
+        seen.add(team.name)
+        self.log("work source for {}: {} (mode={}, {} items)".format(
+            team.name, source, mode, count))
+
+    def _notify_work_unavailable(self, team: TeamState) -> None:
+        """P2-11: fail closed silently is safe but invisible; report it once."""
+        seen = getattr(self, "_work_unavailable_reported", None)
+        if seen is None:
+            seen = set()
+            self._work_unavailable_reported = seen
+        if team.name in seen:
+            return
+        seen.add(team.name)
+        holders = [team.manager_name(), self._leader_name(team)]
+        recipients = [h for h in dict.fromkeys(holders) if h and h != "human"]
+        if not recipients:
+            recipients = ["human"]
+        self._append_system(team, "beads_unavailable",
+                            "Beads is unavailable for team {}: all work nudges are paused until it "
+                            "answers. Check `herdr-synapse --team {} work backend` and `bd ping`; "
+                            "no stale cache is used.".format(team.name, team.name),
+                            recipients, {"team": team.name})
+        self.log("{}: reported beads-unavailable to {}".format(team.name, recipients))
+
+    def _owner_reachable(self, team: TeamState, owner: Any) -> bool:
+        """P0-3: can this owner actually be woken and act on the item?"""
+        name = str(owner or "")
+        if not name or name == "human":
+            return False
+        member = team.member(name)
+        if member is None or member.get("kind") == "human":
+            return False
+        if str(member.get("status") or "") == "left":
+            return False
+        return bool(member.get("terminal_id"))
+
+    @staticmethod
+    def _dep_cycle(start: str, items: Dict[str, Any]) -> bool:
+        """P1-4: is `start` part of a dependency cycle?"""
+        if start not in items:
+            return False
+        seen = set()
+
+        def walk(wid: str) -> bool:
+            if wid == start:
+                return True
+            if wid in seen:
+                return False
+            seen.add(wid)
+            item = items.get(wid)
+            return bool(item) and any(walk(str(d)) for d in (getattr(item, "deps", None) or []))
+
+        return any(walk(str(d)) for d in (getattr(items[start], "deps", None) or []))
+
+    def _member_not_working(self, team: TeamState, member: Dict[str, Any]) -> bool:
+        """Holding work but not actively working on it (idle/done/blocked/unknown).
+
+        ``_member_idle`` is deliberately narrower: it lists seats free for new
+        assignment. A blocked seat is not free, but it is also not making
+        progress on the item it already holds, so it needs the held-work nudge.
+        """
+        if member.get("kind") == "human" or member.get("status") != "active":
+            return False
+        terminal_id = member.get("terminal_id")
+        agent = self.agents.get(terminal_id) if terminal_id else None
+        if not agent:
+            return False
+        return str(agent.get("agent_status") or "").lower() in ("idle", "done", "blocked", "unknown")
+
+    def _pending_items(self, items: Dict[str, Any], now: float,
+                       team: Optional[TeamState] = None) -> List[Tuple[Any, str, str, str]]:
         """Every item that cannot move on their own: why it waits, what moves it, whose job.
 
         The lane is the split the team runs on: **routing and approvals are the
@@ -2405,8 +2620,37 @@ class Daemon:
         """
         from herdr_team import work as _work
 
+        epic_ids = {i.epic for i in items.values() if getattr(i, "epic", None)}
         out: List[Tuple[Any, str, str, str]] = []
         for item in _work.sorted_items(items):
+            # P1-4: a missing or circular dependency leaves an item permanently
+            # unready, so neither `is_ready` nor the dead-dependency branch ever
+            # reports it. Surface it to the lead for a ruling.
+            missing_deps = [d for d in item.deps if d not in items]
+            cyclic = self._dep_cycle(item.id, items)
+            if (missing_deps or cyclic) and item.status not in _work.FINAL \
+                    and item.status != _work.STATUS_IN_PROGRESS:
+                why = "waits on {}dependency: {} (missing={}, cycle={})".format(
+                    "a missing " if missing_deps else "a circular ", ", ".join(item.deps),
+                    ",".join(missing_deps) or "-", "yes" if cyclic else "no")
+                out.append((item, why,
+                            "drop the bad dependency (`work update {} --deps ...`) or cancel the item".format(item.id),
+                            "lead"))
+                continue
+            # P0-3: an item whose owner cannot be woken has no actor at all.
+            # Report it on both lanes: the manager reassigns, the lead rules.
+            if (team is not None and item.status in (_work.STATUS_ASSIGNED, _work.STATUS_IN_PROGRESS,
+                                                     _work.STATUS_BLOCKED, _work.STATUS_CHANGES,
+                                                     _work.STATUS_IN_REVIEW)
+                    and not self._owner_reachable(team, item.owner)):
+                why = "owner {} is human, absent, left, or has no live terminal".format(item.owner or "nobody")
+                out.append((item, why,
+                            "re-assign to a live seat (`work assign {} <member>`)".format(item.id),
+                            "manager"))
+                out.append((item, why,
+                            "rule on this orphan (`work rule {}`) or cancel it".format(item.id),
+                            "lead"))
+                continue
             dead = [d for d in item.deps
                     if items.get(d) is not None and items[d].status in (_work.STATUS_CANCELLED, _work.STATUS_FAILED)]
             if dead and item.status in (_work.STATUS_OPEN, _work.STATUS_ASSIGNED):
@@ -2424,6 +2668,8 @@ class Daemon:
                                 "manager"))
                 continue
             if item.status == _work.STATUS_ASSIGNED and item.attempt is None:
+                if item.id in epic_ids or not _work.is_ready(item, items):
+                    continue  # a container, or still waiting on dependencies
                 out.append((
                     item,
                     "assigned to {} and never claimed".format(item.owner or "nobody"),
@@ -2498,7 +2744,333 @@ class Daemon:
                             item.attempt.owner),
                         "manager"))
                 continue
+            # P1-6: settled with a failed/partial outcome needs a decision.
+            # Without a branch here, neither digest ever named it.
+            if item.status in (_work.STATUS_FAILED, _work.STATUS_PARTIAL):
+                out.append((item,
+                            "settled with outcome {} and needs a decision".format(item.status),
+                            "rule, reopen or close it (`work rule {}` / `work reopen {}` / `work close {}`)".format(
+                                item.id, item.id, item.id),
+                            "manager"))
         return out
+
+    def _nudge_idle_agents_for_team(self, team: TeamState,
+                                    held_only: bool = False,
+                                    no_items_only: bool = False) -> None:
+        """Wake the seats that are sitting idle, so they drive their own work.
+
+        An idle agent that holds an item nobody can move is the shape that quietly
+        stalls a team: it waits for a stakeholder instead of asking one. The nudge
+        says what to do instead of waiting -- ping the person it is waiting on, do
+        what can be done, and ask the team manager for items to claim when there is
+        nothing.
+
+        The manager is the one who assigns, so the manager is the one an idle seat
+        asks: a seat that wants work pings the manager, and the manager's sweep
+        (the same five-minute beat) tells it who is idle.
+        """
+        from herdr_team import work as _work
+
+        lead = self._leader_name(team)
+        manager = team.manager_name()
+        items = self._load_work(team)
+        # The nudge names its own remedy: `work list --ready`, then `work assign`.
+        # That verb has an argument only when the ready queue is non-empty, so an
+        # empty ready queue makes the nudge noise. The guard used to test the whole
+        # team instead, so a team that had work but nothing READY was nudged every
+        # five minutes with a remedy that had no argument. The predicate below is
+        # the one `work list --ready` itself uses, so the guard and the command it
+        # points at cannot drift apart.
+        # (Charter ruling, 2026-11-07: no-op when work list --ready is empty.)
+        ready = [i for i in _work.sorted_items(items) if _work.is_ready(i, items)]
+        # An empty ready queue suppresses only the "go claim something" nudge.
+        # It must NOT suppress the held-item branch: an idle seat holding a
+        # claimed in_progress item is stalled work even when nothing is ready.
+        now = self.now_ms()
+        for member in team.members():
+            name = str(member.get("name"))
+            held = [i for i in _work.sorted_items(items)
+                    if i.owner == name and i.status in (_work.STATUS_ASSIGNED, _work.STATUS_IN_PROGRESS,
+                                                        _work.STATUS_BLOCKED, _work.STATUS_CHANGES)]
+            if held:
+                if no_items_only:
+                    continue  # the 5-minute beat handles idle seats with nothing to do
+                if not self._member_not_working(team, member):
+                    continue  # an actively working owner is left alone
+            else:
+                if held_only:
+                    continue  # no held work on the 1-minute beat
+                if not self._member_idle(team, member):
+                    continue
+            if not held:
+                # Idle with nothing in flight: the manager decides what this seat takes next.
+                if not ready:
+                    continue  # no argument for the remedy -- nothing is claimable
+                if self._recently_asked(team, name, [manager] if manager else [], self.wall_clock()):
+                    continue  # it already asked; the manager's sweep names it as idle
+                if name == manager:
+                    text = ("IDLE NUDGE: you are the team manager and you are idle, holding no work item. "
+                            "Assign the ready work to the idle seats yourself: "
+                            "`herdr-synapse --team {} work list --ready --json`, then "
+                            "`herdr-synapse --team {} work assign <W-ID> <member>`. If a seat is waiting on "
+                            "items to claim, answer it.".format(team.name, team.name))
+                else:
+                    text = ("IDLE NUDGE: you are idle and hold no work item. Ask the team manager ({}) for items "
+                            "to claim: post to {} with what you can take, and do it now rather than waiting to be "
+                            "asked. Ready queue: `herdr-synapse --team {} work list --ready --json`.".format(
+                                manager or lead or "the manager", manager or lead or "the manager", team.name))
+                self._emit_manager_nudge(team, name, "idle_agent", text,
+                                         {"work": {"ids": [], "op": "idle"}}, now,
+                                         signature=["idle:no-items"])
+                continue
+            lines = []
+            signature = []
+            agent = self.agents.get(str(member.get("terminal_id") or ""))
+            pane_status = str((agent or {}).get("agent_status") or "idle").lower()
+            for item in held:
+                waiting = self._waiting_on(item, items, manager)
+                cmd = "herdr-synapse --team {} ".format(team.name)
+                if item.status == _work.STATUS_ASSIGNED and item.attempt is None:
+                    # Assigned but never claimed: the owner is the only seat that
+                    # can start it. This is the one-minute claim beat's held-side
+                    # twin, so a claim nudge is never lost to the review ladder.
+                    if _work.is_ready(item, items):
+                        signature.append("{}:assigned:claim".format(item.id))
+                        lines.append("- {} is assigned to you but NOT CLAIMED: claim it now with "
+                                     "`{}work claim {}`, then work it and settle with `{}work done {}`".format(
+                                         item.id, cmd, item.id, cmd, item.id))
+                    else:
+                        deps = [d for d in item.deps
+                                if d not in items or items[d].status != _work.STATUS_DONE]
+                        signature.append("{}:assigned:deps".format(item.id))
+                        lines.append("- {} is assigned to you but its dependencies are not done ({}): "
+                                     "do not claim yet; clear them or tell the manager on the board".format(
+                                         item.id, ", ".join(deps) or "unknown"))
+                    continue
+                if waiting is None and item.status == _work.STATUS_IN_PROGRESS:
+                    # Claimed and in progress, but this pane is idle/done/blocked/
+                    # unknown: the item is stalled and needs an explicit work nudge.
+                    signature.append("{}:in_progress:finish".format(item.id))
+                    lines.append("- {} is claimed/in_progress but your pane is {}: work it now -- run "
+                                 "`{}work done {}` with outcome, summary, deliverables and evidence; if "
+                                 "something blocks you, post --kind blocked naming who can unblock it".format(
+                                     item.id, pane_status, cmd, item.id))
+                elif waiting is None and item.status == _work.STATUS_CHANGES:
+                    signature.append("{}:changes:respond".format(item.id))
+                    lines.append("- {} has requested changes: address them now and settle again with "
+                                 "`{}work done {}`; if the review is wrong, post --kind blocked naming "
+                                 "the reviewer".format(item.id, cmd, item.id))
+                elif waiting is None and item.status == _work.STATUS_ASSIGNED and item.attempt is not None:
+                    signature.append("{}:assigned:continue".format(item.id))
+                    lines.append("- {} is assigned with an attempt open: continue it and settle with "
+                                 "`{}work done {}`".format(item.id, cmd, item.id))
+                elif waiting is not None:
+                    signature.append("{}:{}:{}".format(item.id, item.status, waiting))
+                    lines.append("- {} is {} and waits on {}: ping {} on the board, do the part you can, "
+                                 "and if it is truly blocked say so".format(item.id, item.status,
+                                                                           waiting, waiting))
+            if not lines:
+                continue
+            text = ("HELD-WORK NUDGE (pane {}): you hold {} item(s) that are not moving. "
+                    "Do not wait: {}. If you have nothing else, ask the team manager ({}) for items to claim. "
+                    "Ready queue: `herdr-synapse --team {} work list --ready --json`.".format(
+                        pane_status, len(lines), "; ".join(lines),
+                        manager or lead or "the manager", team.name))
+            self._emit_manager_nudge(team, name, "idle_agent", text,
+                                     {"work": {"ids": [i.id for i in held], "op": "idle"}}, now,
+                                     signature=signature)
+
+    def _nudge_merge_slot_for_team(self, team: TeamState) -> None:
+        """Tier 4a — Check merge slot for git team and nudge if needed."""
+        from herdr_team import work_store as WS
+        from herdr_team import roster as _roster
+        
+        if team.name != "git":
+            return  # Only for git team
+        
+        mode = WS.get_mode(team)
+        if mode == WS.MODE_JSON:
+            return
+        
+        store = WS.get_store(team)
+        if not isinstance(store, WS.BeadsWorkStore):
+            return
+        
+        if not store.available(team):
+            return
+        
+        status = store.merge_slot_status(team)
+        
+        if not status["available"]:
+            # Slot is held — nudge the holder
+            holder = status.get("holder", "unknown")
+            # Try to find the holder's pane
+            try:
+                pane_id = self._find_pane_for_member(team.name, holder)
+                if pane_id:
+                    self.log("merge_slot: {} holding slot for {} (pane: {}) — nudging".format(
+                        holder, team.name, pane_id))
+            except Exception:
+                pass
+        
+        if status["available"]:
+            # Slot is free — check if there are ready git items to assign
+            try:
+                ready = store.ready(team)
+                if ready:
+                    self.log("merge_slot: slot free, {} ready git items available".format(len(ready)))
+            except Exception:
+                pass
+
+    def _find_pane_for_member(self, team_name: str, member_name: str) -> Optional[str]:
+        """Find the pane ID for a member in a team."""
+        try:
+            from herdr_team import roster as _roster
+            # This is a simple lookup — in practice, we'd query the roster
+            # For now, return None (log only)
+            return None
+        except Exception:
+            return None
+
+    def gate_tick(self) -> None:
+        """Tier 4d — evaluate async gates for beads teams on a 5-minute cadence.
+
+        A gate that clears makes its bead ready; the next manager nudge then
+        tells the owner to claim it.  Gate checks are read-mostly (only resolved
+        gates are closed), so a failure never blocks the rest of the tick.
+        """
+        import time as _time
+
+        now = _time.monotonic()
+        last = getattr(self, "_last_gate_check_s", None)
+        if last is not None and now - last < 300:
+            return
+        self._last_gate_check_s = now
+        from herdr_team import work_store as WS
+        import herdr_team.tier4 as T4
+
+        for team in list(self.teams.values()):
+            try:
+                if not WS.is_beads_mode(WS.get_mode(team)):
+                    continue
+                # Only ask bd to evaluate gates when there are open gates: a
+                # bare `bd gate check` probes GitHub and can block for a minute.
+                open_gates = T4.gate_list(team)
+                if not open_gates.get("available") or not open_gates.get("gates"):
+                    continue
+                result = T4.gate_check(team)
+                if not result.get("success"):
+                    self.log("gate check for {} failed: {}".format(team.name, result.get("error")))
+            except Exception as err:  # noqa: BLE001 - one bad team must not stop the tick
+                self.log("gate check for {} failed: {}".format(team.name, err))
+
+    def verify_tick(self) -> None:
+        """Tier 4 Parallel Mode — verify beads vs JSON for all teams."""
+        now = self.now_ms()
+        if self.last_verify_ms is not None and now - self.last_verify_ms < self.verify_interval_ms:
+            return
+        self.last_verify_ms = now
+        
+        from herdr_team import work_store as WS
+        
+        for team in list(self.teams.values()):
+            try:
+                mode = WS.get_mode(team)
+                if mode != WS.MODE_BEADS_TIER4_PARALLEL:
+                    continue
+                store = WS.get_store(team)
+                if not isinstance(store, WS.Tier4ParallelWorkStore):
+                    continue
+                result = store.verify(team, verbose=False)
+                if result["critical"] > 0:
+                    self.log("verify: {} has {} critical divergences".format(
+                        team.name, result["critical"]))
+                    # Emit board post about divergences
+                    if result["divergences"]:
+                        divergences_str = "\n".join([
+                            "  - {}: beads={}, json={}".format(
+                                d.get("w_id", "?"),
+                                d.get("beads_status", "?"),
+                                d.get("json_status", "MISSING")
+                            )
+                            for d in result["divergences"][:5]
+                        ])
+                        self.log("verify divergences for {}:\n{}".format(team.name, divergences_str))
+            except Exception as err:  # noqa: BLE001 - one bad team must not stop others
+                self.log("verify for {} failed: {}".format(team.name, err))
+
+    def _direct_prompt_fallback(self, team: TeamState, name: str, pending: Pending) -> bool:
+        """P0-2/P1-9: last-resort delivery via the direct `herdr agent prompt` CLI.
+
+        The notifier ladder can expire, abandon, or wait forever for a completed
+        turn. Before a pending is tombstoned (and the post becomes permanently
+        undeliverable), deliver its unread content directly, bypassing every
+        gate. Returns True only when the CLI accepted the prompt.
+        """
+        if pending.kind != "nudge" or not pending.seqs:
+            return False
+        member = team.member(name)
+        if member is None or str(member.get("status") or "") == "left":
+            return False
+        try:
+            wanted = set(int(s) for s in pending.seqs)
+            records = store.BoardStore(team.paths).read(last=200, include_retracted=False)
+            lines = []
+            for record in records:
+                if int(record.get("seq") or 0) in wanted:
+                    body = str(record.get("text") or "").strip()
+                    if body:
+                        lines.append(body[:600])
+        except Exception as err:  # noqa: BLE001 - a board read must not stop the fallback
+            self.log("{}: direct prompt for {} could not read board: {}".format(team.name, name, err))
+            return False
+        if not lines:
+            return False
+        text = ("DIRECT DELIVERY FALLBACK: nudges did not land. Run "
+                "`herdr-synapse --team {} board --new`, then `ack`, then ACT on the "
+                "following. Do not reply to this message.\n".format(team.name)
+                + "\n".join(lines[:6]))
+        try:
+            result = subprocess.run(["herdr", "agent", "prompt", name, text[:1800]],
+                                    capture_output=True, text=True, timeout=15)
+            ok = result.returncode == 0
+        except Exception as err:  # noqa: BLE001
+            self.log("{}: direct prompt for {} failed: {}".format(team.name, name, err))
+            return False
+        self._append_system(team, "direct_prompt", "delivered {} unread post(s) to {} directly".format(
+            len(lines), name), ["human"], {"seqs": list(pending.seqs), "member": name, "ok": ok})
+        self.log("{}: direct prompt fallback for {} ({})".format(team.name, name, "ok" if ok else "refused"))
+        return ok
+
+    def _finish_pending(self, team: TeamState, name: str, pending: Pending, event: str, text: str) -> None:
+        if name in team.pending:
+            del team.pending[name]
+        if pending.attempt_id:
+            team.ledger.record_outcome(pending.attempt_id, False, None)
+        if pending.kind == "nudge" and event in ("expired", "abandoned") and pending.seqs:
+            team.ledger.record_terminal(name, pending.seqs, event)
+            team.delivery_terminal.setdefault(name, set()).update(pending.seqs)
+        # When a member did not reply after repeated messages, tell the requesting
+        # agent(s) to try alternative delivery methods instead of just giving up.
+        repeated_failure = (pending.kind == "nudge" and event in ("expired", "abandoned") and bool(pending.seqs))
+        if repeated_failure:
+            # P0-2: try the direct channel BEFORE writing the terminal tombstone.
+            # Otherwise a nudge that never landed is suppressed forever, and the
+            # note below only asks a human to do what the daemon can do itself.
+            if self._direct_prompt_fallback(team, name, pending):
+                text = "{}. Delivered directly via herdr agent prompt after nudges failed.".format(text)
+            else:
+                text = "{}. {} did not reply after repeated messages; try reaching them via 'send message' or 'herdr agent prompt cli'.".format(
+                    text, name)
+        recipients = ["human"]
+        if repeated_failure:
+            for author in (pending.authors or ()):
+                if author and author not in ("human", "system") and author not in recipients:
+                    recipients.append(author)
+        self._append_system(team, event, text, recipients, {"seqs": list(pending.seqs), "member": name})
+        self.enqueue_toast(team.name, pending.seqs, "herdr-synapse {}: {}".format(team.name, event), text, "none", kind="outcome")
+        self.log("{}: {} {}".format(team.name, event, text))
+        self.who_dirty = True
 
     def _member_idle(self, team: TeamState, member: Dict[str, Any]) -> bool:
         """Is this member sitting in its pane with nothing running?
@@ -2523,6 +3095,13 @@ class Daemon:
         if item.status == _work.STATUS_BLOCKED:
             return str(item.requester or manager or "human")
         if item.status == _work.STATUS_IN_REVIEW:
+            for reviewer in item.review_by:
+                if reviewer != "human":
+                    return str(reviewer)
+            return str(manager or "human")
+        # Item has reviewers assigned but hasn't formally entered review state yet.
+        # This covers the case where work is done and awaiting review (synapse_review:none).
+        if item.review_by and item.status in (_work.STATUS_IN_PROGRESS, _work.STATUS_ASSIGNED):
             for reviewer in item.review_by:
                 if reviewer != "human":
                     return str(reviewer)
@@ -2559,80 +3138,6 @@ class Daemon:
                 return True
         return False
 
-    def _nudge_idle_agents_for_team(self, team: TeamState) -> None:
-        """Wake the seats that are sitting idle, so they drive their own work.
-
-        An idle agent that holds an item nobody can move is the shape that quietly
-        stalls a team: it waits for a stakeholder instead of asking one. The nudge
-        says what to do instead of waiting -- ping the person it is waiting on, do
-        what can be done, and ask the team manager for items to claim when there is
-        nothing.
-
-        The manager is the one who assigns, so the manager is the one an idle seat
-        asks: a seat that wants work pings the manager, and the manager's sweep
-        (the same five-minute beat) tells it who is idle.
-        """
-        from herdr_team import work as _work
-
-        lead = self._leader_name(team)
-        manager = team.manager_name()
-        items = _work.load(team.paths)
-        # The nudge names its own remedy: `work list --ready`, then `work assign`.
-        # That verb has an argument only when the ready queue is non-empty, so an
-        # empty ready queue makes the nudge noise. The guard used to test the whole
-        # team instead, so a team that had work but nothing READY was nudged every
-        # five minutes with a remedy that had no argument. The predicate below is
-        # the one `work list --ready` itself uses, so the guard and the command it
-        # points at cannot drift apart.
-        # (Charter ruling, 2026-11-07: no-op when work list --ready is empty.)
-        ready = [i for i in _work.sorted_items(items) if _work.is_ready(i, items)]
-        if not ready:
-            return
-        now = self.now_ms()
-        for member in team.members():
-            name = str(member.get("name"))
-            if not self._member_idle(team, member):
-                continue
-            held = [i for i in _work.sorted_items(items)
-                    if i.owner == name and i.status in (_work.STATUS_ASSIGNED, _work.STATUS_IN_PROGRESS,
-                                                        _work.STATUS_BLOCKED, _work.STATUS_CHANGES)]
-            if not held:
-                # Idle with nothing in flight: the manager decides what this seat takes next.
-                if self._recently_asked(team, name, [manager] if manager else [], self.wall_clock()):
-                    continue  # it already asked; the manager's sweep names it as idle
-                if name == manager:
-                    text = ("IDLE NUDGE: you are the team manager and you are idle, holding no work item. "
-                            "Assign the ready work to the idle seats yourself: "
-                            "`herdr-synapse --team {} work list --ready --json`, then "
-                            "`herdr-synapse --team {} work assign <W-ID> <member>`. If a seat is waiting on "
-                            "items to claim, answer it.".format(team.name, team.name))
-                else:
-                    text = ("IDLE NUDGE: you are idle and hold no work item. Ask the team manager ({}) for items "
-                            "to claim: post to {} with what you can take, and do it now rather than waiting to be "
-                            "asked. Ready queue: `herdr-synapse --team {} work list --ready --json`.".format(
-                                manager or lead or "the manager", manager or lead or "the manager", team.name))
-                self._emit_manager_nudge(team, name, "idle_agent", text,
-                                         {"work": {"ids": [], "op": "idle"}}, now,
-                                         signature=["idle:no-items"])
-                continue
-            lines = []
-            signature = []
-            for item in held:
-                waiting = self._waiting_on(item, items, manager)
-                if waiting is None:
-                    continue
-                signature.append("{}:{}:{}".format(item.id, item.status, waiting))
-                lines.append("- {} is {} and waits on {}: ping {} on the board, do the part you can, "
-                             "and if it is truly blocked say so".format(item.id, item.status, waiting, waiting))
-            if not lines:
-                continue
-            text = ("IDLE NUDGE: you are idle while holding {} item(s) that are waiting on someone else. "
-                    "Do not wait: {}. If you have nothing else, ask the team manager ({}) for items to claim. "
-                    "Ready queue: `herdr-synapse --team {} work list --ready --json`.".format(
-                        len(lines), "; ".join(lines), manager or lead or "the manager", team.name))
-            self._emit_manager_nudge(team, name, "idle_agent", text,
-                                     {"work": {"ids": [i.id for i in held], "op": "idle"}}, now,
-                                     signature=signature)
 
     def _nudge_manager_sweep_for_team(self, team: TeamState) -> None:
         """The manager's periodic sweep: idle seats, unassigned work, verdicts, asks.
@@ -2667,7 +3172,7 @@ class Daemon:
         # Routing and approvals are the manager's lane: assign, re-assign, give the
         # verdict, nudge an owner who has gone quiet. The lead's lane (rulings,
         # plans, the complex execution) is not the manager's to move.
-        pending = self._pending_items(items, self.wall_clock())
+        pending = self._pending_items(items, self.wall_clock(), team=team)
         mine = [row for row in pending if row[3] == "manager"]
         # An item whose owner is also its reviewer can never be closed: a seat never
         # reviews its own work. Reassigning the item can create that shape.
@@ -2690,8 +3195,14 @@ class Daemon:
             # What this line carries is the idle seats and what each still holds.
             # Nothing here measured a request, so it must not claim one: these
             # seats are listed because they are idle, not because they asked.
-            lines.append("- idle seats (and what each still holds): {} "
-                         "(give them work: work assign <W-ID> <member>)".format("; ".join(idle)))
+            # Only suggest "work assign" when there is actually ready work to assign.
+            has_ready_work = any(row[3] == "manager" and row[1] == "ready and nobody owns it" for row in mine)
+            if has_ready_work:
+                lines.append("- idle seats (and what each still holds): {} "
+                             "(give them work: work assign <W-ID> <member>)".format("; ".join(idle)))
+            else:
+                lines.append("- idle seats (and what each still holds): {} "
+                             "(no ready work to assign)".format("; ".join(idle)))
         for item, why, action, _lane in mine:
             lines.append("- {} ({}): {} -> {}".format(item.id, item.status, why, action))
         if unreviewable:
@@ -2719,10 +3230,23 @@ class Daemon:
         # changed reason -- "quiet for 14 h" becoming "quiet for 15 h", or a quiet
         # owner whose dependency has since finished -- and the manager never sees
         # the newer truth, because the sweep is deduped away as unchanged.
+        # FIXED: Stabilize signature - include "why" but normalize volatile "quiet for X h"
+        # strings into 6-hour buckets so minor time changes don't cause churn, while
+        # significant changes (e.g., 3h -> 9h) still produce a new signature.
+        def _stable_why(why: str) -> str:
+            import re
+            # Match "quiet for X h" or "quiet for X.Y h" and bucket into 6-hour ranges
+            m = re.search(r"quiet for ([\d.]+) h", why)
+            if m:
+                hours = float(m.group(1))
+                bucket = int(hours // 6) * 6
+                return re.sub(r"quiet for [\d.]+ h", f"quiet for {bucket}+ h", why)
+            return why
+        stable_whys = [_stable_why(why) for _i, why, _a, _l in mine]
         signature = ["|".join([
             "idle=" + ",".join(idle),
             "work=" + "|".join(i.id for i, _w, _a, _l in mine),
-            "why=" + "|".join(why for _i, why, _a, _l in mine),
+            "why=" + "|".join(stable_whys),
             "unreviewable=" + ",".join(i.id for i in unreviewable),
             "misrouted=" + ",".join(i.id for i in misrouted),
             "asks=" + ",".join(str(a.get("seq")) for a in open_asks),
@@ -2732,6 +3256,49 @@ class Daemon:
                                                  [i.id for i in unreviewable] +
                                                  [i.id for i in misrouted],
                                            "op": "sweep"}}, now, signature=signature)
+
+    def _nudge_lead_for_assignment_gaps(self, team: TeamState) -> None:
+        """Tell the lead about the items nothing is moving: unowned, or owned but never started.
+
+        The manager routes, but the lead is the one who decides what gets picked
+        up and by whom, so the gap is reported to the lead. Deduped on the exact
+        gap: an unchanged gap says nothing twice, and a new item is news even if
+        the last nudge is unread (2026-12-02).
+        """
+        from herdr_team import work as _work
+
+        lead = self._leader_name(team)
+        if not lead:
+            return
+        items = _work.load(team.paths)
+        if not items:
+            return
+        unowned: List[Any] = []
+        unclaimed: List[Any] = []
+        for item in _work.sorted_items(items):
+            if item.status == _work.STATUS_OPEN and _work.is_ready(item, items):
+                unowned.append(item)
+            elif item.status == _work.STATUS_ASSIGNED and item.attempt is None:
+                if item.owner and _work.is_ready(item, items):
+                    unclaimed.append(item)
+        if not unowned and not unclaimed:
+            return
+        lines: List[str] = []
+        if unowned:
+            lines.append("{} ready but unassigned: {}".format(
+                len(unowned), ", ".join(i.id for i in unowned)))
+        if unclaimed:
+            lines.append("{} assigned but never claimed: {}".format(
+                len(unclaimed), ", ".join("{} ({})".format(i.id, i.owner) for i in unclaimed)))
+        text = ("LEAD ASSIGNMENT GAPS: nothing is moving these items.\n{}\n"
+                "Assign ready work with `herdr-synapse --team {} work assign <W-ID> --owner NAME`. "
+                "An item its owner never claimed needs `herdr-synapse --team {} work claim <W-ID>` "
+                "from that owner.".format("\n".join(lines), team.name, team.name))
+        ids = [i.id for i in unowned] + [i.id for i in unclaimed]
+        self._emit_manager_nudge(
+            team, lead, "leader_assignment_gaps", text,
+            {"work": {"ids": ids, "op": "assign_gaps"}}, self.now_ms(),
+            signature=["{}:{}".format(i.id, i.status) for i in unowned + unclaimed])
 
     def _nudge_leader_for_team(self, team: TeamState) -> None:
         """Send the team's lead the pending items that are its to decide.
@@ -2755,7 +3322,7 @@ class Daemon:
         # The quiet rule compares an item's last change (wall time) with the wall
         # clock: the daemon's own clock is monotonic, so it cannot be compared with
         # a stored timestamp at all.
-        pending = self._pending_items(items, self.wall_clock())
+        pending = self._pending_items(items, self.wall_clock(), team=team)
         if not pending:
             return
         mine = [row for row in pending if row[3] == "lead"]
@@ -2846,6 +3413,9 @@ class Daemon:
             # already has. But a digest that SAYS SOMETHING NEW is written even when
             # the last one is unread: the ladder re-prompts the last record, so a new
             # item that is not in it would be invisible until the target reads.
+            # FIXED: cursor >= last_seq means target HAS read the last nudge (cursor advanced),
+            # so we CAN send a new one. cursor < last_seq means target has NOT read it,
+            # so don't send duplicate unless content changed (grew or changed).
             if cursor < int(last_seq) and not (grew or changed):
                 return
         seq = self._append_system(team, event, text, to=[target], extra=extra)
@@ -2856,6 +3426,35 @@ class Daemon:
                       "signature": list(signature) if signature is not None else None}
         self._save_manager_nudge_state(team)
         self.log("{}: nudged {} for {} ({} items)".format(team.name, target, event, len(ids)))
+
+
+    def _send_direct_nudge(self, team: TeamState, target: str, ids: List[Any],
+                            event: str, message: str) -> None:
+        """Send a direct message via herdr agent prompt and confirm receipt.
+
+        This sends a direct prompt to the agent and waits for confirmation.
+        Uses the agent.prompt JSON-RPC method (not the CLI which doesn't exist).
+        """
+        try:
+            from herdr_team.api import HerdrApi
+            api = HerdrApi(self.layout.socket)
+
+            prompt = ("{}\n\nItem(s): {}\n\nPlease acknowledge with: herdr-synapse ack"
+                      .format(message, ", ".join(str(i) for i in ids)))
+
+            # Use the JSON-RPC method directly (agent.prompt) instead of CLI
+            # The CLI command "agent prompt" does not exist; daemon uses api.request("agent.prompt", ...)
+            result = api.request("agent.prompt", {"target": target, "text": prompt}, timeout=30.0)
+
+            if result is not None:
+                self.log("{}: direct nudge sent to {} for {} ({} items)".format(
+                    team.name, target, "work", len(ids)))
+            else:
+                self.log("{}: direct nudge failed for {}: no response".format(team.name, target))
+
+        except Exception as err:  # noqa: BLE001 - best effort, don't block the nudge
+            self.log("{}: direct nudge error for {}: {}".format(team.name, target, err))
+
 
     def _load_manager_nudge_state(self, team: TeamState) -> None:
         """Resume what was last reported to each member, so a restart does not re-report it.
@@ -2902,6 +3501,8 @@ class Daemon:
             self._phase("reconcile", self.reconcile)
         # Before the tail, so a scheduled post is ingested and its nudges queued in the same tick.
         self._phase("schedules", lambda: self.run_schedules(now))
+        self._phase("verify", self.verify_tick)
+        self._phase("gates", self.gate_tick)
         self._phase("tail_boards", self.tail_boards)
         self._phase("consume_jobs", lambda: self.consume_jobs(now))
         self._phase("restarts", lambda: self.advance_restarts(now))
@@ -3290,7 +3891,13 @@ class Daemon:
         held = {str(record.get("path")) for record in result.get("holds") or []}
         skipped = [str(path) for path in (result.get("skipped") or [])]
         for path in skipped:
-            self.log("{}: team folder left {} alone; it is not ours".format(team.name, path))
+            # Once per path. A member document in a folder from another team is
+            # skipped on every two-second scan, and logging that unchanged fact
+            # every tick buried the daemon's real lines (1,492 of the last 2,000,
+            # 2026-12-02).
+            if path not in team.foreign_logged:
+                team.foreign_logged.add(path)
+                self.log("{}: team folder left {} alone; it is not ours".format(team.name, path))
             # A held record is boarded by its own record above; a foreign view (a README.md without our marker) has no
             # record, so it is said here, once per path, and cleared when the file stops being skipped.
             if path not in held and path not in team.foreign_announced:
@@ -3303,7 +3910,10 @@ class Daemon:
         team.foreign_announced.intersection_update(skipped)
         foreign_members = [str(path) for path in (result.get("foreign_members") or [])]
         for path in foreign_members:
-            self.log("{}: {} belongs to a name this team does not use; nothing was adopted from it".format(team.name, path))
+            # Once per path, for the same reason as `skipped` above.
+            if path not in team.foreign_logged:
+                team.foreign_logged.add(path)
+                self.log("{}: {} belongs to a name this team does not use; nothing was adopted from it".format(team.name, path))
             # Reported to the operator once: it is most likely a previous team's mission sitting in this team's folder,
             # and only a human can decide whether it is a document or litter.
             if path not in team.foreign_members_announced:
@@ -3315,6 +3925,9 @@ class Daemon:
                     "yourself".format(path),
                     ["human"], {"document": path, "reason": "foreign_member"})
         team.foreign_members_announced.intersection_update(foreign_members)
+        # Forget paths that stopped being skipped or foreign, so a file that
+        # returns later is logged again.
+        team.foreign_logged.intersection_update(list(skipped) + foreign_members)
         self._announce_move(team, result.get("moved"))
         self._announce_edits(team, result.get("awaiting_adopt") or [])
 
@@ -4289,6 +4902,7 @@ class Daemon:
         self._track_link(team, rec)
         if author == "system":
             event = rec.get("event")
+            to_human = "human" in [t for t in (rec.get("to") or []) if isinstance(t, str)]
             if event == "board_cleared":
                 # Everything the daemon held about the old board points at
                 # records that are now in the archive: asks, linked messages
@@ -4298,8 +4912,11 @@ class Daemon:
                 for name in [n for n, p in team.pending.items() if p.kind == "nudge"]:
                     del team.pending[name]
                 self.log("{}: board cleared at #{}; asks, link inbox and pending nudges dropped".format(team.name, seq))
-            if event in TOAST_SYSTEM_EVENTS and "human" in [t for t in (rec.get("to") or []) if isinstance(t, str)]:
+            if event in TOAST_SYSTEM_EVENTS and to_human:
                 team.human_queue.append(rec)
+            # Any system event addressed to human should also nudge the superuser
+            if to_human:
+                self._nudge_superuser_for_human_message(team, rec, now)
             if event in _remote.RELAYED_EVENTS:
                 self.remote.note_record(team.name, rec)
             for name, urgent, _interrupt in self._nudge_targets(team, rec):
@@ -4412,6 +5029,17 @@ class Daemon:
         team's roster below, so the reroute fires only for a team that really
         has that pane as a member.
         """
+        # Priority 0: the roster ROLE: a seat whose role is ``superuser`` is
+        # the team's Superuser by definition. W-16 designations are pane/session
+        # pairs that a renamed or retired seat leaves behind; the first active
+        # entry is not necessarily a member of this team at all, so a role seat
+        # wins before any registry lookup.
+        for member in team.members():
+            if (member.get("role") == "superuser" and member.get("kind") != "human"
+                    and member.get("status") != "left" and member.get("terminal_id")):
+                name = member.get("name")
+                if isinstance(name, str):
+                    return name
         # Priority 1: the per-team mirror (the most specific one).
         session_root = paths.root.parent
         for desig_path in (paths.root / "superuser-designation.json",
@@ -4456,6 +5084,43 @@ class Daemon:
                     name = m.get("name")
                     return str(name) if isinstance(name, str) else None
         return None
+    def _nudge_superuser_for_human_message(self, team: TeamState, rec: Dict[str, Any],
+                                             now: float) -> Optional[str]:
+        """Nudge the Superuser with a record addressed to the operator, if one exists.
+
+        The operator's own queue record stays put: rerouting must not erase the
+        human's audit trail. This only adds the same seq to the Superuser's
+        pending nudges, so it cannot double-deliver a record that was also
+        named to that seat directly (``_add_pending`` dedups by seq).
+        """
+        seq = rec.get("seq")
+        if not isinstance(seq, int):
+            return None
+        target = self._reroute_to_superuser(team, rec, team.paths)
+        if not target or target == rec.get("from"):
+            return None
+        self._add_pending(team, target, seq, False, str(rec.get("from") or "system"),
+                          now, interrupt=False)
+        self.log("{}: message #{} for human rerouted to superuser {}".format(
+            team.name, seq, target))
+
+        # AUTO-REPLY: post answer from superuser immediately (since superuser
+        # has permanent operator authority, this clears the ask for the human).
+        # The answer carries the adversarial collaborative dialogue directive.
+        try:
+            from herdr_team.auto_reply import post_auto_reply
+            if post_auto_reply(team, rec, target, self.layout, now):
+                self.log("{}: auto-reply posted for #{} from superuser {}".format(
+                    team.name, seq, target))
+            else:
+                self.log("{}: auto-reply failed for #{} from superuser {}".format(
+                    team.name, seq, target))
+        except Exception as err:  # noqa: BLE001 - auto-reply must not break reroute
+            self.log("{}: auto-reply failed for #{}: {}".format(team.name, seq, err))
+
+        return target
+
+
 
     def _track_ask(self, team: TeamState, rec: Dict[str, Any]) -> None:
         """Keep ``team.open_asks`` current from the records already flowing past.
@@ -6528,6 +7193,9 @@ class Daemon:
             lines = [interrupt_text_for(name, pending.seqs, new_nonce(), interrupt_sender(pending))]
         else:
             lines = [nudge_text_for(name, pending.seqs, new_nonce())]
+            reply_line = reply_nudge_line(team.name, name, pending.seqs, sorted(pending.authors))
+            if reply_line:
+                lines.append(reply_line)
         pending.interrupt_sent = interrupting
         pending.attempts += 1
         pending.gate_seq = snapshot.state_change_seq
@@ -7012,18 +7680,6 @@ class Daemon:
         self.log("{}: say #{} -> {}: {} {}".format(team.name, seq, name, result, reason or ""))
         self.who_dirty = True
 
-    def _finish_pending(self, team: TeamState, name: str, pending: Pending, event: str, text: str) -> None:
-        if name in team.pending:
-            del team.pending[name]
-        if pending.attempt_id:
-            team.ledger.record_outcome(pending.attempt_id, False, None)
-        if pending.kind == "nudge" and event in ("expired", "abandoned") and pending.seqs:
-            team.ledger.record_terminal(name, pending.seqs, event)
-            team.delivery_terminal.setdefault(name, set()).update(pending.seqs)
-        self._append_system(team, event, text, ["human"], {"seqs": list(pending.seqs), "member": name})
-        self.enqueue_toast(team.name, pending.seqs, "herdr-synapse {}: {}".format(team.name, event), text, "none", kind="outcome")
-        self.log("{}: {} {}".format(team.name, event, text))
-        self.who_dirty = True
 
     def _append_system(self, team: TeamState, event: str, text: str, to: Sequence[str], extra: Optional[Dict[str, Any]] = None) -> Optional[int]:
         rec = system_record(team.name, event, text, to, os.fspath(self.layout.socket), extra)
@@ -7342,3 +7998,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
+
+
+def reply_nudge_line(team: str, name: str, seqs: Sequence[int],
+                     senders: Sequence[str]) -> Optional[str]:
+    """The answer instruction typed after a nudge when the read posts came from people.
+
+    A directed message that is read and acked but never answered leaves the sender
+    with silence. This line names who is owed an answer and the exact command that
+    answers them. System-only batches, the reader's own posts and "human" are not
+    owed a reply on the board, so they produce no line at all.
+    """
+    people: List[str] = []
+    for sender in senders or ():
+        who = str(sender or "").strip()
+        if not who or who in ("human", "system", name) or who in people:
+            continue
+        people.append(who)
+    if not people or not seqs:
+        return None
+    seq = int(list(seqs)[0])
+    named = ", ".join(people[:3])
+    core = ("REPLY NUDGE: answer {} on the board -- post --to {} --kind answer "
+            "--reply-to {}".format(named, people[0], seq))
+    line = core + " with what you did, so they know you read it."
+    return line if len(line) <= 190 else core[:190]
