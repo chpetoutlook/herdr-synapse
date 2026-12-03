@@ -7193,9 +7193,6 @@ class Daemon:
             lines = [interrupt_text_for(name, pending.seqs, new_nonce(), interrupt_sender(pending))]
         else:
             lines = [nudge_text_for(name, pending.seqs, new_nonce())]
-            reply_line = reply_nudge_line(team.name, name, pending.seqs, sorted(pending.authors))
-            if reply_line:
-                lines.append(reply_line)
         pending.interrupt_sent = interrupting
         pending.attempts += 1
         pending.gate_seq = snapshot.state_change_seq
