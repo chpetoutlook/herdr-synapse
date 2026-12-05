@@ -24,6 +24,7 @@ Who may do what:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1603,11 +1604,28 @@ def _sync(args: argparse.Namespace) -> int:
             return None, {}
         return None, {}
 
+    def _repair_terminal(team, doc, item, bead_status, author) -> bool:
+        """Record the terminal transition beads already holds (cache-side only).
+
+        See `work_store.append_repair_event`: the native write seam refuses a
+        transition it considers impossible, so a row whose bead closed between
+        rebuilds could not be settled by any verb and stayed a permanent
+        divergence (W-427, 2026-12-05). A terminal bead is authoritative.
+        """
+        from herdr_team import work_store as _WS
+        return _WS.append_repair_event(team, item, bead_status)
+
     if pull:
         # Pull bead status to herdr. `sync_pull` already batched its comparison
         # into one list; this reads the same statuses once more (instead of a
         # `bd show` per changed item) and hoists W.load out of the loop.
-        changed = store.sync_pull(team)
+        changed = store.sync_pull(team, adopt_missing=not dry)
+        adopted = list(getattr(store, "last_adopted", []) or [])
+        if adopted:
+            # A bead minted after the last rebuild is authoritative but had no
+            # cache row; adopt it now instead of waiting for the next rebuild.
+            results["pulled"].extend(adopted)
+            results["adopted"] = len(adopted)
         if changed:
             import json
             statuses = {} if dry else (store.bead_statuses(team) or {})
@@ -1636,6 +1654,16 @@ def _sync(args: argparse.Namespace) -> int:
                         continue
                 op, params = _bead_status_to_op(bead_status, item)
                 if op is None:
+                    # A bead that is already terminal is authoritative. Without
+                    # this, the divergence is unfixable by every verb and only a
+                    # rebuild cleared it (W-427, 2026-12-05).
+                    if bead_status in ("closed", "cancelled") and item.status not in W.FINAL:
+                        if _repair_terminal(team, doc, item, bead_status, author):
+                            results["pulled"].append(item_id)
+                            results["repaired"] = results.get("repaired", 0) + 1
+                        else:
+                            results["conflicts"].append({"id": item_id, "code": "repair_failed",
+                                                         "message": "cache repair could not append an event"})
                     continue
                 # Apply the operation; a single item's refusal must not abort
                 # the whole cache refresh (beads remains authoritative).
@@ -1652,6 +1680,16 @@ def _sync(args: argparse.Namespace) -> int:
                         continue
                     results["pulled"].append(item_id)
                 except HerdrTeamError as exc:
+                    # The native seam refuses a transition it considers
+                    # impossible. For a bead that is already terminal, the
+                    # refusal is the *cache* being stale, not the operation
+                    # being wrong, so repair the cache rather than record a
+                    # conflict that no verb can act on.
+                    if bead_status in ("closed", "cancelled") and _repair_terminal(
+                            team, doc, item, bead_status, author):
+                        results["pulled"].append(item_id)
+                        results["repaired"] = results.get("repaired", 0) + 1
+                        continue
                     results["conflicts"].append({"id": item_id, "code": exc.code,
                                                  "message": exc.message})
 
@@ -1659,6 +1697,16 @@ def _sync(args: argparse.Namespace) -> int:
         text = "DRY RUN: would push {} items, pull {} items".format(len(results["pushed"]), len(results["pulled"]))
     else:
         text = "sync complete: pushed {} items, pulled {} items".format(len(results["pushed"]), len(results["pulled"]))
+        if results.get("repaired"):
+            text += " ({} repaired from beads)".format(results["repaired"])
+        if results.get("adopted"):
+            text += " ({} adopted from beads)".format(results["adopted"])
+    # A refusal was previously invisible: `pulled 0` and exit 0 whether the pull
+    # did nothing or every attempt was rejected. Say it in the text the operator
+    # reads, not only under --json.
+    if results["conflicts"]:
+        text += "; {} conflict{} (details with --json)".format(
+            len(results["conflicts"]), "" if len(results["conflicts"]) == 1 else "s")
 
     return emit(args, {"team": team_name, "results": results}, text)
 
@@ -1829,11 +1877,19 @@ def _verify(args: argparse.Namespace) -> int:
     residue = result.get("residue") or {}
     residue_note = ""
     if args.verbose or residue.get("issues"):
-        residue_note = "\n  residue: {} issue(s) — gates={}, tracker={}, unlabelled={}, probes={}".format(
+        residue_note = "\n  residue: {} issue(s) — gates={}, tracker={}, unlabelled={}, probes={}, duplicate-wids={}".format(
             residue.get("issues", 0), len(residue.get("open_gates") or []),
             len(residue.get("stale_tracker_maps") or []),
             len(residue.get("unlabelled_work_beads") or []),
-            len(residue.get("open_probe_beads") or []))
+            len(residue.get("open_probe_beads") or []),
+            len(residue.get("duplicate_work_ids") or []))
+        for dup in (residue.get("duplicate_work_ids") or [])[:3]:
+            beads = dup.get("beads") or []
+            shown = ", ".join(beads[:4]) + (" +{}".format(len(beads) - 4) if len(beads) > 4 else "")
+            residue_note += (
+                "\n  duplicate work id {} carries {} beads ({}) — each child needs "
+                "its own work id (mint with `work add --epic`, never `bd create "
+                "--parent`)".format(dup.get("work_id"), dup.get("count", len(beads)), shown))
 
     text = (
         "Verification for {}: total={}, divergent={}, critical={}, warning={}".format(

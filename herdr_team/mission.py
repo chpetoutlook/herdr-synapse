@@ -28,6 +28,7 @@ from herdr_team import asks as _asks
 from herdr_team import facts as _facts
 from herdr_team import store
 from herdr_team import work as _work
+from herdr_team import work_store as _ws
 from herdr_team.errors import HerdrTeamError
 
 LANES = ("needs_you", "blocked", "working", "done", "idle")
@@ -69,7 +70,7 @@ def gather(layout: Any, team_filter: Optional[str] = None, now: Optional[float] 
         members = [m for m in doc.get("members") or [] if isinstance(m, dict) and m.get("kind") != "human" and m.get("status") != "left"]
         manager = next((str(m.get("name")) for m in members if m.get("manager")), None)
         live = _live_members(who, team_name)
-        items = _safe(lambda: _work.load(team), {})
+        items = _safe(lambda: _ws.load_for_display(team), {})
         state = _safe(lambda: _facts.load(team), None)
 
         # asks: the notifier opens a popup for these; they stay here until answered

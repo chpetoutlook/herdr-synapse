@@ -161,7 +161,9 @@ class ReconcileDetectedTests(unittest.TestCase):
         self.assertEqual(self.calls("agent.rename"), [])  # live name already matches
         stamps = self.calls("pane.report_metadata")
         self.assertEqual(stamps[0]["tokens"], identity_tokens("alpha", "reviewer"))
-        self.assertEqual(self.calls("pane.rename")[0]["label"], "team:alpha/reviewer")
+        # Labels are opt-in per team (config.pane_labels), exactly like
+        # agent names: absent must send no pane.rename during a reconcile.
+        self.assertEqual(self.calls("pane.rename"), [])
         record = store.read_json(self.ts.session.pane_record("term_r1"))
         self.assertEqual(record, {"team": "alpha", "name": "alpha-reviewer", "gen": 2})
         revision = store.read_json(self.ts.team.team_json)["revision"]
@@ -169,6 +171,17 @@ class ReconcileDetectedTests(unittest.TestCase):
         code, out = run_event(self.ts, self.api)
         self.assertEqual(out["changes"], [])
         self.assertEqual(store.read_json(self.ts.team.team_json)["revision"], revision)
+
+    def test_a_team_that_opts_in_still_labels_its_panes(self):
+        """``config.pane_labels: true`` is the only way a reconcile writes a label."""
+        doc = store.read_json(self.ts.team.team_json)
+        doc["config"] = {"pane_labels": True}
+        doc["members"][0]["status"] = "missing"
+        store.write_json(self.ts.team.team_json, doc)
+        code, out = run_event(self.ts, self.api)
+        self.assertEqual(code, 0)
+        labels = [p for p in self.calls("pane.rename") if p.get("label")]
+        self.assertEqual([p["label"] for p in labels], ["team:alpha/reviewer"])
 
     def test_a_lost_name_is_not_pushed_back_onto_the_agent(self):
         """SYNAPSE-ISSUE-20261204-04: the operator's name is never overwritten by the roster's."""

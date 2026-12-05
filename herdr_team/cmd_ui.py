@@ -165,7 +165,7 @@ def is_console_label(value: Any) -> bool:
 
 
 def _team_pane_labels(session: Any, team: Optional[str]) -> bool:
-    """The team's ``config.pane_labels``, read from disk; a missing team reads as on.
+    """The team's ``config.pane_labels``, read from disk; a missing team reads as off.
 
     ``label_console_pane`` writes a pane label, so it must obey the same switch
     every other label writer does. Reading the roster here (not caching it) lets a
@@ -182,17 +182,35 @@ def _team_pane_labels(session: Any, team: Optional[str]) -> bool:
     try:
         return _roster.load_team(paths.team(team)).pane_labels
     except (HerdrTeamError, OSError):
-        return True
+        return False
 
 
 def label_console_pane(api: Any, pane_id: Any, team: Optional[str], *, when: bool = True) -> None:
     """Name the pane after its team. ``plugin.pane.open`` takes no title, so this
     is a follow-up ``pane.rename``; best effort, never fatal.
 
-    ``when=False`` is the team's ``config.pane_labels: false``: the operator's
-    panes keep the names they gave them, including this one.
+    ``when=False`` is the team's ``config.pane_labels``: the operator's panes
+    keep the names they gave them, including this one.
+
+    A pane the operator already named is never renamed, even on a team that
+    opted in (``may_overwrite_label``): the console is opened *into* a pane whose
+    label the operator may have set, and ``layer``/``split`` targets routinely
+    are agent panes they named by hand.
     """
     if not team or not isinstance(pane_id, str) or not pane_id or not when:
+        return
+    from herdr_team.roster import may_overwrite_label
+
+    try:
+        panes = (api.request("pane.list", {}) or {}).get("panes") or []
+        current = next(
+            (p.get("label") for p in panes
+             if isinstance(p, dict) and p.get("pane_id") == pane_id),
+            None,
+        )
+    except (HerdrTeamError, OSError):
+        return
+    if not may_overwrite_label(current):
         return
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": console_label(team)})

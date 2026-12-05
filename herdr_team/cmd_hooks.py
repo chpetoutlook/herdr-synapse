@@ -745,9 +745,10 @@ def work_lines(team: paths.TeamPaths, name: str, generation: Any = None) -> List
     operator, so every line is escaped like any other agent-written text.
     """
     from herdr_team import work as _work
+    from herdr_team import work_store as _ws
 
     try:
-        items = _work.load(team)
+        items = _ws.load_for_display(team)
     except Exception:  # noqa: BLE001 - the session brief must never fail on a bad work line
         return []
     view = _work.member_view(items, name)

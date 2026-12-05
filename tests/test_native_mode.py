@@ -407,6 +407,62 @@ class BatchReadTests(unittest.TestCase):
         self.assertEqual(items["W-1"].status, W.STATUS_IN_PROGRESS)
         self.assertEqual([(a.n, a.owner) for a in items["W-1"].attempts], [(1, "git-head")])
 
+    def test_a_failed_settle_is_not_hidden_by_the_closed_bead(self):
+        """A failed attempt closes the bead; `work list` must still say failed.
+
+        The fast projection maps every closed bead to ``done`` and the native
+        overlay only replaced active rows, so a failed item disappeared from
+        `work list` (and from the daemon's and supervisor's view) and its
+        adjudication never ran. Found by the S2-7 rehearsal, 2026-12-05.
+        """
+        rows = [
+            self._bead("W-1", "bd-1", status="closed", comments=[
+                {"author": "git-head", "created_at": "2026-12-05T06:00:00Z",
+                 "text": "CLAIM: owner=git-head n=1 gen=1 at=2026-12-05T06:00:00Z"},
+                {"author": "git-head", "created_at": "2026-12-05T06:10:00Z",
+                 "text": "ATTEMPT #1: owner=git-head gen=1 claimed=2026-12-05T06:00:00Z "
+                         "settled=2026-12-05T06:10:00Z outcome=failed summary=x "
+                         "deliverables=- evidence=- submissions=1 closed=true"},
+            ]),
+            self._bead("W-2", "bd-2", status="closed", comments=[
+                {"author": "git-head", "created_at": "2026-12-05T06:20:00Z",
+                 "text": "CLAIM: owner=git-head n=1 gen=1 at=2026-12-05T06:20:00Z"},
+                {"author": "git-head", "created_at": "2026-12-05T06:30:00Z",
+                 "text": "ATTEMPT #1: owner=git-head gen=1 claimed=2026-12-05T06:20:00Z "
+                         "settled=2026-12-05T06:30:00Z outcome=partial summary=y "
+                         "deliverables=- evidence=- submissions=1 closed=true"},
+            ]),
+        ]
+        self._bd(rows)
+        items = WS.load_beads_for_nudges(team())
+        self.assertEqual(items["W-1"].status, W.STATUS_FAILED)
+        self.assertEqual(items["W-2"].status, W.STATUS_PARTIAL)
+        self.assertEqual([(a.n, a.outcome) for a in items["W-1"].attempts],
+                         [(1, "failed")])
+
+    def test_a_supervisor_note_does_not_move_the_work_clock(self):
+        """Only lifecycle comments advance ``updated_at``.
+
+        The supervisor records each presentation as a comment on the work bead.
+        Counting those as movement pushed the row clock forward under the
+        supervisor's own notes: the 7-minute claim deadline measured 417s at
+        t=8 because three presentations had advanced it, so the deadline
+        escalation never fired (S2-7 rehearsal, 2026-12-05).
+        """
+        bead = self._bead("W-1", labels=["team:git", "synapse-work-id:W-1"],
+                          comments=[
+            {"author": "git-head", "created_at": "2026-12-05T06:00:00Z",
+             "text": "CLAIM: owner=git-head n=1 gen=1 at=2026-12-05T06:00:00Z"},
+            {"author": "supervisor", "created_at": "2026-12-05T09:00:00Z",
+             "text": "SUPERVISOR: present rung=1 kind=r step=claim attempt=0"},
+            {"author": "git-head", "created_at": "2026-12-05T09:30:00Z",
+             "text": "just a free-form note, not a lifecycle event"},
+        ])
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True,
+                               wid_counts={"W-1": 1})
+        self.assertEqual(item.updated_at, "2026-12-05T06:00:00Z")
+        self.assertEqual(item.status, W.STATUS_IN_PROGRESS)
+
     def test_sync_pull_compares_every_item_with_one_list(self):
         import types
         store = WS.BeadsWorkStore()
@@ -724,6 +780,209 @@ class SyncPushTests(unittest.TestCase):
             got = WS.BeadsWorkStore().add_mirror(team(), item)
         self.assertEqual(got, "bd-9")
         self.assertEqual(created, [], "a second bead was created for an existing W-ID")
+
+
+class _TeamPaths:
+    """Minimal TeamPaths stand-in: root for work.jsonl, config for beads."""
+
+    def __init__(self, root):
+        self.root = root
+        self.name = "synapse"
+        self.team = "synapse"
+        self.config = {"work_backend": WS.MODE_BEADS_TIER4_PARALLEL,
+                       "beads_native": True, "beads_db": "C:/scratch/.beads"}
+
+    def __fspath__(self):
+        return str(self.root)
+
+
+def _event(op, wid, at="2026-12-05T00:00:00Z", **fields):
+    row = {"op": op, "id": wid, "at": at}
+    row.update(fields)
+    return json.dumps(row, sort_keys=True)
+
+
+def _bead(bead_id, wid, status, title="T"):
+    return {"id": bead_id, "title": title, "status": status,
+            "labels": ["team:synapse", "synapse-work-id:" + wid],
+            "assignee": "alice", "created_at": "2026-12-05T00:00:00Z",
+            "updated_at": "2026-12-05T01:00:00Z"}
+
+
+class RebuildCarryTests(unittest.TestCase):
+    """A rebuild must not discard events written while it runs.
+
+    2026-12-05: `rebuild_cache` read `bd list` once, then truncated and rewrote
+    work.jsonl. W-427's `create` landed inside that window and vanished; the next
+    run lost W-437..W-446 (ten items), which `work verify` then reported as
+    `json_missing`. The rebuild must carry its own concurrent tail.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        self.path = self.root / "work.jsonl"
+        self.path.write_text(_event("create", "W-1", title="One") + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_event_written_during_the_run_is_carried(self):
+        path = self.path
+        calls = []
+
+        def fake(args, **kwargs):
+            if args[0] == "list":
+                calls.append(list(args))
+                if len(calls) == 1:
+                    # A peer writes while the rebuild is between snapshot and swap.
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(_event("create", "W-2", title="Two") + "\n")
+                        # ... including a create for a row the snapshot already lists:
+                        # replaying it would double-create the item.
+                        fh.write(_event("create", "W-1", title="One") + "\n")
+                return 0, json.dumps([_bead("bd-1", "W-1", "open", "One")]), ""
+            return 1, "", "unexpected"
+
+        WS._run_bd = fake
+        result = WS.rebuild_cache(self.team)
+
+        self.assertEqual(result["carried"], 1, "the concurrent create was dropped")
+        items = W.load(self.team)
+        self.assertEqual(sorted(items), ["W-1", "W-2"])
+        raw = self.path.read_text(encoding="utf-8").splitlines()
+        creates = [line for line in raw
+                   if json.loads(line).get("op") == "create"
+                   and json.loads(line).get("id") == "W-1"]
+        self.assertEqual(len(creates), 1, "the carried duplicate create was replayed")
+
+
+class DuplicateWorkIdTests(unittest.TestCase):
+    """A work id carried by many beads must be named as such.
+
+    2026-12-05: 32 children of `W-428` inherited `synapse-work-id:W-428` from a
+    bulk `bd create --parent` without `--no-inherit-labels`, so the register saw
+    one row where the board had 32 tasks and `verify` reported it only as status
+    and assignee mismatches against that one row.
+    """
+
+    def test_children_sharing_a_work_id_are_reported(self):
+        from herdr_team import tier4
+
+        beads = [
+            {"id": "bd-1", "labels": ["team:git", "synapse-work-id:W-1"]},
+            {"id": "bd-2", "labels": ["team:git", "synapse-work-id:W-2"]},
+            {"id": "bd-3", "labels": ["team:git", "synapse-work-id:W-2"]},
+            {"id": "bd-4", "labels": ["team:git"]},
+        ]
+
+        dupes = tier4._duplicate_work_ids(beads)
+
+        self.assertEqual(dupes, [{"work_id": "W-2", "beads": ["bd-2", "bd-3"], "count": 2}])
+
+    def test_no_duplicates_is_empty(self):
+        from herdr_team import tier4
+
+        beads = [{"id": "bd-1", "labels": ["synapse-work-id:W-1"]},
+                 {"id": "bd-2", "labels": ["synapse-work-id:W-2"]}]
+        self.assertEqual(tier4._duplicate_work_ids(beads), [])
+
+
+class AdoptMissingTests(unittest.TestCase):
+    """A bead created after the last rebuild must be adoptable by a pull.
+
+    2026-12-05: a rebuild could not adopt a `create` written after its own
+    snapshot (W-437..W-446), and `work sync --pull` only ever mapped items the
+    cache already had, so the only reconciler was another rebuild.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text(_event("create", "W-1", title="One", owner="alice") + "\n",
+                        encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        WS._run_bd = lambda args, **kwargs: (
+            (0, json.dumps([_bead("bd-1", "W-1", "open", "One"),
+                            _bead("bd-2", "W-2", "in_progress", "Two")]), "")
+            if args[0] == "list" else (1, "", "unexpected"))
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_pull_adopts_a_bead_the_cache_never_saw(self):
+        store = WS.BeadsWorkStore()
+        self.assertNotIn("W-2", W.load(self.team))
+
+        store.sync_pull(self.team, adopt_missing=True)
+
+        self.assertEqual(store.last_adopted, ["W-2"])
+        self.assertIn("W-2", W.load(self.team))
+
+    def test_a_plain_pull_still_only_reads(self):
+        store = WS.BeadsWorkStore()
+        store.sync_pull(self.team)
+        self.assertEqual(store.last_adopted, [])
+        self.assertNotIn("W-2", W.load(self.team))
+
+
+class RepairTerminalTests(unittest.TestCase):
+    """A row whose bead closed between rebuilds must be repairable in place.
+
+    2026-12-05: `work sync --pull` refused (`work_not_active`) because the native
+    path considered W-427 already done, printed `pulled 0`, and the cache kept a
+    non-final row that only another rebuild could clear.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text("\n".join([
+            _event("create", "W-9", title="Nine", owner="alice"),
+            _event("claim", "W-9", by="alice", gen=1),
+        ]) + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        WS._run_bd = lambda args, **kwargs: (
+            (0, json.dumps([_bead("bd-9", "W-9", "closed", "Nine")]), "")
+            if args[0] == "list" else (1, "", "unexpected"))
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_closed_bead_settles_the_stale_cache_row(self):
+        store = WS.BeadsWorkStore()
+        self.assertEqual(W.load(self.team)["W-9"].status, W.STATUS_IN_PROGRESS)
+
+        repaired = store.repair_terminal(self.team)
+
+        self.assertEqual(repaired, ["W-9"])
+        self.assertEqual(W.load(self.team)["W-9"].status, W.STATUS_DONE)
+
+    def test_a_final_row_is_not_repaired_twice(self):
+        store = WS.BeadsWorkStore()
+        store.repair_terminal(self.team)
+        self.assertEqual(store.repair_terminal(self.team), [])
 
 
 if __name__ == "__main__":

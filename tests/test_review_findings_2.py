@@ -162,7 +162,7 @@ class RehydrateNullKindTests(unittest.TestCase):
         self.assertEqual((member["status"], member["pane_id"], member.get("generation", 1)), ("missing", "w2:p1", 1))
         stamps = [p for m, p in api.calls if m == "pane.report_metadata" and p.get("pane_id") == "w2:p1"]
         self.assertEqual(stamps[0]["tokens"], identity_tokens("alpha", "reviewer"))
-        self.assertEqual([p["label"] for m, p in api.calls if m == "pane.rename"], ["team:alpha/reviewer"])
+        self.assertEqual([p["label"] for m, p in api.calls if m == "pane.rename"], [], "labels are opt-in: a reconcile writes none")
         self.assertTrue(any("no detected kind yet; ids adopted, status missing kept" in line for line in self.ts.session.hooks_log.read_text().splitlines()))
 
     def test_matcher_agrees_with_the_hook_path_on_a_null_kind(self):

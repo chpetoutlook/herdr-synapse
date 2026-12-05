@@ -98,16 +98,44 @@ def _comment(team: Any, bead_id: str, text: str) -> bool:
     return rc == 0
 
 
+def _duplicate_work_ids(beads: Any) -> List[Dict[str, Any]]:
+    """Work ids carried by more than one bead.
+
+    A bead that inherits its parent's ``synapse-work-id:`` label answers to the
+    parent's W-ID, so N tasks collapse into one register row and every reader
+    (list, verify, sync) sees one item where the board has N. Observed on the
+    git team: 32 children of `W-428` all carried `synapse-work-id:W-428`,
+    produced by a bulk `bd create --parent` that did not pass
+    `--no-inherit-labels`. `verify` reported it only as 108 status/assignee
+    mismatches against the one W-428 row; this names the cause.
+    """
+    by_wid: Dict[str, List[str]] = {}
+    for bead in beads if isinstance(beads, list) else []:
+        if not isinstance(bead, dict):
+            continue
+        labels = bead.get("labels") or []
+        for label in labels:
+            if isinstance(label, str) and label.startswith("synapse-work-id:"):
+                wid = label.split(":", 1)[1].strip()
+                if wid:
+                    by_wid.setdefault(wid, []).append(str(bead.get("id")))
+                break
+    return [{"work_id": wid, "beads": ids, "count": len(ids)}
+            for wid, ids in sorted(by_wid.items()) if len(ids) > 1]
+
+
 def verify_residue(team: Any) -> Dict[str, Any]:
     """Report cache-adjacent residue that work-item verification cannot see.
 
     Covers the classes an adversarial review actually found: open gates, stale
-    tracker mappings, work beads missing a team label, and open probe beads.
-    This is advisory — it does not change the work-state divergence counts.
+    tracker mappings, work beads missing a team label, open probe beads, and
+    work ids carried by more than one bead. This is advisory — it does not
+    change the work-state divergence counts.
     """
     out: Dict[str, Any] = {
         "open_gates": [], "stale_tracker_maps": [],
         "unlabelled_work_beads": [], "open_probe_beads": [],
+        "duplicate_work_ids": [],
         "merge_slot": None, "issues": 0, "errors": [],
     }
     try:
@@ -139,6 +167,7 @@ def verify_residue(team: Any) -> Dict[str, Any]:
                         ("probe" in title.lower() or
                          any(isinstance(l, str) and "probe" in l.lower() for l in labels))):
                     out["open_probe_beads"].append(str(bead.get("id")))
+            out["duplicate_work_ids"] = _duplicate_work_ids(data)
     except Exception as exc:  # noqa: BLE001
         out["errors"].append("beads: {}".format(exc))
     try:
@@ -149,7 +178,8 @@ def verify_residue(team: Any) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         out["errors"].append("merge-slot: {}".format(exc))
     out["issues"] = (len(out["open_gates"]) + len(out["stale_tracker_maps"]) +
-                     len(out["unlabelled_work_beads"]) + len(out["open_probe_beads"]))
+                     len(out["unlabelled_work_beads"]) + len(out["open_probe_beads"]) +
+                     len(out["duplicate_work_ids"]))
     return out
 
 

@@ -417,7 +417,10 @@ def perform_join(layout: Layout, api: Any, team: _roster.Team, spec: _JoinSpec, 
     if resolved.name != spec.final_name or force_rename:
         _roster.rename_agent(api, resolved.pane_id, spec.final_name)
         spec.renamed = True
-    _roster.label_pane(api, resolved.pane_id, label, when=team.pane_labels)
+    # ``create`` is a batch of explicit joins: the operator named these panes for
+    # this team, so the label is part of what was requested, not an inference the
+    # reconcile makes. ``label_pane`` still leaves a pane the operator renamed.
+    _roster.label_pane(api, resolved.pane_id, label, when=True)
     member = _roster.Member(
         name=spec.final_name, role=spec.final_role, kind=str(resolved.kind), terminal_id=resolved.terminal_id,
         pane_id=resolved.pane_id, workspace_id=resolved.workspace_id, tab_id=resolved.tab_id, label=label,
@@ -611,7 +614,10 @@ def _spawn_member(layout: Layout, api: Any, team: _roster.Team, team_paths: Team
             renamed = True
         except HerdrTeamError as err:
             warn(args, "{}: rename failed ({}); the daemon re-applies it".format(name, err.code))
-    _roster.label_pane(api, resolved.pane_id, label, when=team.pane_labels)
+    # Same doctrine as ``join``/``create``: an ``add``/``--spawn`` is a request to
+    # put this member here, so the label is applied even when the reconcile's
+    # ``pane_labels`` is off. ``label_pane`` still refuses a pane the operator named.
+    _roster.label_pane(api, resolved.pane_id, label, when=True)
     active = roster.set_status(
         name, "active", terminal_id=resolved.terminal_id, pane_id=resolved.pane_id, workspace_id=resolved.workspace_id,
         tab_id=resolved.tab_id, cwd=resolved.cwd or leaf.get("cwd"), last_seen_at=_roster.now_iso(), managed=True,
@@ -2229,8 +2235,12 @@ def _run_me(args: argparse.Namespace) -> int:
 
     payload["whiteboard"] = _whiteboard.switch_view(layout.session, team_paths, doc)
     from herdr_team import work as _work
+    from herdr_team import work_store as _ws
 
-    payload["work"] = _work.member_view(_work.load(team_paths), author.name)
+    # The cache is derived and can lag beads. Agent context must read what
+    # `work list` reads, or a seat is told it owns closed items while the
+    # register holds live ones -- the whole of SYNAPSE-STALL-20261205-02.
+    payload["work"] = _work.member_view(_ws.load_for_display(team_paths), author.name)
     # The team folder is how an agent differentiated only by a file finds that
     # file. Both paths are absolute so a member outside the project can read them.
     project = _workdir.project_dir_of(doc)

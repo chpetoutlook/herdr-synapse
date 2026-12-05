@@ -62,8 +62,11 @@ def _clip(text: Any, limit: int) -> str:
 def work_graph(team: TeamPaths) -> Dict[str, Any]:
     """Work items as nodes and dependencies as edges (dependency -> dependant)."""
     from herdr_team import work as _work
+    from herdr_team import work_store as _ws
 
-    items = _safe(lambda: _work.load(team), {})
+    # Authoritative read: the cache can lag beads, and this graph is shown to an
+    # agent as its own work (SYNAPSE-STALL-20261205-02).
+    items = _safe(lambda: _ws.load_for_display(team), {})
     ordered = _work.sorted_items(items)[-WORK_LIMIT:] if items else []
     shown = {item.id for item in ordered}
     nodes: List[Dict[str, Any]] = []

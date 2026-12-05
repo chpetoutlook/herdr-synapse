@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from herdr_team import store
 from herdr_team.api import HerdrApi, scrub_env
-from herdr_team.roster import adoptable_name, label_for, name_owner, remember_session, same_session, session_key, session_of, short_session, write_briefing_job
+from herdr_team.roster import adoptable_name, label_for, may_overwrite_label, name_owner, pane_label, remember_session, same_session, session_key, session_of, short_session, write_briefing_job
 from herdr_team.errors import HerdrTeamError
 from herdr_team.paths import Layout, TeamPaths, ensure_dir, ensure_session_dirs, resolve_layout, socket_allowed
 from herdr_team.nudge import ACTION_HINT
@@ -51,6 +51,9 @@ STOP_MARKER = "[herdr-team stop]"
 
 #: Every subprocess and socket call inside a hook is bounded by this.
 CALL_TIMEOUT_S = 3.0
+
+#: Sentinel: ``_apply_label`` has not seen a pane row and must look one up.
+_UNKNOWN_LABEL = object()
 #: Wall-clock backstop for the whole hook process (plan 10).
 ALARM_S = 5
 LOG_ROTATE_BYTES = 1024 * 1024
@@ -354,7 +357,19 @@ def _adopt_pane_name(doc: Dict[str, Any], member: Dict[str, Any], agent: Optiona
     return adopt
 
 
-def _apply_label(api: Any, pane_id: str, label: str, log: Any) -> None:
+def _apply_label(api: Any, pane_id: str, label: str, log: Any, *, current: Any = _UNKNOWN_LABEL) -> None:
+    """Write ``label`` onto ``pane_id`` unless the operator named that pane.
+
+    ``current`` is the pane's label when the caller already fetched a pane row
+    (``None`` = the pane carries no label); the default sentinel means "not
+    fetched", and the shared rule then reads ``pane.list`` once.
+    """
+    if current is _UNKNOWN_LABEL:
+        known, current = pane_label(api, pane_id)
+        if not known:
+            current = None
+    if not may_overwrite_label(current):
+        return
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": label}, timeout=CALL_TIMEOUT_S)
     except HerdrTeamError as err:
@@ -364,12 +379,12 @@ def _apply_label(api: Any, pane_id: str, label: str, log: Any) -> None:
 def _pane_labels(doc: Dict[str, Any]) -> bool:
     """``config.pane_labels`` for a team document: may Synapse name this team's panes?
 
-    False means the panes keep exactly the names the operator typed, so the hook
-    paths send no ``pane.rename`` at all. Absent reads as on: the label is what
-    re-matches a member after a restart.
+    Off unless explicitly ``true``, matching ``Team.pane_labels``: the panes
+    keep exactly the names the operator typed. Absent reads as off, so a roster
+    written before this switch existed does not start renaming panes.
     """
     config = doc.get("config") if isinstance(doc, dict) else None
-    return not (isinstance(config, dict) and config.get("pane_labels") is False)
+    return bool(isinstance(config, dict) and config.get("pane_labels") is True)
 
 
 # --------------------------------------------------------------------------
@@ -657,7 +672,11 @@ def _reconcile_available(layout: Layout, api: Any, teams: Dict[str, Dict[str, An
             role = str(member.get("role") or "")
             label = member.get("label") or label_for(team_name, role, str(member.get("name") or ""), shared=False)
             if _pane_labels(doc):
-                _apply_label(api, pane_id, str(label), say)
+                pane_row = pane_doc if pane_fetched else None
+                if pane_row is not None:
+                    _apply_label(api, pane_id, str(label), say, current=pane_row.get("label"))
+                else:
+                    _apply_label(api, pane_id, str(label), say)
             _stamp_tokens(api, pane_id, team_name, role, say, _color_slot_of(doc))
             _write_pane_record(layout, terminal_id, team_name, str(fields.get("name", name)), int(fields.get("generation", member.get("generation") or 1)), fields.get("session") or member.get("session"))
             if rebrief:

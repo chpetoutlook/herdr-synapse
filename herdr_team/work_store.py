@@ -873,7 +873,7 @@ class BeadsWorkStore(WorkStore):
                 mapping.setdefault(wid, str(bead["id"]))
         return mapping
 
-    def sync_pull(self, team) -> List[str]:
+    def sync_pull(self, team, adopt_missing: bool = False) -> List[str]:
         """Pull bead status into herdr work items. Returns changed IDs.
 
         One `bd list` replaces the per-item `bd show` this used to run (a
@@ -881,7 +881,16 @@ class BeadsWorkStore(WorkStore):
         item that still has no bead_id, or whose bead sits outside this team
         label, falls back to the single-item resolution, so coverage is
         unchanged.
+
+        ``adopt_missing`` closes the create half of the rebuild-window gap: a
+        bead minted after the last rebuild is authoritative but has no cache
+        row, so this pull reported nothing and only another rebuild could adopt
+        it (W-437..W-446, 2026-12-05). The same `bd list` already names those
+        beads, so adopting them costs no extra round-trip. Adopted IDs are left
+        out of the returned list (they are already at bead truth) and recorded
+        on ``self.last_adopted``.
         """
+        self.last_adopted: List[str] = []
         if not self.available(team):
             return []
         changed: List[str] = []
@@ -895,6 +904,7 @@ class BeadsWorkStore(WorkStore):
         )
         statuses: Dict[str, str] = {}
         wid_to_bead: Dict[str, str] = {}
+        bead_rows: List[Dict[str, Any]] = []
         if rc == 0 and out:
             try:
                 beads = json.loads(out)
@@ -903,6 +913,7 @@ class BeadsWorkStore(WorkStore):
             for bead in beads if isinstance(beads, list) else []:
                 if not isinstance(bead, dict) or not bead.get("id"):
                     continue
+                bead_rows.append(bead)
                 bead_id = str(bead["id"])
                 statuses[bead_id] = str(bead.get("status") or "")
                 wid = self._work_id_from_labels(bead.get("labels", []))
@@ -937,7 +948,54 @@ class BeadsWorkStore(WorkStore):
             mapped = mapping.get(bead_status)
             if mapped and mapped != item.status:
                 changed.append(item.id)
+        if adopt_missing and bead_rows:
+            for bead in bead_rows:
+                wid = self._work_id_from_labels(bead.get("labels", []))
+                if not wid or wid in items:
+                    continue
+                item = bead_to_item(team, bead, {})
+                if item is None:
+                    continue
+                try:
+                    if adopt_item_events(team, item):
+                        self.last_adopted.append(item.id)
+                except Exception:  # noqa: BLE001 - one bead must not fail the pull
+                    continue
         return changed
+
+    def repair_terminal(self, team) -> List[str]:
+        """Settle every cached row whose bead is already closed or cancelled.
+
+        Returns the repaired W-IDs. This is the incremental form of the terminal
+        branch in ``rebuild_cache``: without it the only reconciler for a row
+        that closes between rebuilds is another rebuild (W-427).
+        """
+        if not self.available(team):
+            return []
+        statuses = self.bead_statuses(team) or {}
+        if not statuses:
+            return []
+        try:
+            wid_to_bead = self.beads_by_work_id(team) or {}
+        except Exception:  # noqa: BLE001 - resolution is best-effort; stored ids still work
+            wid_to_bead = {}
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001 - an unreadable cache is a rebuild's job
+            return []
+        repaired: List[str] = []
+        for item in items.values():
+            if item.status in W.FINAL:
+                continue
+            bead_id = str(getattr(item, "bead_id", None) or wid_to_bead.get(item.id) or "")
+            if not bead_id:
+                continue
+            bead_status = statuses.get(bead_id)
+            if bead_status not in ("closed", "cancelled"):
+                continue
+            if append_repair_event(team, item, bead_status):
+                repaired.append(item.id)
+        return repaired
 
     # ------------------------------------------------------------------
     # Merge-Slot Methods (Tier 4a)
@@ -2353,6 +2411,18 @@ def _split_items(value: Optional[str]) -> List[str]:
     return [part.strip() for part in re.split(r"[;/]", value) if part.strip()]
 
 
+#: Comment prefixes that record a real movement of the work item. Only these
+#: may advance the reconstructed ``updated_at``: a free-form or supervisor note
+#: is not movement, and letting it move the clock postponed the very deadline
+#: the note was escalating (S2-7 rehearsal, 2026-12-05).
+_LIFECYCLE_PREFIXES = (
+    "ASSIGN:", "UPDATE:", "CLAIM:", "ATTEMPT #",
+    "REVIEW REQUESTED:", "REVIEW APPROVED:", "REVIEW CHANGES:",
+    "RULING:", "BLOCKED:", "UNBLOCKED:",
+    "CLOSED:", "REOPENED:", "CANCELLED:",
+)
+
+
 def parse_native_comments(comments: Any) -> Dict[str, Any]:
     """Parse §4.2 structured comments into reconstruction fields (R2 §5)."""
     out: Dict[str, Any] = {
@@ -2623,10 +2693,19 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     # 2026-12-05), so an item whose only recent movement is a lifecycle comment
     # read as hours quiet and the daemon nudged it on a loop (W-425 "quiet for
     # 6 h" minutes after its owner claimed it). The newest comment is the
-    # truest activity stamp.
+    # truest activity stamp -- but only a LIFECYCLE comment. A free-form or
+    # supervisor note (``SUPERVISOR: present ...``) is not movement of the
+    # item, and counting it moved the row clock under the supervisor's own
+    # presentation notes, postponing the deadline the note was trying to
+    # escalate (S2-7 rehearsal, 2026-12-05: a 7-minute deadline measured 417s
+    # because three presentation notes had advanced the clock).
     newest = ""
     for row in comments:
         if isinstance(row, dict):
+            text = str(row.get("text") or "")
+            line = text.splitlines()[0] if text.splitlines() else ""
+            if not line.startswith(_LIFECYCLE_PREFIXES):
+                continue
             stamp = str(row.get("created_at") or "")
             if stamp > newest:
                 newest = stamp
@@ -2662,11 +2741,109 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     return base
 
 
+def _replay_events(item) -> List[Dict[str, Any]]:
+    """The event stream that reproduces one authoritative bead as a cache item.
+
+    Shared by the whole-file rebuild and by single-item adoption, so both agree
+    on what a bead means. Order is the item's real history: create, attempts,
+    rulings, reviews, blocks, the authoritative owner, and a terminal ruling for
+    a bead that carries no structured attempt.
+    """
+    out: List[Dict[str, Any]] = []
+    out.append({"op": W.OP_CREATE, "id": item.id, "title": item.title,
+                "owner": item.owner, "deps": list(item.deps),
+                "review_by": list(item.review_by), "epic": item.epic,
+                "run": item.run, "bead_id": item.bead_id,
+                "at": item.created_at or ""})
+    for attempt in item.attempts:
+        out.append({"op": W.OP_CLAIM, "id": item.id, "by": attempt.owner,
+                    "gen": attempt.gen, "at": attempt.claimed_at})
+        if attempt.outcome or attempt.settled_at:
+            out.append({"op": W.OP_SETTLE, "id": item.id, "by": attempt.owner,
+                        "gen": attempt.gen, "outcome": attempt.outcome,
+                        "summary": attempt.summary, "deliverables": attempt.deliverables,
+                        "evidence": attempt.evidence, "submissions": attempt.submissions,
+                        "at": attempt.settled_at or ""})
+    for ruling in item.rulings:
+        out.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),
+                    "status": ruling.get("status"), "summary": ruling.get("summary"),
+                    "evidence": ruling.get("evidence") or [], "by": ruling.get("by"),
+                    "at": ruling.get("at")})
+    # Reviews are part of the item's real history. Omitting them made a
+    # later REVIEW CHANGES invisible to the rebuilt cache, which replayed an
+    # older RULING(status=done) and reported the item as done.
+    for review in item.reviews:
+        out.append({"op": W.OP_REVIEW, "id": item.id,
+                    "verdict": "approved" if review.get("op") == "approved" else "changes",
+                    "note": review.get("note"), "by": review.get("by"),
+                    "at": review.get("at")})
+    # Replay BLOCK/UNBLOCK history so the rebuilt cache reflects the
+    # bead's real standing (W-350: blocked at 22:46 after a partial settle).
+    for h in getattr(item, "history", []):
+        if h.get("op") == "blocked":
+            out.append({"op": W.OP_BLOCK, "id": item.id,
+                        "reason": h.get("reason"), "at": h.get("at"),
+                        "by": h.get("by")})
+        elif h.get("op") == "unblocked":
+            out.append({"op": W.OP_UNBLOCK, "id": item.id,
+                        "at": h.get("at"), "by": h.get("by")})
+    # The bead's assignee is authoritative for ownership, but replaying the
+    # attempt comments can leave the last claimant as the owner after the
+    # bead was reassigned (W-359/W-354: last attempt Git-Executor, assignee
+    # git-helper2/git-helper1). Close with an owner-only update so the
+    # rebuilt cache cannot report an assignee the bead does not have.
+    if item.owner:
+        out.append({"op": W.OP_UPDATE, "id": item.id, "owner": item.owner,
+                    "bead_id": item.bead_id, "by": "beads-rebuild",
+                    "at": item.updated_at or ""})
+    # A bead can be terminal without a structured attempt/ruling (legacy
+    # items). Replay of create+claim would leave it assigned/open, so emit
+    # an explicit ruling to make the rebuilt cache reproduce bead truth.
+    if item.status in W.RULING_STATUSES:
+        out.append({"op": W.OP_RULE, "id": item.id, "outcome": "accepted",
+                    "status": item.status,
+                    "summary": "cache rebuilt from authoritative bead status",
+                    "evidence": ["bead:" + str(item.bead_id or "")],
+                    "by": "beads-rebuild", "at": item.updated_at or ""})
+    return out
+
+
+def adopt_item_events(team, item) -> bool:
+    """Append one bead's event history to a cache that does not carry the item.
+
+    The create half of the rebuild-window loss: a rebuild cannot adopt a create
+    written after its own snapshot (W-437..W-446, 2026-12-05), and `work sync
+    --pull` only ever mapped items already in the cache, so nothing could adopt
+    it until the next rebuild. This adopts the item without rewriting the file.
+    """
+    import herdr_team.store as _st
+    events = _replay_events(item)
+    if not events:
+        return False
+    try:
+        with _st.team_lock(team):
+            path = W.work_jsonl(team)
+            for event in events:
+                _st.append_line(path, json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def rebuild_cache(team) -> Dict[str, Any]:
     """CC-03: regenerate work.jsonl from beads using bead_to_item()."""
     store = Tier4ParallelWorkStore()
     if not store.available(team):
         raise NativeWriteError("beads unavailable; cannot rebuild cache")
+    # Events appended while this rebuild runs must survive it. The rebuild is a
+    # whole-file rewrite (beads -> event stream), so anything written between the
+    # snapshot below and the swap used to be discarded: W-427's `create` was lost
+    # on 2026-12-05, and the next run lost W-437..W-446 (ten items). Capture the
+    # byte offset now and replay that tail inside the write lock.
+    try:
+        carry_from = W.work_jsonl(team).stat().st_size
+    except OSError:
+        carry_from = 0
     db = get_db_path(team)
     label = _team_label(team)
     rc, out, err = _run_bd(["list", "--label", label, "--all", "--json", "-n", "0"], db_path=db)
@@ -2767,19 +2944,51 @@ def rebuild_cache(team) -> Dict[str, Any]:
                            "by": "beads-rebuild", "at": item.updated_at or ""})
     with _st.team_lock(team):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("", encoding="utf-8")
+        # Read the concurrent tail and swap the rebuilt stream in atomically.
+        # Truncating in place loses every event written after the snapshot (see
+        # carry_from above); a temp file plus os.replace cannot.
+        tail: List[bytes] = []
+        try:
+            with path.open("rb") as fh:
+                fh.seek(carry_from)
+                for line in fh.read().splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        replay = json.loads(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if isinstance(replay, dict) and replay.get("op") and replay.get("id"):
+                        # A create can race the snapshot: the bead was listed but
+                        # its event landed after the offset. The rebuilt stream
+                        # already carries that item, so replaying the create would
+                        # double-create it; the later ops on it still replay.
+                        if replay["op"] == W.OP_CREATE and replay["id"] in items:
+                            continue
+                        tail.append(line)
+        except OSError:
+            tail = []
+        tmp = path.with_name(path.name + ".rebuild-tmp")
+        tmp.write_text("", encoding="utf-8")
         for event in events:
-            _st.append_line(path, json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+            _st.append_line(tmp, json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        # The tail is chronological after the snapshot, so it belongs last.
+        for line in tail:
+            _st.append_line(tmp, line)
+        os.replace(tmp, path)
+        carried = len(tail)
     clear_native_fault(team)
-    return {"rebuilt": len(items), "events": len(events),
+    return {"rebuilt": len(items), "events": len(events), "carried": carried,
             "beads_seen": len(beads), "duplicate_wids": sorted(set(duplicates))}
 
 
 # -- native-aware read used by the daemon and CLI displays -------------------------------
 # The daemon tails a 1 s loop. A full native reconstruction of every bead would
-# issue several `bd` subprocesses per item per pass. Only ACTIVE beads can carry
-# an in_review / changes_requested native state, so overlay just those, and cache
-# the result for a few seconds because four nudge generators read per pass.
+# issue several `bd` subprocesses per item per pass. The batch read below makes
+# that one round-trip, so every W-ID row is reconstructed in memory (closed rows
+# included: a failed/partial settle is a closed bead whose real status only the
+# comments carry). The result is cached for a few seconds because four nudge
+# generators read per pass.
 _NUDGE_OVERLAY_CACHE = {}
 _NUDGE_CACHE_TTL_S = 120.0  # 2 min: covers all nudge intervals (60s, 300s) so beads query runs once per cycle
 
@@ -2836,13 +3045,16 @@ def load_beads_for_nudges(team):
     if not items:
         return None
     if native_enabled(team):
+        # Reconstruct every row that carries a W-ID, not only the active ones.
+        # A failed or partial attempt closes the bead, and the fast projection
+        # maps every closed bead to `done`; skipping the reconstruction hid
+        # failed work from `work list`, the daemon and the supervisor, so an
+        # item that needed adjudication read as finished (S2-7 rehearsal,
+        # 2026-12-05). The snapshot read is pure in-memory: the batch already
+        # carried every row's comments, so this costs no extra bd call.
         for bead in beads:
             wid = bead_to_w.get(str(bead.get("id")))
             if not wid:
-                continue
-            fast = items.get(wid)
-            if fast is None or fast.status not in (W.STATUS_IN_PROGRESS, W.STATUS_ASSIGNED,
-                                                   W.STATUS_OPEN, W.STATUS_BLOCKED):
                 continue
             native = bead_to_item(team, bead, bead_to_w, snapshot=True,
                                   wid_counts=wid_counts)
@@ -2850,6 +3062,30 @@ def load_beads_for_nudges(team):
                 items[native.id] = native
     _NUDGE_OVERLAY_CACHE[key] = (now, items)
     return items
+
+
+def append_repair_event(team, item, bead_status: str) -> bool:
+    """Record a terminal transition the bead already holds, cache-side only.
+
+    The bead is authoritative, and the native write seam refuses a transition it
+    considers impossible -- so a row whose bead closed between rebuilds could not
+    be settled by any verb and kept `work verify` critical forever (W-427,
+    2026-12-05). The repair is therefore a cache event, the same ruling a rebuild
+    emits, appended under the work lock. Returns True when the event was written.
+    """
+    import herdr_team.store as _st
+    status = W.STATUS_CANCELLED if bead_status == "cancelled" else W.STATUS_DONE
+    event = {"op": W.OP_RULE, "id": item.id, "outcome": "accepted", "status": status,
+             "summary": "reconciled from authoritative bead status",
+             "evidence": ["bead:" + str(getattr(item, "bead_id", "") or "")],
+             "by": "beads-repair", "at": _st.now_iso()}
+    try:
+        with _st.team_lock(team):
+            _st.append_line(W.work_jsonl(team),
+                            json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def load_for_display(team):

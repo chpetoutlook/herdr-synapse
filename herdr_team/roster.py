@@ -699,13 +699,23 @@ class Team:
     def pane_labels(self) -> bool:
         """``config.pane_labels``: may Synapse write ``team:<team>/<role>`` onto a pane?
 
-        On by default, because the label is what lets a Herdr restart re-match a
-        member to its pane when agent names are gone. Set it to ``false`` and
-        Synapse never sends ``pane.rename`` for this team -- the panes keep
-        exactly the names the operator typed, and rehydration falls back to
-        terminal/pane id, name and the (owner-gated) fingerprint.
+        Off by default, for the same reason ``agent_names`` is. A pane's label
+        is text the operator reads and types in the harness, so writing one is
+        an overwrite of the name the operator chose -- not a restore. On by
+        default, a team created from any old template would silently start
+        renaming panes, which is exactly the behaviour operators reported as
+        "Synapse renaming my panes" (live 2026-12-04/05).
+
+        Rehydration does not need the label: ``rehydrate_match`` resolves on the
+        harness session first (the only key that survives a Herdr restart),
+        then ``terminal_id``, ``pane_id``, exact name and the owner-gated
+        fingerprint -- in that order. The label is step (b), an accelerator, not
+        the anchor. With this off, the panes keep exactly the names the operator
+        typed and every member still re-binds.
+
+        Set it to ``true`` only for a team whose panes Synapse may name.
         """
-        return self.config.get("pane_labels") is not False
+        return self.config.get("pane_labels") is True
 
     @property
     def agent_names(self) -> bool:
@@ -1931,21 +1941,87 @@ def rename_agent(api: Any, pane_id: str, name: Optional[str]) -> None:
         raise
 
 
-def label_pane(api: Any, pane_id: str, label: Optional[str], *, when: bool = True) -> bool:
-    """``pane.rename``; failures are tolerated (labels are a projection).
+def is_synapse_label(value: Any) -> bool:
+    """True for ``team:<team>/<role>`` -- a label Synapse itself wrote.
 
-    ``when=False`` is the team's ``config.pane_labels: off`` switch: the caller
-    has already decided this team's panes keep the names the operator gave
-    them, so nothing is sent. It is a parameter rather than a check here
-    because the setting lives on the team, not on the transport.
+    Anything else on a pane (``Git-PM``, ``Director-Build-Process``, the console
+    title, a bare shell title) is the operator's or the harness's, and Synapse
+    has no business replacing it.
     """
-    if not when:
-        return False
+    return isinstance(value, str) and _LABEL_RE.match(value) is not None
+
+
+def may_overwrite_label(current: Any) -> bool:
+    """May Synapse replace ``current`` on a pane with its own label?
+
+    Only when the pane carries no label, or one Synapse wrote. A pane the
+    operator named is never overwritten, even on a team that opted in via
+    ``config.pane_labels: true``: opting in says "you may name my panes", not
+    "you may rename the ones I named myself".
+    """
+    return current is None or is_synapse_label(current)
+
+
+def pane_label(api: Any, pane_id: str) -> Tuple[bool, Optional[str]]:
+    """``(known, label)`` for ``pane_id`` from ``pane.list``.
+
+    ``(False, None)`` when the list is unavailable or the pane is not in it.
+    Callers treat "unknown" as permission: a projection that cannot see a name
+    has no name to destroy, and refusing to act on a failed lookup would leave
+    an explicit ``join``/``bind`` unable to label a pane it just created.
+    """
+    try:
+        result = api.request("pane.list", {})
+    except (HerdrTeamError, AttributeError, TypeError):
+        return False, None
+    panes = result.get("panes") if isinstance(result, dict) else None
+    if not isinstance(panes, list):
+        return False, None
+    for pane in panes:
+        if isinstance(pane, dict) and pane.get("pane_id") == pane_id:
+            return True, pane.get("label")
+    return False, None
+
+
+def _send_label(api: Any, pane_id: str, label: Optional[str]) -> bool:
+    """The ``pane.rename`` itself, with no policy. Callers have already decided."""
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": label})
         return True
     except HerdrTeamError:
         return False
+
+
+#: Sentinel: the caller has not looked at the pane's current label.
+_UNKNOWN = object()
+
+
+def label_pane(api: Any, pane_id: str, label: Optional[str], *, when: bool = True,
+               current: Any = _UNKNOWN) -> bool:
+    """``pane.rename``; failures are tolerated (labels are a projection).
+
+    ``when=False`` is the team's ``config.pane_labels``: Synapse writes nothing
+    for that team, in either direction. It returns before any socket call, so a
+    team with labels off costs nothing and can never rename a pane.
+
+    When labels *are* on, a pane the operator named is still left alone
+    (``may_overwrite_label``): a stale ``team:`` label of Synapse's own may be
+    replaced or cleared, an operator's name may not. ``dissolve`` and
+    ``remove_member`` clear labels, so without this they would erase a name the
+    operator had given that pane in the meantime.
+
+    ``current`` is the pane's label when the caller already has the pane row
+    (the daemon's reconcile does); passing it avoids a second ``pane.list``.
+    """
+    if not when:
+        return False
+    if current is _UNKNOWN:
+        known, current = pane_label(api, pane_id)
+    else:
+        known = True
+    if known and not may_overwrite_label(current):
+        return False
+    return _send_label(api, pane_id, label)
 
 
 def clear_stale_label(api: Any, pane_id: str, label: Optional[str], *, when: bool = True) -> bool:
@@ -1969,8 +2045,9 @@ def clear_stale_label(api: Any, pane_id: str, label: Optional[str], *, when: boo
     panes = result.get("panes") if isinstance(result, dict) else None
     for pane in panes or []:
         if isinstance(pane, dict) and pane.get("pane_id") == pane_id:
+            # Already checked: the pane carries *our* label and hosts no agent.
             if pane.get("label") == label and not pane.get("agent"):
-                return label_pane(api, pane_id, None)
+                return _send_label(api, pane_id, None)
             return False
     return False
 
@@ -2146,7 +2223,10 @@ class Roster:
         assert member is not None
         if target.name != member.name:
             rename_agent(api, target.pane_id, member.name)
-        label_pane(api, target.pane_id, member.label, when=team.pane_labels)
+        # An explicit ``bind`` is a request, not an inference: it names the pane
+        # the operator pointed this member at, whatever ``pane_labels`` says for
+        # the reconcile. ``label_pane`` still refuses a pane the operator named.
+        label_pane(api, target.pane_id, member.label, when=True)
         if previous_pane and previous_pane[0] and previous_pane[0] != target.pane_id:
             clear_stale_label(api, previous_pane[0], member.label, when=team.pane_labels)  # RT-02: the old pane is a plain shell after a cold restart
         execute_token_commands(api, token_commands(member, self.name, color_slot=team.color_slot))
@@ -2305,7 +2385,10 @@ def join(layout: Layout, api: Any, team: Team, target: str, role: str, name: Opt
     # Herdr first: a failed rename must leave the roster untouched.
     if resolved.name != wanted:
         rename_agent(api, resolved.pane_id, wanted)
-    label_pane(api, resolved.pane_id, label, when=team.pane_labels)
+    # ``join`` is an explicit request (``--name``), so it labels the pane it just
+    # claimed even when the reconcile's ``pane_labels`` is off. The operator
+    # naming a pane themselves still wins inside ``label_pane``.
+    label_pane(api, resolved.pane_id, label, when=True)
     saved, _previous = roster.add_member(member, steal=steal or previous_owner is not None, socket=os.fspath(layout.socket))
     team.members = saved.members
     team.revision = saved.revision

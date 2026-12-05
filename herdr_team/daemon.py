@@ -3203,6 +3203,16 @@ class Daemon:
                 if not isinstance(store, WS.Tier4ParallelWorkStore):
                     continue
                 result = store.verify(team, verbose=False)
+                # A divergence the cache cannot repair is a stall waiting to
+                # happen: every display that reads the cache keeps telling a seat
+                # it owns finished work (SYNAPSE-STALL-20261205-01/02). Beads is
+                # authoritative, so settle the rows whose beads already closed
+                # instead of only logging them.
+                if result["stale_items"]:
+                    repaired = store.repair_terminal(team)
+                    if repaired:
+                        self.log("verify: {} repaired {} terminal row(s) from beads: {}".format(
+                            team.name, len(repaired), ", ".join(repaired[:8])))
                 if result["critical"] > 0:
                     self.log("verify: {} has {} critical divergences".format(
                         team.name, result["critical"]))
@@ -5334,7 +5344,10 @@ class Daemon:
             if pane.get("pane_id") == old_pane:
                 if pane.get("label") == label and not pane.get("agent"):
                     self.log("{}: clearing stale label {} on {} (member {} rebound elsewhere)".format(team.name, label, old_pane, member.get("name")))
-                    roster.label_pane(self.api, old_pane, None, when=team.pane_labels)
+                    # The row above *is* the check; pass its label so
+                    # label_pane does not spend a second pane.list.
+                    roster.label_pane(self.api, old_pane, None, when=team.pane_labels,
+                                      current=pane.get("label"))
                 return
 
     def _apply_label(self, team: TeamState, member: Dict[str, Any], pane_id: str) -> None:
@@ -5349,12 +5362,24 @@ class Daemon:
 
         ``config.pane_labels: false`` keeps the panes exactly as the operator
         named them: Synapse sends no ``pane.rename`` for this team at all.
+
+        Even with labels on, a pane the operator named is left alone: only an
+        unlabelled pane, or one already carrying Synapse's own ``team:`` label,
+        is written (``roster.may_overwrite_label``).
         """
         if not team.pane_labels:
             return
         label = member.get("label") or "team:{}/{}".format(team.name, member.get("role"))
         rt = team.rt(str(member.get("name")))
         if rt.label_applied == (pane_id, label):
+            return
+        pane = next(
+            (p for p in (self.panes_by_terminal or {}).values()
+             if isinstance(p, dict) and p.get("pane_id") == pane_id),
+            None,
+        )
+        if pane is not None and not roster.may_overwrite_label(pane.get("label")):
+            rt.label_applied = (pane_id, label)  # settled: do not re-check every tick
             return
         try:
             self.api.request("pane.rename", {"pane_id": pane_id, "label": label}, timeout=5.0)

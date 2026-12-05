@@ -371,6 +371,7 @@ class MemberCrudTests(unittest.TestCase):
             api = FakeApi()
             api.set_response("agent.rename", {"type": "ok"})
             api.set_response("pane.rename", {"type": "ok"})
+            roster.update_team(ts.team, lambda d: d.config.update({"pane_labels": True}))
             roster.write_pane_record(ts.session, "term_r1", "alpha", "alpha-reviewer", 1)
             result = roster.Roster(ts.layout, "alpha").remove_member(api, "alpha-reviewer")
             self.assertEqual(result["removed"], "alpha-reviewer")
@@ -439,6 +440,9 @@ class MemberCrudTests(unittest.TestCase):
                 fake_pane("w2:p2", "term_shell9", None, "team:alpha/worker"),  # the old pane: a plain shell with the stale label
                 fake_pane("w4:p2", "term_w2", "claude", None),
             ]})
+            # This test is about the RT-02 clear, which only exists when a team
+            # opts in to labels: enable it, then bind across panes.
+            roster.update_team(ts.team, lambda d: d.config.update({"pane_labels": True}))
             rs = roster.Roster(ts.layout, "alpha")
             rs.set_status("alpha-worker", "missing")
             target = roster.ResolvedTarget("w4:p2", "term_w2", "claude", None, "w4", "w4:t1", "/tmp/new", False, "idle", {})
@@ -496,6 +500,7 @@ class MemberCrudTests(unittest.TestCase):
         with TempState() as ts:
             api = FakeApi()
             api.set_response("pane.rename", {"type": "ok"})
+            roster.update_team(ts.team, lambda d: d.config.update({"pane_labels": True}))
             roster.write_pane_record(ts.session, "term_r1", "alpha", "alpha-reviewer", 1)
             result = roster.Roster(ts.layout, "alpha").dissolve(api, timestamp="20260904T120000Z")
             self.assertEqual(result["members_cleared"], 2)
@@ -1086,9 +1091,18 @@ class AgentNameAdoptionTests(unittest.TestCase):
         self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": "OC | Infra-Herdr"}))
 
     def test_agent_names_is_off_by_default(self) -> None:
-        """Absent config reads as off: the operator's names are authoritative."""
+        """Absent config reads as off for BOTH switches: the operator's names are authoritative."""
         team = roster.Team("alpha", "", "", "")
         self.assertFalse(team.agent_names)
+        self.assertFalse(team.pane_labels)
+
+    def test_pane_labels_needs_an_explicit_true(self) -> None:
+        """Only ``true`` lets Synapse name a team's panes; absent must not."""
+        team = roster.Team("alpha", "", "", "")
+        for value in (False, None, "true", 1, {}):
+            team.config = {"pane_labels": value}
+            self.assertFalse(team.pane_labels, value)
+        team.config = {"pane_labels": True}
         self.assertTrue(team.pane_labels)
 
     def test_agent_names_needs_an_explicit_true(self) -> None:
