@@ -69,7 +69,7 @@ class SessionHelperTests(unittest.TestCase):
         self.assertIsNone(roster.session_of(sess("-rf")))
         self.assertIsNone(roster.session_of({"source": "s" * 100, "value": "x"}))
         # a path ref is kept as a path, and must be absolute
-        self.assertEqual(roster.session_of({"source": "herdr:pi", "agent": "pi", "kind": "path", "value": "/tmp/s.json"})["kind"], "path")
+        self.assertEqual(roster.session_of({"source": "herdr:pi", "agent": "pi", "kind": "path", "value": os.path.abspath("/tmp/s.json")})["kind"], "path")
         self.assertIsNone(roster.session_of({"source": "herdr:pi", "agent": "pi", "kind": "path", "value": "rel/s.json"}))
         self.assertEqual(roster.session_of({"source": "herdr:pi", "agent": "pi", "kind": "nonsense", "value": "x"})["kind"], "id")
 
@@ -112,8 +112,11 @@ class SessionHelperTests(unittest.TestCase):
             self.assertEqual(got, expected, source)
 
     def test_pi_and_omp_carry_an_absolute_path_instead_of_an_id(self):
-        for source, agent, expected in (("herdr:pi", "pi", ["pi", "--session", "/s/t.json"]), ("herdr:omp", "omp", ["omp", "--resume=/s/t.json"])):
-            self.assertEqual(roster.resume_argv({"source": source, "agent": agent, "kind": "path", "value": "/s/t.json"}), expected)
+        # An absolute path is platform-shaped: "/s/t.json" is not absolute on
+        # Windows, where Herdr reports "C:\\...". Build one the host accepts.
+        path = os.path.abspath(os.path.join("s", "t.json"))
+        for source, agent, expected in (("herdr:pi", "pi", ["pi", "--session", path]), ("herdr:omp", "omp", ["omp", "--resume={}".format(path)])):
+            self.assertEqual(roster.resume_argv({"source": source, "agent": agent, "kind": "path", "value": path}), expected)
         # every other kind is identified by an id only
         with self.assertRaises(HerdrTeamError) as ctx:
             roster.resume_argv({"source": "herdr:claude", "agent": "claude", "kind": "path", "value": "/s/t.jsonl"})
@@ -140,14 +143,14 @@ class SessionHelperTests(unittest.TestCase):
 
     def test_session_value_problem(self):
         self.assertIsNone(roster.session_value_problem("0199-abc"))
-        self.assertIsNone(roster.session_value_problem("/abs/path", "path"))
+        self.assertIsNone(roster.session_value_problem(os.path.abspath("abs/path"), "path"))
         self.assertEqual(roster.session_value_problem("", "id"), "empty")
         self.assertEqual(roster.session_value_problem(None, "id"), "empty")
         self.assertEqual(roster.session_value_problem("rel", "path"), "is not an absolute path")
         self.assertEqual(roster.session_value_problem("-x", "id"), "starts with a dash")
         self.assertIn("512", roster.session_value_problem("v" * 513, "id"))
         self.assertIn("4096", roster.session_value_problem("/" + "v" * 4096, "path"))
-        self.assertIsNone(roster.session_value_problem("/" + "v" * 600, "path"))  # a path may exceed the id cap
+        self.assertIsNone(roster.session_value_problem(os.path.abspath("v" * 600), "path"))  # a path may exceed the id cap
 
 
 # --------------------------------------------------------------------------
@@ -306,7 +309,10 @@ class DaemonSessionTests(unittest.TestCase):
         m = member_doc(self.ts, "alpha-reviewer")
         self.assertEqual((m["terminal_id"], m["pane_id"], m["status"], m["generation"]), ("term_new", "w7:p3", "active", 2))
         self.assertTrue(any("alpha-reviewer rebound by session to term_new (w7:p3)" in line for line in self.d.logged), self.d.logged)
-        self.assertIn({"target": "w7:p3", "name": "alpha-reviewer"}, [p for m_, p in self.api.calls if m_ == "agent.rename"])
+        # The pane reports no agent name. Naming the agent is opt-in
+        # (``config.agent_names``) and off here, so the roster's name is not
+        # pushed back over the operator's; the pane is still labelled.
+        self.assertEqual([p for m_, p in self.api.calls if m_ == "agent.rename"], [])
         self.assertIn({"pane_id": "w7:p3", "label": "team:alpha/reviewer"}, [p for m_, p in self.api.calls if m_ == "pane.rename"])
         restarted = board_events(self.ts, "member_restarted")
         self.assertEqual(len(restarted), 1)

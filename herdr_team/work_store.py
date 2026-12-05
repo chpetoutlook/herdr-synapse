@@ -1,0 +1,2867 @@
+"""Work-store abstraction for herdr-synapse.
+
+Provides a backend-agnostic interface over the team work system so that
+beads (bd) can be adopted in tiers without disrupting the existing
+JSON-based implementation.
+
+Modes (per-team config key ``work_backend``):
+    json          (default) existing behavior, untouched.
+    beads:tier1   one-way export: herdr-synapse stays source of truth,
+                  beads is a rigorous mirror (audit trail, dependency graph).
+    beads:tier2   bidirectional sync (status propagates both ways).
+    beads:tier3   beads-backed: beads is primary, JSON is cache.
+    beads:tier4   full integration (gates, swarms, formulas, federation).
+
+Every Beads*Store method falls back to JsonWorkStore on failure, so a Dolt
+outage never blocks work tracking.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from herdr_team import work as W
+from herdr_team.errors import EXIT_REFUSED, HerdrTeamError
+from herdr_team.platform_compat import no_window_creation_flags
+
+# Windows: prevent `bd` CLI (console subsystem) from flashing a visible console
+# window on every call. Shared helper mirrors upstream opencode windowsHide fix.
+_CREATE_NO_WINDOW = no_window_creation_flags()
+
+
+# ---------------------------------------------------------------------------
+# Mode constants
+# ---------------------------------------------------------------------------
+
+MODE_JSON = "json"
+MODE_BEADS_TIER1 = "beads:tier1"
+MODE_BEADS_TIER2 = "beads:tier2"
+MODE_BEADS_TIER3 = "beads:tier3"
+MODE_BEADS_TIER4 = "beads:tier4"
+MODE_BEADS_TIER4_PARALLEL = "beads:tier4:parallel"
+
+BEADS_MODES = {MODE_BEADS_TIER1, MODE_BEADS_TIER2, MODE_BEADS_TIER3, MODE_BEADS_TIER4, MODE_BEADS_TIER4_PARALLEL}
+
+VALID_MODES = {MODE_JSON} | BEADS_MODES
+
+
+def is_beads_mode(mode: str) -> bool:
+    return mode in BEADS_MODES
+
+
+def native_enabled(team) -> bool:
+    """Opt-in beads-native mode: parallel backend AND config.beads_native true."""
+    if get_mode(team) != MODE_BEADS_TIER4_PARALLEL:
+        return False
+    return bool(_team_config(team).get("beads_native", False))
+
+
+class NativeWriteError(RuntimeError):
+    """A bead mutation succeeded but its lifecycle comment did not (CC-01)."""
+
+
+def beads_tier(mode: str) -> int:
+    """Return the tier number (1-4) for a beads mode, or 0 for json."""
+    if mode == MODE_JSON:
+        return 0
+    if mode == MODE_BEADS_TIER4_PARALLEL:
+        return 4
+    try:
+        return int(mode.split(":tier")[-1])
+    except (ValueError, IndexError):
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# Store interface
+# ---------------------------------------------------------------------------
+
+class WorkStore:
+    """Abstract interface for a team work store."""
+
+    def load(self, team) -> Dict[str, W.Item]:
+        raise NotImplementedError
+
+    def ready(self, team) -> List[W.Item]:
+        raise NotImplementedError
+
+    def blocked(self, team) -> List[W.Item]:
+        raise NotImplementedError
+
+    def add_mirror(self, team, item: W.Item) -> Optional[str]:
+        """Mirror a herdr work item to beads. Returns bead_id or None."""
+        return None
+
+    def done_mirror(self, team, item: W.Item, outcome: str, summary: str, evidence: str) -> None:
+        pass
+
+    def claim_mirror(self, team, item: W.Item, owner: str) -> None:
+        pass
+
+    def cancel_mirror(self, team, item: W.Item) -> None:
+        pass
+
+    def reopen_mirror(self, team, item: W.Item, defect: str) -> None:
+        pass
+
+    def sync_pull(self, team) -> List[str]:
+        """Pull beads status into herdr. Returns list of changed item IDs."""
+        return []
+
+    def bead_statuses(self, team) -> Optional[Dict[str, str]]:
+        """Bead id -> stored status, or None when there is no native backend.
+
+        The batch read `work sync` uses to compare every item in one call. A
+        cache-only store has no native statuses; the default keeps every verb
+        working when a beads-native team's backend is momentarily unreachable.
+        """
+        return None
+
+    def load_item_native(self, team, wid: str) -> Optional[W.Item]:
+        """One item reconstructed from the native backend, or None when there is none.
+
+        Only a beads store can answer this; a cache-only store has no native
+        item to read. The base default is what keeps every item verb working
+        when a beads-native team's backend is momentarily unreachable: without
+        it the fallback store raised AttributeError on every verb (incident
+        2026-12-02, W-349 and all 15 open items).
+        """
+        return None
+
+    def available(self, team=None) -> bool:
+        """Whether the beads backend is reachable."""
+        return False
+
+
+# ---------------------------------------------------------------------------
+# JsonWorkStore (default, wraps existing _work module)
+# ---------------------------------------------------------------------------
+
+class JsonWorkStore(WorkStore):
+    """Default store: delegates to herdr_team.work (JSON). Zero behavior change."""
+
+    def load(self, team) -> Dict[str, W.Item]:
+        return W.load(team)
+
+    def ready(self, team) -> List[W.Item]:
+        items = W.load(team)
+        return [i for i in W.sorted_items(items) if W.is_ready(i, items)]
+
+    def blocked(self, team) -> List[W.Item]:
+        items = W.load(team)
+        return [i for i in W.sorted_items(items) if i.status == W.STATUS_BLOCKED]
+
+    def available(self, team=None) -> bool:
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Beads helpers
+# ---------------------------------------------------------------------------
+
+_BEADS_AVAILABLE_CACHE: Dict[str, Tuple[bool, float]] = {}
+_BEADS_CACHE_TTL = 30.0  # seconds
+
+# Positive-only per-team availability cache. One CLI call asked `available`
+# several times (display, nudges, then per write), paying a `bd ping` each time.
+# Only successes are cached: a failure is never hidden, so the retry/second-miss
+# fallback in get_store still really re-checks the backend.
+_TEAM_AVAILABLE_CACHE: Dict[str, float] = {}
+_TEAM_AVAILABLE_TTL = 10.0  # seconds
+
+
+def _beads_available() -> bool:
+    """Check if bd CLI is reachable (cached)."""
+    now = time.time()
+    cached = _BEADS_AVAILABLE_CACHE.get("global")
+    if cached and (now - cached[1]) < _BEADS_CACHE_TTL:
+        return cached[0]
+    try:
+        r = subprocess.run(["bd", "--ignore-schema-skew", "ping"],
+                           capture_output=True, text=True, timeout=5,
+                           creationflags=_CREATE_NO_WINDOW)
+        ok = r.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        ok = False
+    _BEADS_AVAILABLE_CACHE["global"] = (ok, now)
+    return ok
+
+
+def _team_config(team) -> Dict[str, Any]:
+    """Read team config from a doc dict, a TeamPaths, or a daemon TeamState."""
+    if hasattr(team, "config") and isinstance(team.config, dict):
+        return team.config
+    if isinstance(team, dict):
+        raw = team.get("config")
+        return raw if isinstance(raw, dict) else {}
+    tj = None
+    paths = getattr(team, "paths", None)
+    if paths is not None and hasattr(paths, "team_json"):
+        tj = paths.team_json
+    elif hasattr(team, "team_json"):
+        tj = team.team_json
+    elif hasattr(team, "team_dir"):
+        import os
+        tj = os.path.join(str(team.team_dir), "team.json")
+    if tj:
+        try:
+            import json as _j
+            import os
+            if os.path.exists(tj):
+                with open(tj, "r", encoding="utf-8") as handle:
+                    doc = _j.load(handle)
+                raw = doc.get("config")
+                return raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001 - an unreadable config means "no config"
+            pass
+    return {}
+
+
+def get_db_path(team) -> Optional[str]:
+    """Read beads_db from team config (per-team DB path). Returns None for default."""
+    config = _team_config(team)
+    return config.get("beads_db") if isinstance(config.get("beads_db"), str) else None
+
+
+def _run_bd(args: List[str], timeout: int = 15, db_path: Optional[str] = None) -> Tuple[int, str, str]:
+    """Run a bd command. Returns (returncode, stdout, stderr).
+
+    If db_path is given, passes --db <path> so each team can use its own
+    beads database (multi-team, one repo).
+    """
+    cmd = ["bd"]
+    # This host's stable bd 1.3.1 knows schema v66 while the synapse DB has
+    # been migrated to v74 (the newer bd was later reverted by another
+    # process). Reading with the skew guard refuses every command, so pass
+    # the CLI's explicit ignore flag on every invocation. Environment
+    # variables are not inherited reliably by watchdog-spawned daemons.
+    if "--ignore-schema-skew" not in args:
+        cmd += ["--ignore-schema-skew"]
+    if db_path:
+        cmd += ["--db", db_path]
+    cmd += args
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           creationflags=_CREATE_NO_WINDOW)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        return 1, "", str(e)
+
+
+def _warn_native(team, message: str) -> None:
+    """Append a WARNING line to the session daemon.log (spec §5 step 0).
+
+    Best-effort and never raises: an observability warning must not break a read.
+    """
+    try:
+        from herdr_team import paths as _paths
+        layout = None
+        team_json = None
+        if hasattr(team, "team_json"):
+            team_json = team.team_json
+            layout = getattr(team, "paths", None)
+        if layout is None and team_json:
+            # SessionPaths is the parent of the teams dir: .../sessions/<name>/teams/<team>/team.json
+            teams_dir = os.path.dirname(str(team_json))
+            session_dir = os.path.dirname(teams_dir)
+            layout = _paths.SessionPaths(session_dir)
+        log_path = layout.daemon_log if layout is not None else None
+        if log_path is not None:
+            from datetime import datetime, timezone
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            with open(str(log_path), "a", encoding="utf-8") as handle:
+                handle.write("{} WARN beads-native: {}\n".format(stamp, message))
+    except Exception:
+        pass
+
+
+def _team_label(team) -> str:
+    """Derive a beads label for a team."""
+    name = getattr(team, "name", None) or str(team)
+    # TeamPaths has .team or .name; handle both
+    if hasattr(team, "team"):
+        name = team.team
+    return "team:{}".format(name)
+
+
+def _status_to_beads(status: str) -> str:
+    mapping = {
+        W.STATUS_OPEN: "open",
+        W.STATUS_ASSIGNED: "open",  # beads encodes "assigned" as open + assignee
+        W.STATUS_IN_PROGRESS: "in_progress",
+        W.STATUS_IN_REVIEW: "in_progress",
+        W.STATUS_DONE: "closed",
+        W.STATUS_BLOCKED: "blocked",
+        W.STATUS_CANCELLED: "closed",
+        W.STATUS_FAILED: "closed",
+        W.STATUS_PARTIAL: "in_progress",
+    }
+    return mapping.get(status, "open")
+
+
+def _make_description(item: W.Item) -> str:
+    """Build a structured bead description from a herdr work item."""
+    parts = []
+    if getattr(item, "brief", None):
+        b = item.brief
+        if isinstance(b, dict):
+            for key in ("target", "deliverable", "constraints", "ownership", "acceptance"):
+                val = b.get(key)
+                if val:
+                    parts.append("{}: {}".format(key.capitalize(), val))
+    parts.append("synapse-work-id: {}".format(item.id))
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# BeadsWorkStore (Tier 1: one-way export, beads as mirror)
+# ---------------------------------------------------------------------------
+
+class BeadsWorkStore(WorkStore):
+    """Tier 1+ store: herdr-synapse stays source of truth, beads is a rigorous
+    mirror (audit trail, dependency graph, priority). Falls back to JSON on
+    any beads failure."""
+
+    def __init__(self, tier: int = 1):
+        self.tier = tier
+        self._json = JsonWorkStore()
+
+    def available(self, team=None) -> bool:
+        # Deterministic test hook (F-4): force the fail-closed path without
+        # mutating team config or waiting for a manager-nudge cycle.
+        if os.environ.get("HERDR_TEAM_FORCE_BEADS_UNAVAILABLE"):
+            return False
+        if team is not None:
+            db_path = get_db_path(team)
+            if db_path:
+                key = str(db_path)
+                cached = _TEAM_AVAILABLE_CACHE.get(key)
+                if cached is not None and (time.monotonic() - cached) < _TEAM_AVAILABLE_TTL:
+                    return True
+                # bd can be momentarily slow under concurrent agent load. A
+                # single timeout must not silently demote a beads-mode team to
+                # its cache, so retry a few times before declaring it down.
+                for attempt in range(3):
+                    try:
+                        r = subprocess.run(["bd", "--ignore-schema-skew", "--db", db_path, "ping"],
+                                           capture_output=True, text=True, timeout=10,
+                                           creationflags=_CREATE_NO_WINDOW)
+                        if r.returncode == 0:
+                            _TEAM_AVAILABLE_CACHE[key] = time.monotonic()
+                            return True
+                    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                        pass
+                    if attempt < 2:
+                        time.sleep(0.3)
+                return False
+        return _beads_available()
+
+    @staticmethod
+    def _work_id_from_labels(labels: Any) -> Optional[str]:
+        """The herdr work id a bead's labels carry, preferring the child's own id."""
+        work_labels: List[str] = []
+        epic_id = None
+        for label in labels or []:
+            if not isinstance(label, str):
+                continue
+            if label.startswith("synapse-work-id:"):
+                work_labels.append(label.split(":", 1)[1].strip())
+            elif label.startswith("synapse-epic:"):
+                epic_id = label.split(":", 1)[1].strip()
+        if not work_labels:
+            return None
+        # A child created before --no-inherit-labels may carry its epic's id too:
+        # the child's own id is the one that is not the epic.
+        return next((x for x in work_labels if x != epic_id), work_labels[-1])
+
+    def _bead_to_item(self, bead: dict, team, bead_to_w: Optional[Dict[str, str]] = None) -> W.Item:
+        """Convert a bead JSON dict to a W.Item for Tier 3."""
+        bead_id = bead.get("id", "")
+        title = bead.get("title", "")
+        status_map = {
+            "open": W.STATUS_OPEN,
+            "in_progress": W.STATUS_IN_PROGRESS,
+            "closed": W.STATUS_DONE,
+            "blocked": W.STATUS_BLOCKED,
+            "deferred": W.STATUS_OPEN,
+        }
+        bead_status = bead.get("status", "open")
+        status = status_map.get(bead_status, W.STATUS_OPEN)
+
+        # Extract W-ID from labels or description
+        w_id = self._work_id_from_labels(bead.get("labels", []))
+        epic_id = None
+        for label in bead.get("labels") or []:
+            if isinstance(label, str) and label.startswith("synapse-epic:"):
+                epic_id = label.split(":", 1)[1].strip()
+                break
+        if not w_id:
+            # Try to extract from description
+            desc = bead.get("description", "")
+            for line in desc.splitlines():
+                if line.startswith("synapse-work-id:"):
+                    w_id = line.split(":", 1)[1].strip()
+                    break
+
+        # Build brief from description
+        brief = {}
+        desc = bead.get("description", "")
+        for line in desc.splitlines():
+            line = line.strip()
+            if line.startswith("Acceptance:"):
+                brief["acceptance"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Target:"):
+                brief["target"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Deliverable:"):
+                brief["deliverable"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Constraints:"):
+                brief["constraints"] = line.split(":", 1)[1].strip()
+            elif line.startswith("Ownership:"):
+                brief["ownership"] = line.split(":", 1)[1].strip()
+
+        # Parse dates
+        created_at = bead.get("created_at", "")
+        updated_at = bead.get("updated_at", "")
+
+        # Assignee only — ``owner`` on a bead row is the Dolt/database owner
+        # (e.g. test@test.local), not the team member who owns the work.
+        owner = bead.get("assignee", None)
+        if bead_status == "open" and owner:
+            # An open bead with an assignee is a herdr "assigned" item: the
+            # daemon must nudge its owner to claim, not the manager to assign.
+            status = W.STATUS_ASSIGNED
+
+        # Dependencies: the bead graph carries them, so no extra round-trip is needed.
+        deps: List[str] = []
+        for dep in bead.get("dependencies") or []:
+            if not isinstance(dep, dict):
+                continue
+            if dep.get("type") not in ("blocks", "blocked-by", "depends-on"):
+                continue
+            other = str(dep.get("depends_on_id") or "")
+            if not other or other == str(bead.get("id") or ""):
+                continue
+            other_w = (bead_to_w or {}).get(other)
+            if other_w and other_w != (w_id or bead.get("id")):
+                deps.append(other_w)
+
+        item = W.Item(
+            id=w_id or bead_id,
+            title=title,
+            requester=bead.get("created_by", "human"),
+            created_at=created_at,
+            brief=brief,
+            owner=owner,
+            deps=deps,
+            review_by=[label.split(":", 1)[1].strip()
+                       for label in (bead.get("labels") or [])
+                       if isinstance(label, str) and label.startswith("synapse-review-by:")],
+            status=status,
+            updated_at=updated_at,
+            updated_by=bead.get("updated_by", None),
+            block_reason=None,
+            blocked_from=None,
+            attempts=[],
+            reviews=[],
+            history=[],
+            rulings=[],
+            bead_id=bead_id,
+            epic=epic_id,
+        )
+        return item
+
+    def load_beads(self, team) -> Optional[Dict[str, W.Item]]:
+        """Beads-only read. Returns None on any failure — never the JSON cache.
+
+        Manager decisions must fail closed: falling back to a cache that says
+        "assigned" when beads says "closed" generates false claim nudges.
+        """
+        if not self.available(team):
+            return None
+        db_path = get_db_path(team)
+        label = _team_label(team)
+        rc, out, err = _run_bd(["list", "--label", label, "--all", "--json"], db_path=db_path)
+        if rc != 0 or not out:
+            return None
+        try:
+            beads = json.loads(out)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(beads, list):
+            return None
+        bead_to_w: Dict[str, str] = {}
+        for bead in beads:
+            if not isinstance(bead, dict):
+                continue
+            wid = self._work_id_from_labels(bead.get("labels", []))
+            if wid:
+                bead_to_w[str(bead.get("id"))] = wid
+        items: Dict[str, W.Item] = {}
+        for bead in beads:
+            if not isinstance(bead, dict):
+                continue
+            # Fast projection only: full native reconstruction is reserved for
+            # single-item detail paths (R2 §5 "Performance"). Doing it here makes
+            # work list / verify / show pay one bd round-trip per bead.
+            item = self._bead_to_item(bead, team, bead_to_w)
+            items[item.id] = item
+        return items or None
+
+    def load_beads_with_comments(self, team) -> Optional[List[Dict[str, Any]]]:
+        """One bd read: this team's beads with each row's comments populated.
+
+        The batch counterpart of ``load_beads`` plus per-item
+        ``load_item_native``. ``--include-comments`` puts the comment bodies on
+        the row inside the same process, so a native reconstruction needs no
+        per-item `bd state` / `bd comments` / collision round-trips.
+        Returns None on any failure (never the JSON cache).
+        """
+        if not self.available(team):
+            return None
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json",
+             "--include-comments", "-n", "0"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0 or not out:
+            return None
+        try:
+            beads = json.loads(out)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(beads, list):
+            return None
+        return [b for b in beads if isinstance(b, dict)]
+
+    def load_beads_native(self, team) -> Optional[Dict[str, W.Item]]:
+        """Full native reconstruction of every bead (rebuild-cache only)."""
+        fast = self.load_beads(team)
+        if fast is None:
+            return None
+        db = get_db_path(team)
+        rc, out, _err = _run_bd(["list", "--label", _team_label(team), "--all", "--json"], db_path=db)
+        if rc != 0 or not out:
+            return None
+        try:
+            beads = json.loads(out)
+        except Exception:
+            return None
+        wid_map = {}
+        for bead in beads if isinstance(beads, list) else []:
+            if isinstance(bead, dict):
+                wid = self._work_id_from_labels(bead.get("labels", []))
+                if wid:
+                    wid_map[str(bead.get("id"))] = wid
+        items: Dict[str, W.Item] = {}
+        for bead in beads if isinstance(beads, list) else []:
+            if not isinstance(bead, dict):
+                continue
+            item = bead_to_item(team, bead, wid_map)
+            if item is None:
+                return None
+            items[item.id] = item
+        return items or None
+
+    def load_item_native(self, team, wid: str) -> Optional[W.Item]:
+        """Reconstruct ONE work item from beads (the only native detail read)."""
+        db = get_db_path(team)
+        rc, out, _err = _run_bd(
+            ["list", "--label", "synapse-work-id:{}".format(wid), "--all", "--json"], db_path=db)
+        if rc != 0 or not out:
+            return None
+        try:
+            rows = json.loads(out)
+        except Exception:
+            return None
+        for bead in rows if isinstance(rows, list) else []:
+            if not isinstance(bead, dict):
+                continue
+            item = bead_to_item(team, bead, {})
+            if item is not None and item.id == wid:
+                return item
+        return None
+
+    def load(self, team) -> Dict[str, W.Item]:
+        if self.tier >= 3 and self.available(team):
+            loaded = self.load_beads(team)
+            if loaded:
+                return loaded
+        # Fallback to JSON (Tier 1-2 or beads unavailable)
+        return self._json.load(team)
+
+    def ready(self, team) -> List[W.Item]:
+        if self.tier >= 3 and self.available(team):
+            db_path = get_db_path(team)
+            label = _team_label(team)
+            rc, out, err = _run_bd(["ready", "--label", label, "--json"], db_path=db_path)
+            if rc == 0 and out:
+                try:
+                    beads = json.loads(out)
+                    if isinstance(beads, list):
+                        items = {}
+                        for bead in beads:
+                            item = self._bead_to_item(bead, team)
+                            items[item.id] = item
+                        if items:
+                            return [i for i in W.sorted_items(items) if W.is_ready(i, items)]
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    pass
+        return self._json.ready(team)
+
+    def blocked(self, team) -> List[W.Item]:
+        if self.tier >= 3 and self.available(team):
+            db_path = get_db_path(team)
+            label = _team_label(team)
+            rc, out, err = _run_bd(["blocked", "--label", label, "--json"], db_path=db_path)
+            if rc == 0 and out:
+                try:
+                    beads = json.loads(out)
+                    if isinstance(beads, list):
+                        items = {}
+                        for bead in beads:
+                            item = self._bead_to_item(bead, team)
+                            items[item.id] = item
+                        if items:
+                            return [i for i in W.sorted_items(items) if i.status == W.STATUS_BLOCKED]
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    pass
+        return self._json.blocked(team)
+
+    def _bead_id_for_work_id(self, team, work_id: str) -> Optional[str]:
+        """Resolve a herdr work id to its bead id: local cache first, then beads."""
+        if not work_id:
+            return None
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001 - a cache read must not break the mirror
+            items = {}
+        local = items.get(work_id)
+        if local is not None and getattr(local, "bead_id", None):
+            return str(local.bead_id)
+        if not self.available(team):
+            return None
+        rc, out, err = _run_bd(
+            ["list", "--label", "synapse-work-id:{}".format(work_id), "--all", "--json"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0 or not out:
+            return None
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, list):
+            for bead in data:
+                if isinstance(bead, dict) and bead.get("id"):
+                    return str(bead["id"])
+        return None
+
+    def add_mirror(self, team, item: W.Item) -> Optional[str]:
+        """Create a bead mirroring a herdr work item. Returns bead_id or None."""
+        if not self.available(team):
+            return None
+        # Idempotent create. A JSON row can lose its ``bead_id`` while beads
+        # still holds the bead; creating unconditionally mirrors the same W-ID
+        # twice, and readers with a collision guard then refuse the item. This
+        # protects every caller, not just `work sync --push` (2026-12-05).
+        existing = self._bead_id_for_work_id(team, item.id)
+        if existing:
+            return existing
+        label = _team_label(team)
+        desc = _make_description(item)
+        args = ["create", item.title, "--description", desc, "--label", label,
+                "--label", "synapse-work-id:{}".format(item.id)]
+        if getattr(item, "run", None):
+            slug = str(item.run)
+            if slug.startswith("run:"):
+                slug = slug[4:]
+            args += ["--label", "run:{}".format(slug)]
+        if item.owner:
+            args += ["--assignee", item.owner]
+        # Tier 4b: a child of an epic is created under the epic's bead, and the
+        # parent is promoted to type=epic so bd's own epic/swarm machinery sees it.
+        if item.epic:
+            parent_bead = self._bead_id_for_work_id(team, item.epic)
+            if parent_bead:
+                # --no-inherit-labels: a child must not inherit the epic's own
+                # synapse-work-id label, or the child would answer to the epic's id.
+                args += ["--parent", parent_bead, "--no-inherit-labels",
+                         "--label", "synapse-epic:{}".format(item.epic)]
+                _run_bd(["update", parent_bead, "--type", "epic"], db_path=get_db_path(team))
+        # priority: herdr has no priority; default to 2 (medium)
+        args += ["-p", "2"]
+        if item.deps:
+            # deps added after creation
+            pass
+        rc, out, err = _run_bd(args, db_path=get_db_path(team))
+        if rc != 0:
+            return None
+        # Parse bead ID from output (bd create prints "Created issue: <id>")
+        bead_id = None
+        for line in out.splitlines():
+            if "Created" in line or "created" in line.lower():
+                parts = line.split()
+                for p in parts:
+                    if p.startswith("bd-") or "-" in p and len(p) > 4:
+                        bead_id = p.strip(".,:")
+                        break
+            # Also try: output might just be the ID
+            if bead_id is None and line.strip() and " " not in line.strip():
+                bead_id = line.strip()
+        # Add dependencies
+        if bead_id and item.deps:
+            items = self._json.load(team)
+            for dep_id in item.deps:
+                dep_item = items.get(dep_id)
+                if dep_item and getattr(dep_item, "bead_id", None):
+                    _run_bd(["dep", "add", bead_id, dep_item.bead_id], db_path=get_db_path(team))
+        return bead_id
+
+    def _resolve_bead_id(self, team, item: W.Item) -> Optional[str]:
+        """The item's bead, resolving legacy items that never stored a bead_id."""
+        stored = getattr(item, "bead_id", None)
+        if stored:
+            return str(stored)
+        return self._bead_id_for_work_id(team, item.id)
+
+    def done_mirror(self, team, item: W.Item, outcome: str, summary: str, evidence: str, owner: str = None) -> None:
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        args = ["close", bead_id, "--force"]
+        if owner:
+            args += ["--actor", owner]
+        _run_bd(args, db_path=get_db_path(team))
+        comment = "outcome: {}\nsummary: {}\nevidence: {}".format(outcome, summary, evidence)
+        _run_bd(["comment", bead_id, comment], db_path=get_db_path(team))
+
+    @staticmethod
+    def _update_assignee(bead_id: str, owner: str, status: str,
+                         db_path: Optional[str]) -> None:
+        """Set status + assignee, retrying with --force for a stale live claim.
+
+        `bd update --assignee` refuses to overwrite an in_progress claim held by
+        another actor. A herdr `work assign` is an explicit, audited reassignment
+        (it posts an unassign note to the previous owner), so retrying with
+        --force is the faithful mirror of that decision. Without this the bead
+        keeps the old assignee/status and `work verify` reports a critical
+        divergence on every reassignment.
+        """
+        args = ["update", bead_id, "--status", status, "--assignee", owner]
+        rc, _out, err = _run_bd(args, db_path=db_path)
+        if rc != 0 and "held by" in str(err or "").lower():
+            _run_bd(args + ["--force"], db_path=db_path)
+
+    def claim_mirror(self, team, item: W.Item, owner: str) -> None:
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        self._update_assignee(bead_id, owner, "in_progress", get_db_path(team))
+
+    def assign_mirror(self, team, item: W.Item, owner: str) -> None:
+        """Update bead assignee AND status when work is (re)assigned.
+
+        A reassignment closes the previous attempt, so the authoritative bead
+        must go back to open + new assignee, not stay in_progress under the old
+        owner. Without the status write, verify sees both a status and an
+        assignee divergence.
+        """
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        self._update_assignee(bead_id, owner, _status_to_beads(W.STATUS_ASSIGNED),
+                              get_db_path(team))
+
+    def cancel_mirror(self, team, item: W.Item, owner: str = None) -> None:
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        args = ["close", bead_id, "--reason", "cancelled", "--force"]
+        if owner:
+            args += ["--actor", owner]
+        _run_bd(args, db_path=get_db_path(team))
+
+    def rule_mirror(self, team, item: W.Item, outcome: str, status: str,
+                    summary: str, evidence: List[str], owner: str = None) -> None:
+        """Mirror an operator ruling into beads so a ruled item is not read
+        back as still open by the authoritative store."""
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        comment = "RULING: outcome={} status={}\nsummary: {}\nevidence: {}".format(
+            outcome, status, summary, "; ".join(evidence or []))
+        _run_bd(["comment", bead_id, comment], db_path=get_db_path(team))
+        if status in (W.STATUS_DONE, W.STATUS_CANCELLED, W.STATUS_FAILED):
+            args = ["close", bead_id, "--reason", "ruled {} ({})".format(outcome, status), "--force"]
+            if owner:
+                args += ["--actor", owner]
+            _run_bd(args, db_path=get_db_path(team))
+        elif status == W.STATUS_BLOCKED:
+            _run_bd(["update", bead_id, "--status", "blocked"], db_path=get_db_path(team))
+
+    def reopen_mirror(self, team, item: W.Item, defect: str, owner: str = None) -> None:
+        bead_id = self._resolve_bead_id(team, item)
+        if not bead_id or not self.available(team):
+            return
+        args = ["reopen", bead_id, "--force"]
+        if owner:
+            args += ["--actor", owner]
+        _run_bd(args, db_path=get_db_path(team))
+        _run_bd(["comment", bead_id, "reopened: {}".format(defect)], db_path=get_db_path(team))
+
+    def bead_statuses(self, team) -> Optional[Dict[str, str]]:
+        """Bead id -> stored status, from ONE `bd list`. None when beads is down.
+
+        `work sync` used to read every bead with its own `bd show`; one list
+        carries every status the pull comparison needs.
+        """
+        if not self.available(team):
+            return None
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0 or not out:
+            return None
+        try:
+            beads = json.loads(out)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(beads, list):
+            return None
+        statuses: Dict[str, str] = {}
+        for bead in beads:
+            if isinstance(bead, dict) and bead.get("id"):
+                statuses[str(bead["id"])] = str(bead.get("status") or "")
+        return statuses
+
+    def beads_by_work_id(self, team) -> Dict[str, str]:
+        """W-ID -> bead id, from ONE `bd list`.
+
+        ``work sync --push`` used to create a bead for every item whose JSON row
+        had lost its ``bead_id``, so an item that already had a bead got a
+        second one (2026-12-05: 6 of 7 active bead-less items already had their
+        bead). Resolving the whole team in one read keeps the guard off the
+        per-item ``bd show`` path. First bead wins, matching ``sync_pull``.
+        """
+        if not self.available(team):
+            return {}
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0 or not out:
+            return {}
+        try:
+            beads = json.loads(out)
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(beads, list):
+            return {}
+        mapping: Dict[str, str] = {}
+        for bead in beads:
+            if not isinstance(bead, dict) or not bead.get("id"):
+                continue
+            wid = self._work_id_from_labels(bead.get("labels", []))
+            if wid:
+                mapping.setdefault(wid, str(bead["id"]))
+        return mapping
+
+    def sync_pull(self, team) -> List[str]:
+        """Pull bead status into herdr work items. Returns changed IDs.
+
+        One `bd list` replaces the per-item `bd show` this used to run (a
+        ~120-bead team took 150s; the batch takes about a second). A legacy
+        item that still has no bead_id, or whose bead sits outside this team
+        label, falls back to the single-item resolution, so coverage is
+        unchanged.
+        """
+        if not self.available(team):
+            return []
+        changed: List[str] = []
+        items = self._json.load(team)
+        if not items:
+            return []
+        db_path = get_db_path(team)
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"],
+            db_path=db_path,
+        )
+        statuses: Dict[str, str] = {}
+        wid_to_bead: Dict[str, str] = {}
+        if rc == 0 and out:
+            try:
+                beads = json.loads(out)
+            except json.JSONDecodeError:
+                beads = None
+            for bead in beads if isinstance(beads, list) else []:
+                if not isinstance(bead, dict) or not bead.get("id"):
+                    continue
+                bead_id = str(bead["id"])
+                statuses[bead_id] = str(bead.get("status") or "")
+                wid = self._work_id_from_labels(bead.get("labels", []))
+                if wid:
+                    wid_to_bead.setdefault(wid, bead_id)
+        mapping = {
+            "open": W.STATUS_OPEN,
+            "in_progress": W.STATUS_IN_PROGRESS,
+            "closed": W.STATUS_DONE,
+            "blocked": W.STATUS_BLOCKED,
+        }
+        for item in items.values():
+            bead_id = str(getattr(item, "bead_id", None) or wid_to_bead.get(item.id) or "")
+            bead_status = statuses.get(bead_id) if bead_id else None
+            if bead_status is None:
+                # Fallback: a stored bead the team-label list did not carry, or
+                # a legacy item the label index could not resolve.
+                resolved = self._resolve_bead_id(team, item)
+                if not resolved:
+                    continue
+                rc2, out2, _err2 = _run_bd(["show", str(resolved), "--json"], db_path=db_path)
+                if rc2 != 0 or not out2:
+                    continue
+                try:
+                    data = json.loads(out2)
+                except json.JSONDecodeError:
+                    continue
+                bead = data[0] if isinstance(data, list) and data else data
+                if not isinstance(bead, dict):
+                    continue
+                bead_status = str(bead.get("status") or "")
+            mapped = mapping.get(bead_status)
+            if mapped and mapped != item.status:
+                changed.append(item.id)
+        return changed
+
+    # ------------------------------------------------------------------
+    # Merge-Slot Methods (Tier 4a)
+    # ------------------------------------------------------------------
+
+    def merge_slot_status(self, team) -> Dict[str, Any]:
+        """Check merge slot availability.
+
+        Returns:
+            {"available": bool, "holder": Optional[str], "raw_output": str}
+        """
+        if not self.available(team):
+            return {"available": False, "holder": None, "raw_output": ""}
+        rc, out, err = _run_bd(["merge-slot", "check", "--json"], db_path=get_db_path(team))
+        if rc != 0:
+            # Try text output if --json not supported
+            rc, out, err = _run_bd(["merge-slot", "check"], db_path=get_db_path(team))
+            if rc != 0:
+                return {"available": False, "holder": None, "raw_output": err or out}
+        try:
+            data = json.loads(out)
+            if "not found" in str(data.get("error") or "").lower():
+                return {
+                    "available": True, "holder": None, "initialized": False,
+                    "note": "merge slot has not been created yet", "raw_output": out
+                }
+            return {
+                "available": data.get("available", False),
+                "holder": data.get("holder"),
+                "initialized": True,
+                "raw_output": out
+            }
+        except json.JSONDecodeError:
+            # Parse text output
+            text = out.strip()
+            if "available" in text.lower():
+                return {"available": True, "holder": None, "raw_output": text}
+            elif "held by" in text.lower():
+                # Extract holder from "held by <name>"
+                import re
+                match = re.search(r"held by ([\w\-]+)", text)
+                holder = match.group(1) if match else None
+                return {"available": False, "holder": holder, "raw_output": text}
+            return {"available": False, "holder": None, "raw_output": text}
+
+    def merge_slot_acquire(self, team, holder: str, wait: bool = False) -> Dict[str, Any]:
+        """Acquire merge slot.
+
+        Returns:
+            {"success": bool, "error": Optional[str], "raw_output": str}
+        """
+        if not self.available(team):
+            return {"success": False, "error": "beads unavailable", "raw_output": ""}
+        args = ["merge-slot", "acquire", "--holder", holder]
+        if wait:
+            args.append("--wait")
+        rc, out, err = _run_bd(args, db_path=get_db_path(team))
+        return {
+            "success": rc == 0,
+            "error": err if rc != 0 else None,
+            "raw_output": out
+        }
+
+    def merge_slot_release(self, team, holder: str) -> Dict[str, Any]:
+        """Release merge slot.
+
+        Returns:
+            {"success": bool, "error": Optional[str], "raw_output": str}
+        """
+        if not self.available(team):
+            return {"success": False, "error": "beads unavailable", "raw_output": ""}
+        args = ["merge-slot", "release", "--holder", holder]
+        rc, out, err = _run_bd(args, db_path=get_db_path(team))
+        return {
+            "success": rc == 0,
+            "error": err if rc != 0 else None,
+            "raw_output": out
+        }
+
+    # ------------------------------------------------------------------
+    # Epic Methods (Tier 4b)
+    # ------------------------------------------------------------------
+
+    def _epic_children_beads(self, team, bead_id: str) -> List[Dict[str, Any]]:
+        """The bead rows that are children of ``bead_id`` (closed ones included)."""
+        if not bead_id or not self.available(team):
+            return []
+        rc, out, err = _run_bd(["children", bead_id, "--json"], db_path=get_db_path(team))
+        if rc != 0 or not out:
+            return []
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        return [b for b in data if isinstance(b, dict)] if isinstance(data, list) else []
+
+    @staticmethod
+    def _epic_waves(children: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Bucket children into waves by ``blocks`` depth (wave 1 = nothing blocks it).
+
+        ``bd children --json`` carries each child's dependency rows, so the wave
+        is computed from the bead graph itself and never from a local guess.
+        """
+        child_ids = {str(c.get("id")) for c in children}
+        blockers: Dict[str, List[str]] = {}
+        for child in children:
+            cid = str(child.get("id"))
+            deps = []
+            for dep in child.get("dependencies") or []:
+                if not isinstance(dep, dict):
+                    continue
+                if dep.get("type") not in ("blocks", "blocked-by", "depends-on"):
+                    continue
+                other = str(dep.get("depends_on_id") or "")
+                if other in child_ids and other != cid:
+                    deps.append(other)
+            blockers[cid] = deps
+        depth: Dict[str, int] = {}
+
+        def _depth(cid: str, seen: frozenset) -> int:
+            if cid in depth:
+                return depth[cid]
+            if cid in seen:
+                return 0  # a cycle: count it as a root instead of recursing forever
+            deps = blockers.get(cid, [])
+            value = 0 if not deps else 1 + max(_depth(d, seen | {cid}) for d in deps)
+            depth[cid] = value
+            return value
+
+        buckets: Dict[int, List[Dict[str, Any]]] = {}
+        for child in children:
+            cid = str(child.get("id"))
+            if child.get("status") == "closed":
+                continue
+            buckets.setdefault(_depth(cid, frozenset()), []).append(child)
+        out = []
+        for index in sorted(buckets):
+            wave = buckets[index]
+            out.append({
+                "wave": index + 1,
+                "total": len(wave),
+                "active": sum(1 for c in wave if c.get("status") == "in_progress"),
+                "ids": [str(c.get("id")) for c in wave],
+            })
+        return out
+
+    def epic_status(self, team, epic_id: str) -> Dict[str, Any]:
+        """Completion status for one epic, computed from beads.
+
+        Counts are bead truth (``bd children`` + ``bd ready --parent``), not the
+        local cache: an epic that is done in beads reads done here.
+        """
+        result: Dict[str, Any] = {
+            "epic": epic_id, "bead_id": None, "available": False,
+            "total": 0, "done": 0, "active": 0, "ready": 0, "blocked": 0,
+            "remaining": 0, "complete": False, "waves": [], "children": [],
+            "error": None,
+        }
+        if not self.available(team):
+            result["error"] = "beads unavailable"
+            return result
+        bead_id = self._bead_id_for_work_id(team, epic_id)
+        result["bead_id"] = bead_id
+        if not bead_id:
+            result["error"] = "epic {} has no bead yet".format(epic_id)
+            return result
+        result["available"] = True
+        beads = self._epic_children_beads(team, bead_id)
+
+        ready_ids = set()
+        rc, out, err = _run_bd(["ready", "--parent", bead_id, "--json", "-n", "0"],
+                               db_path=get_db_path(team))
+        if rc == 0 and out:
+            try:
+                data = json.loads(out)
+                if isinstance(data, list):
+                    ready_ids = {str(b.get("id")) for b in data if isinstance(b, dict)}
+            except json.JSONDecodeError:
+                pass
+
+        children = []
+        for bead in beads:
+            cid = str(bead.get("id"))
+            w_ids = []
+            for label in bead.get("labels") or []:
+                if isinstance(label, str) and label.startswith("synapse-work-id:"):
+                    w_ids.append(label.split(":", 1)[1])
+            w_id = next((x for x in w_ids if x != epic_id), w_ids[-1] if w_ids else None)
+            children.append({
+                "id": cid,
+                "work_id": w_id,
+                "title": bead.get("title"),
+                "status": bead.get("status"),
+                "assignee": bead.get("assignee"),
+                "ready": cid in ready_ids,
+                "bead_id": cid,
+            })
+
+        done = [c for c in children if c["status"] == "closed"]
+        active = [c for c in children if c["status"] == "in_progress"]
+        ready = [c for c in children if c["ready"]]
+        blocked = [c for c in children
+                   if c["status"] == "blocked" or
+                   (c["status"] in ("open", "deferred") and not c["ready"])]
+        result.update({
+            "total": len(children),
+            "done": len(done),
+            "active": len(active),
+            "ready": len(ready),
+            "blocked": len(blocked),
+            "remaining": len(children) - len(done),
+            "complete": bool(children) and all(c["status"] == "closed" for c in children),
+            "waves": self._epic_waves(beads),
+            "children": children,
+        })
+        return result
+
+    def epic_list(self, team) -> List[Dict[str, Any]]:
+        """This team's epic beads, as rows with their work id resolved."""
+        if not self.available(team):
+            return []
+        rc, out, err = _run_bd(
+            ["list", "--label", _team_label(team), "--type", "epic", "--all", "--json", "-n", "0"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0 or not out:
+            return []
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        rows = []
+        for bead in data if isinstance(data, list) else []:
+            if not isinstance(bead, dict):
+                continue
+            w_id = None
+            for label in bead.get("labels") or []:
+                if isinstance(label, str) and label.startswith("synapse-work-id:"):
+                    w_id = label.split(":", 1)[1]
+                    break
+            rows.append({"bead_id": bead.get("id"), "work_id": w_id,
+                         "title": bead.get("title"), "status": bead.get("status")})
+        return rows
+
+    def epic_close_eligible(self, team, dry_run: bool = False) -> Dict[str, Any]:
+        """Close (or preview closing) this team's epics whose children are all closed."""
+        if not self.available(team):
+            return {"available": False, "eligible": [], "closed": 0, "error": "beads unavailable"}
+        label = _team_label(team)
+        rc, out, err = _run_bd(
+            ["list", "--label", label, "--type", "epic", "--all", "--json", "-n", "0"],
+            db_path=get_db_path(team),
+        )
+        if rc != 0:
+            return {"available": True, "eligible": [], "closed": 0, "error": err or out}
+        try:
+            epics = json.loads(out) if out else []
+        except json.JSONDecodeError:
+            epics = []
+        eligible: List[Dict[str, Any]] = []
+        closed = 0
+        for epic in epics if isinstance(epics, list) else []:
+            if not isinstance(epic, dict) or epic.get("status") == "closed":
+                continue
+            bead_id = str(epic.get("id"))
+            children = self._epic_children_beads(team, bead_id)
+            if not children:
+                continue
+            if not all(c.get("status") == "closed" for c in children):
+                continue
+            w_id = None
+            for lab in epic.get("labels") or []:
+                if isinstance(lab, str) and lab.startswith("synapse-work-id:"):
+                    w_id = lab.split(":", 1)[1]
+                    break
+            entry = {"bead_id": bead_id, "work_id": w_id, "title": epic.get("title"),
+                     "children": len(children), "closed": False}
+            if not dry_run:
+                rc2, out2, err2 = _run_bd(
+                    ["close", bead_id, "--reason", "All children completed", "--force"],
+                    db_path=get_db_path(team),
+                )
+                entry["closed"] = rc2 == 0
+                if rc2 != 0:
+                    entry["error"] = err2 or out2
+                else:
+                    closed += 1
+            eligible.append(entry)
+        return {"available": True, "dry_run": dry_run, "eligible": eligible,
+                "count": len(eligible), "closed": closed, "error": None}
+
+    # ------------------------------------------------------------------
+    # Swarm Methods (Tier 4b)
+    # ------------------------------------------------------------------
+
+    def swarm_create(self, team, epic_id: str, coordinator: Optional[str] = None) -> Dict[str, Any]:
+        """Create a swarm molecule over the epic's bead."""
+        if not self.available(team):
+            return {"success": False, "error": "beads unavailable", "raw_output": ""}
+        bead_id = self._bead_id_for_work_id(team, epic_id)
+        if not bead_id:
+            return {"success": False, "error": "epic {} has no bead yet".format(epic_id),
+                    "raw_output": ""}
+        args = ["swarm", "create", bead_id]
+        if coordinator:
+            args += ["--coordinator", coordinator]
+        rc, out, err = _run_bd(args, db_path=get_db_path(team), timeout=30)
+        return {"success": rc == 0, "bead_id": bead_id, "raw_output": out,
+                "error": err if rc != 0 else None}
+
+    def swarm_status(self, team, epic_id: str) -> Dict[str, Any]:
+        """Wave/state status of the epic's swarm, computed by bd from beads."""
+        if not self.available(team):
+            return {"available": False, "error": "beads unavailable", "raw_output": ""}
+        bead_id = self._bead_id_for_work_id(team, epic_id)
+        if not bead_id:
+            return {"available": False, "error": "epic {} has no bead yet".format(epic_id),
+                    "raw_output": ""}
+        rc, out, err = _run_bd(["swarm", "status", bead_id, "--json"],
+                               db_path=get_db_path(team), timeout=30)
+        if rc != 0:
+            return {"available": False, "error": err or out, "raw_output": out}
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            return {"available": True, "bead_id": bead_id, "raw_output": out,
+                    "parsed": None, "error": None}
+        return {"available": True, "bead_id": bead_id, "raw_output": out,
+                "parsed": data, "error": None}
+
+    def swarm_validate(self, team, epic_id: str, verbose: bool = False) -> Dict[str, Any]:
+        """Validate the epic's dependency structure and report the ready fronts."""
+        if not self.available(team):
+            return {"available": False, "error": "beads unavailable", "raw_output": ""}
+        bead_id = self._bead_id_for_work_id(team, epic_id)
+        if not bead_id:
+            return {"available": False, "error": "epic {} has no bead yet".format(epic_id),
+                    "raw_output": ""}
+        args = ["swarm", "validate", bead_id]
+        if verbose:
+            args.append("--verbose")
+        rc, out, err = _run_bd(args, db_path=get_db_path(team), timeout=30)
+        return {"available": True, "bead_id": bead_id, "valid": rc == 0,
+                "raw_output": out, "error": None if rc == 0 else (err or out)}
+
+
+
+# ---------------------------------------------------------------------------
+# Tier 4 Parallel — Dual-write Mode (beads:tier4:parallel)
+# ---------------------------------------------------------------------------
+
+class Tier4ParallelWorkStore(BeadsWorkStore):
+    """
+    Tier 4 Parallel Mode — Beads-primary with parallel JSON write.
+
+    Like BeadsWorkStore (Tier 3) but also writes every operation to the local
+    JSON cache for verification. The daemon runs periodic verification
+    comparing beads vs JSON. Safe cutover to beads-only (beads:tier4) when
+    verification shows zero critical divergences.
+    """
+
+    def __init__(self):
+        super().__init__(tier=4)
+
+    # ------------------------------------------------------------------
+    # Dual-write helpers
+    # ------------------------------------------------------------------
+
+    def _json_sync_update(self, team, item: W.Item, status: str = None,
+                          owner: str = None, outcome: str = None,
+                          summary: str = None, evidence: str = None) -> None:
+        """Update JSON cache for verification purposes."""
+        try:
+            from herdr_team import store as _store
+            with _store.team_lock(team):
+                items = W.load(team)
+                if item.id in items:
+                    updated = items[item.id]
+                    if status:
+                        updated.status = status
+                    if owner:
+                        updated.owner = owner
+                    if outcome:
+                        updated.outcome = outcome
+                    if summary:
+                        updated.summary = summary
+                    if evidence:
+                        updated.evidence = evidence
+                    # Append update event
+                    event = {
+                        "id": item.id,
+                        "op": "update",
+                        "status": status,
+                        "owner": owner,
+                        "outcome": outcome,
+                        "summary": summary,
+                        "evidence": evidence,
+                        "parallel_write": True,
+                    }
+                    W.append(team, event)
+        except Exception:
+            pass  # JSON write is best-effort in parallel mode
+
+    # ------------------------------------------------------------------
+    # Override BeadsWorkStore methods for dual-write
+    # ------------------------------------------------------------------
+
+    def add_mirror(self, team, item: W.Item) -> Optional[str]:
+        """Override: create bead AND write to JSON."""
+        bead_id = super().add_mirror(team, item)
+        if bead_id:
+            self._json_sync_update(team, item)
+        return bead_id
+
+    def claim_mirror(self, team, item: W.Item, owner: str) -> None:
+        """Override: claim in beads AND write to JSON."""
+        super().claim_mirror(team, item, owner)
+        self._json_sync_update(team, item, status=W.STATUS_IN_PROGRESS, owner=owner)
+
+    def done_mirror(self, team, item: W.Item, outcome: str, summary: str,
+                    evidence: str, owner: str = None) -> None:
+        """Override: mark done in beads AND write to JSON."""
+        super().done_mirror(team, item, outcome, summary, evidence, owner)
+        self._json_sync_update(team, item, status=W.STATUS_DONE,
+                               outcome=outcome, summary=summary, evidence=evidence)
+
+    def cancel_mirror(self, team, item: W.Item, owner: str = None) -> None:
+        """Override: cancel in beads AND write to JSON."""
+        super().cancel_mirror(team, item, owner)
+        self._json_sync_update(team, item, status=W.STATUS_CANCELLED, owner=owner)
+
+    def reopen_mirror(self, team, item: W.Item, defect: str, owner: str = None) -> None:
+        """Override: reopen in beads AND write to JSON."""
+        super().reopen_mirror(team, item, defect, owner)
+        self._json_sync_update(team, item, status=W.STATUS_OPEN, owner=owner)
+
+    # ------------------------------------------------------------------
+    # Verification
+    # ------------------------------------------------------------------
+
+    def verify(self, team, verbose: bool = False) -> Dict[str, Any]:
+        """
+        Compare beads vs JSON to detect divergences.
+
+        Returns: {
+            "total": int,           # Total items in beads
+            "divergent": int,       # Items with divergence
+            "critical": int,        # High-severity divergences
+            "warning": int,         # Medium/Low-severity divergences
+            "divergences": [...],   # List of divergent items
+            "errors": [...]         # Verification errors
+        }
+        """
+        result = {
+            "total": 0,
+            "divergent": 0,
+            "critical": 0,
+            "warning": 0,
+            "divergences": [],
+            "errors": [],
+            "residue": {"issues": 0},
+            "beads_native": native_enabled(team),
+            "cache_fresh": True,
+            "stale_items": [],
+        }
+
+        if not self.available(team):
+            result["errors"].append("beads not available")
+            return result
+
+        try:
+            # Query beads directly (not via load() which returns Items)
+            db_path = get_db_path(team)
+            label = _team_label(team)
+            rc, out, err = _run_bd(["list", "--label", label, "--all", "--json"], db_path=db_path)
+            if rc != 0 or not out:
+                result["errors"].append("bd list failed: {}".format(err))
+                return result
+
+            beads = json.loads(out)
+            if not isinstance(beads, list):
+                result["errors"].append("unexpected bd list output format")
+                return result
+            
+            result["total"] = len(beads)
+            if not beads:
+                # An empty bead list while the cache has items is a broken read,
+                # not a clean team. `work verify` used to print "clean!" here.
+                try:
+                    cached = W.load(team)
+                except Exception:
+                    cached = {}
+                if cached:
+                    result["errors"].append(
+                        "bd list returned no beads but the cache has {} items".format(len(cached)))
+                    result["cache_fresh"] = False
+                return result
+
+            # Load JSON
+            try:
+                json_items = W.load(team)
+            except Exception as e:
+                result["errors"].append(f"JSON load error: {e}")
+                return result
+
+            # Build map: W-N -> json_item for easy lookup
+            json_by_w_id = {item.id: item for item in json_items.values()}
+            # Bead id -> W-N, so dependency edges can be compared as work ids.
+            bead_to_wid: Dict[str, str] = {}
+            for row in beads:
+                if not isinstance(row, dict):
+                    continue
+                for lab in (row.get("labels") or []):
+                    if isinstance(lab, str) and lab.startswith("synapse-work-id:"):
+                        bead_to_wid[str(row.get("id"))] = lab.split(":", 1)[1].strip()
+                        break
+
+            # Compare each bead
+            for bead in beads:
+                # Get W-N ID from label
+                w_id = None
+                for label_val in bead.get("labels", []):
+                    if label_val.startswith("synapse-work-id:"):
+                        w_id = label_val.replace("synapse-work-id:", "")
+                        break
+
+                if not w_id:
+                    continue  # No matching JSON item
+
+                # Find JSON item
+                json_item = json_by_w_id.get(w_id)
+                if not json_item:
+                    result["divergences"].append({
+                        "w_id": w_id,
+                        "bead_id": bead.get("id"),
+                        "beads_status": bead.get("status", ""),
+                        "json_status": "MISSING",
+                        "severity": "medium",
+                        "type": "json_missing"
+                    })
+                    result["divergent"] += 1
+                    result["warning"] += 1
+                    continue
+
+                # Compare status
+                beads_status = bead.get("status", "")
+                json_status = json_item.status
+
+                # Normalize status comparison. bd has no `in_review` status: the
+                # authoritative native dimension (awaiting/changes) carries it.
+                # Comparing raw bead status alone reported a permanent
+                # `closed vs in_review` divergence for every reviewable item.
+                beads_normalized = self._normalize_status_for_verify(bead)
+                json_normalized = json_status
+                # Only pay for the native state read where the raw comparison
+                # disagrees; doing it for every bead made verify take minutes.
+                if (beads_normalized != json_normalized and native_enabled(team)
+                        and any(str(lab).startswith("synapse-review-by:")
+                                for lab in (bead.get("labels") or []))):
+                    derived = _bead_native_status(team, bead)
+                    if derived:
+                        beads_normalized = derived
+
+                # beads has no distinct "cancelled" state: a closed bead is
+                # the authoritative equivalent of a cancelled herdr item.
+                already_aligned = (bead.get("status") == "closed" and
+                                   json_item.status == W.STATUS_CANCELLED)
+                if beads_normalized != json_normalized and not already_aligned:
+                    result["divergences"].append({
+                        "w_id": w_id,
+                        "bead_id": bead.get("id"),
+                        "beads_status": beads_status,
+                        "json_status": json_status,
+                        "severity": "high",
+                        "type": "status_mismatch"
+                    })
+                    result["divergent"] += 1
+                    result["critical"] += 1
+
+                # Compare the dependency graph too. Before this, an unwired
+                # graph (deps present in cache, absent in bd) was invisible to
+                # work verify -- exactly the silent dep-bridge defect.
+                # Dependency edges only schedule open work: on a terminal item
+                # they are inert history, and a non-native mirror cannot be
+                # corrected through the CLI (work update is refused on final
+                # items). Comparing them there produced a permanent, unfixable
+                # divergence (model-experts W-211).
+                bead_deps = set()
+                cache_deps = set(str(d) for d in (json_item.deps or []))
+                if json_item.status not in W.FINAL:
+                    for dep in (bead.get("dependencies") or []):
+                        if not isinstance(dep, dict):
+                            continue
+                        if (dep.get("dependency_type") or dep.get("type")) not in _BEAD_DEP_TYPES:
+                            continue
+                        dep_bead = str(dep.get("id") or dep.get("depends_on_id") or "")
+                        wid_dep = bead_to_wid.get(dep_bead)
+                        if wid_dep:
+                            bead_deps.add(wid_dep)
+                if json_item.status not in W.FINAL and bead_deps != cache_deps:
+                    result["divergences"].append({
+                        "w_id": w_id,
+                        "bead_id": bead.get("id"),
+                        "beads_deps": sorted(bead_deps),
+                        "json_deps": sorted(cache_deps),
+                        "severity": "high",
+                        "type": "deps_mismatch"
+                    })
+                    result["divergent"] += 1
+                    result["critical"] += 1
+
+                # Compare assignee. On a settled item the owner is historical
+                # metadata, not actionable state — a legacy mismatch there is
+                # not a divergence that should block cutover.
+                beads_assignee = bead.get("assignee", "")
+                json_assignee = json_item.owner or ""
+                if (beads_assignee and json_assignee and
+                        beads_assignee != json_assignee and
+                        json_item.status not in W.FINAL):
+                    result["divergences"].append({
+                        "w_id": w_id,
+                        "bead_id": bead.get("id"),
+                        "beads_assignee": beads_assignee,
+                        "json_assignee": json_assignee,
+                        "severity": "high",
+                        "type": "assignee_mismatch"
+                    })
+                    result["divergent"] += 1
+                    result["critical"] += 1
+
+            # Advisory residue check (F-8): gate/label/tracker/probe clutter that
+            # work-item comparison cannot see. Never changes divergence counts.
+            try:
+                from herdr_team import tier4 as _t4
+                result["residue"] = _t4.verify_residue(team)
+            except Exception as exc:  # noqa: BLE001 - advisory only
+                result["residue"] = {"issues": 0, "errors": [str(exc)]}
+
+            # Native mode: beads is authoritative; a bead/cache disagreement is a
+            # fault (CC-01), not a benign divergence.
+            if native_enabled(team):
+                try:
+                    # Fast projection plus a state read only for items whose
+                    # cache says "in review": review state lives in the native
+                    # dimension, which the projection cannot see. Full
+                    # reconstruction here cost one bd round-trip per bead.
+                    native_items = self.load_beads(team) or {}
+                    cache_items = W.load(team)
+                    stale = []
+                    bead_by_wid = {}
+                    for row in beads:
+                        if not isinstance(row, dict):
+                            continue
+                        wid_row = bead_to_wid.get(str(row.get("id")))
+                        if wid_row:
+                            bead_by_wid[wid_row] = row
+                    equivalent = (frozenset(("cancelled", "done")),
+                                  frozenset(("open", "assigned")),
+                                  frozenset(("done", "closed")))
+                    for wid, nitem in native_items.items():
+                        citem = cache_items.get(wid)
+                        if citem is None:
+                            # A cache-missing bead is already reported by the normal
+                            # divergence pass (e.g. the accepted W-TEST warning).
+                            continue
+                        if citem.status != nitem.status:
+                            # The fast projection cannot see native state or
+                            # attempt outcomes. Resolve only where it disagrees
+                            # with the cache: that keeps verify to seconds.
+                            row = bead_by_wid.get(wid)
+                            if row is not None:
+                                derived = _bead_native_status(team, row)
+                                if derived:
+                                    nitem.status = derived
+                        statuses_equal = (citem.status == nitem.status or
+                                          frozenset((citem.status, nitem.status)) in equivalent)
+                        if not statuses_equal or \
+                           set(getattr(citem, "review_by", [])) != set(nitem.review_by):
+                            stale.append(wid)
+                    # Live seats write while verify runs; a single read can see
+                    # a bead mid-write and call the cache stale. Re-check each
+                    # candidate against a fresh cache snapshot before reporting.
+                    if stale:
+                        fresh_cache = W.load(team)
+                        still_stale = []
+                        for wid in stale:
+                            citem = fresh_cache.get(wid)
+                            row = bead_by_wid.get(wid)
+                            if citem is None or row is None:
+                                still_stale.append(wid)
+                                continue
+                            derived = _bead_native_status(team, row)
+                            native_status = derived or self._normalize_status_for_verify(row)
+                            equal = (citem.status == native_status or
+                                     frozenset((citem.status, native_status)) in equivalent)
+                            label_reviewers = {
+                                str(lab).split(":", 1)[1]
+                                for lab in (row.get("labels") or [])
+                                if str(lab).startswith("synapse-review-by:")}
+                            if not equal or set(getattr(citem, "review_by", [])) != label_reviewers:
+                                still_stale.append(wid)
+                        stale = still_stale
+                    fault = native_fault(team)
+                    result["cache_fresh"] = not stale and not fault
+                    result["stale_items"] = stale
+                    if fault:
+                        result["errors"].append("native write fault: " + fault)
+                except Exception as exc:  # noqa: BLE001 - report, never crash verify
+                    result["cache_fresh"] = False
+                    result["errors"].append("native cache check failed: {}".format(exc))
+
+            # A real divergence means the derived cache cannot be trusted, even
+            # when the narrow native status/review check found no staleness.
+            if result["divergent"] > 0:
+                result["cache_fresh"] = False
+
+            # Update verify state
+            self._save_verify_state(team, result)
+
+        except Exception as e:
+            result["errors"].append(f"verification error: {e}")
+
+        return result
+
+    @staticmethod
+    def _normalize_status_for_verify(bead_or_status: Any) -> str:
+        """Map a bead (or status string) to herdr's status for comparison.
+
+        A bead that is ``open`` with an assignee is herdr's ``assigned`` —
+        ignoring the assignee reports a false status divergence on every
+        reassignment.
+        """
+        if isinstance(bead_or_status, dict):
+            bead_status = bead_or_status.get("status", "open")
+            # A settle outcome bd cannot express lives in the outcome label and
+            # the ATTEMPT comment. PARTIAL/FAILED are still "the owner has it"
+            # in bd (in_progress), so comparing raw status alone reports a
+            # permanent status_mismatch (W-359, 2026-12-02).
+            outcome = ""
+            for lab in (bead_or_status.get("labels") or []):
+                if str(lab).startswith("synapse-outcome:"):
+                    outcome = str(lab).split(":", 1)[1].strip()
+                    break
+            if bead_status in ("open", "in_progress"):
+                if outcome == "partial":
+                    return W.STATUS_PARTIAL
+                if outcome == "failed":
+                    return W.STATUS_FAILED
+            if bead_status == "open" and bead_or_status.get("assignee"):
+                return W.STATUS_ASSIGNED
+        else:
+            bead_status = bead_or_status
+        mapping = {
+            "open": W.STATUS_OPEN,
+            "in_progress": W.STATUS_IN_PROGRESS,
+            "closed": W.STATUS_DONE,
+            "blocked": W.STATUS_BLOCKED,
+            "cancelled": W.STATUS_CANCELLED,
+        }
+        return mapping.get(bead_status, W.STATUS_OPEN)
+
+    def _save_verify_state(self, team, result: Dict[str, Any]) -> None:
+        """Save verification state to work.verify.json."""
+        try:
+            from herdr_team import store as _store
+            verify_file = W.work_jsonl(team).parent / "work.verify.json"
+            state = {
+                "last_verify": _store.now_iso(),
+                "total": result["total"],
+                "divergent": result["divergent"],
+                "critical": result["critical"],
+                "warning": result["warning"],
+                "divergences": result["divergences"][:10],  # Keep top 10
+                "beads_native": result.get("beads_native", False),
+                "cache_fresh": result.get("cache_fresh", True),
+                "stale_items": result.get("stale_items", []),
+            }
+            _store.write_json(verify_file, state)
+        except Exception:
+            pass  # Best-effort
+
+    def get_verify_state(self, team) -> Dict[str, Any]:
+        """Read verification state from work.verify.json."""
+        try:
+            from herdr_team import store as _store
+            verify_file = W.work_jsonl(team).parent / "work.verify.json"
+            return _store.read_json(verify_file, default={})
+        except Exception:
+            return {}
+
+
+# ---------------------------------------------------------------------------
+# Store factory
+# ---------------------------------------------------------------------------
+
+def get_mode(team) -> str:
+    """Read work_backend from team config (doc, TeamPaths or daemon TeamState)."""
+    config = _team_config(team)
+    wb = config.get("work_backend", MODE_JSON) if isinstance(config, dict) else MODE_JSON
+    if wb not in VALID_MODES:
+        wb = MODE_JSON
+    return wb
+
+
+def get_store(team) -> WorkStore:
+    """Return the appropriate WorkStore for a team based on config."""
+    mode = get_mode(team)
+    if mode == MODE_JSON:
+        return JsonWorkStore()
+    if mode not in BEADS_MODES:
+        return JsonWorkStore()
+    if mode == MODE_BEADS_TIER4_PARALLEL:
+        store = Tier4ParallelWorkStore()
+        if native_enabled(team):
+            # A beads-native team is never handed the cache-only store: its
+            # authority is the bead, and every item verb reads the native item
+            # (load_item_native) and writes through native_write. The native
+            # store itself already degrades READS to the cache while bd is down
+            # and fails WRITES closed with NativeWriteError, so the contract
+            # survives an outage instead of dying with an AttributeError.
+            return store
+        if not store.available(team):
+            # A single timed-out ping under load must not silently switch the
+            # team to the cache: retry once before falling back.
+            time.sleep(0.5)
+            _BEADS_AVAILABLE_CACHE.clear()
+            if not store.available(team):
+                return JsonWorkStore()
+        return store
+    tier = beads_tier(mode)
+    store = BeadsWorkStore(tier=tier)
+    if not store.available(team):
+        time.sleep(0.5)
+        _BEADS_AVAILABLE_CACHE.clear()
+        if not store.available(team):
+            return JsonWorkStore()  # auto-fallback after a verified second miss
+    return store
+
+
+# ---------------------------------------------------------------------------
+# Convenience: mirror a work item to beads (Tier 1+)
+# ---------------------------------------------------------------------------
+
+def mirror_deps(team, wid: str, desired_wids: Sequence[str], mode: str = None) -> None:
+    """Mirror a work item's dependency set into beads in non-native modes."""
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON or native_enabled(team):
+        return  # native_write already applied it before the cache event
+    bead_id = _native_bead_id(team, str(wid))
+    if not bead_id:
+        return
+    _sync_bead_deps(team, bead_id, desired_wids)
+
+
+def mirror_add(team, item: W.Item, mode: str = None) -> Optional[str]:
+    """Mirror a newly created work item to beads if in beads mode."""
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return None
+    if native_enabled(team):
+        return None
+    store = get_store(team)
+    if not isinstance(store, BeadsWorkStore):
+        return None
+    return store.add_mirror(team, item)
+
+
+def mirror_done(team, item: W.Item, outcome: str, summary: str, evidence: str, owner: str = None, mode: str = None) -> None:
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    if native_enabled(team):
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.done_mirror(team, item, outcome, summary, evidence, owner=owner)
+
+
+def mirror_claim(team, item: W.Item, owner: str, mode: str = None) -> None:
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    if native_enabled(team):
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.claim_mirror(team, item, owner)
+
+
+def mirror_assign(team, item: W.Item, owner: str, mode: str = None) -> None:
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    if native_enabled(team):
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.assign_mirror(team, item, owner)
+
+
+def mirror_cancel(team, item: W.Item, owner: str = None, mode: str = None) -> None:
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    if native_enabled(team):
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.cancel_mirror(team, item, owner=owner)
+
+
+def mirror_reopen(team, item: W.Item, defect: str, owner: str = None, mode: str = None) -> None:
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    if native_enabled(team):
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.reopen_mirror(team, item, defect, owner=owner)
+
+
+def mirror_rule(team, item: W.Item, outcome: str, status: str,
+                summary: str, evidence: List[str], owner: str = None,
+                mode: str = None) -> None:
+    if native_enabled(team):
+        return
+    if mode is None:
+        mode = get_mode(team)
+    if mode == MODE_JSON:
+        return
+    store = get_store(team)
+    if isinstance(store, BeadsWorkStore):
+        store.rule_mirror(team, item, outcome, status, summary, evidence, owner=owner)
+
+
+# ---------------------------------------------------------------------------
+# Beads-native mode implementation (CC-01..CC-05)
+# ---------------------------------------------------------------------------
+
+NATIVE_DIMENSION = "synapse_review"
+_NATIVE_STATES = frozenset({"awaiting", "changes", "none"})
+_NATIVE_FAULT_FILE = "work.native-fault.json"
+
+
+def _native_fault_path(team) -> Optional[Path]:
+    try:
+        return W.work_jsonl(team).parent / _NATIVE_FAULT_FILE
+    except Exception:
+        return None
+
+
+def native_fault(team) -> Optional[str]:
+    """Return the recorded CC-01 fault text, if any."""
+    try:
+        path = _native_fault_path(team)
+        return path.read_text(encoding="utf-8") if path is not None and path.exists() else None
+    except Exception:
+        return None
+
+
+def mark_native_fault(team, detail: str) -> None:
+    """Persist a CC-01 fault so work verify can report cache_fresh:false."""
+    try:
+        path = _native_fault_path(team)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(detail)[:1000], encoding="utf-8")
+    except Exception:
+        pass
+
+
+def clear_native_fault(team) -> None:
+    try:
+        path = _native_fault_path(team)
+        if path is not None:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _nf(event: Dict[str, Any], key: str) -> Optional[str]:
+    value = event.get(key)
+    return None if value in (None, "") else str(value)
+
+
+def _nlist(value: Any) -> str:
+    if not value:
+        return "-"
+    if isinstance(value, (list, tuple)):
+        return ";".join(str(v) for v in value) or "-"
+    return str(value)
+
+
+def _native_bead_id(team, wid: str) -> str:
+    rc, out, _err = _run_bd(["list", "--label", "synapse-work-id:{}".format(wid), "--all", "--json"],
+                            db_path=get_db_path(team))
+    if rc == 0 and out:
+        try:
+            rows = json.loads(out)
+            if isinstance(rows, list) and rows:
+                return str(rows[0].get("id") or "")
+        except Exception:
+            pass
+    return ""
+
+
+def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
+    """Build the §4.2 structured comment for one event. None means no comment token exists."""
+    op = str(event.get("op") or "")
+    at = _nf(event, "at") or ""
+    by = _nf(event, "by") or actor or "human"
+    if op == W.OP_CLAIM:
+        # Carry n (attempt number) so reconstruction keys the attempt correctly;
+        # gen is the member generation, a distinct field (W-48/49, 2026-11-25).
+        return "CLAIM: owner={} n={} gen={} at={}".format(
+            by, event.get("n", 1), event.get("gen", 0), at)
+    if op == W.OP_ASSIGN:
+        # runner3 A12: ownership changes must be reconstructable (CC-01).
+        return "ASSIGN: owner={} by={} at={}".format(_nf(event, "owner") or "-", by, at)
+    if op == W.OP_UPDATE:
+        # runner3 A13: title/brief/deps/reviewer edits must reach beads. Include
+        # the new title value so the event is observably reconstructable.
+        fields = sorted(k for k in ("title", "brief", "deps", "review_by") if event.get(k) is not None)
+        return "UPDATE: fields={} title={} by={} at={}".format(
+            _nlist(fields) or "-", _nf(event, "title") or "-", by, at)
+    if op == W.OP_SETTLE:
+        # ATTEMPT #<n> must use the attempt number (event["n"]), not the member
+        # generation (event["gen"]). The parser keys attempts by this n; using
+        # gen produced "ATTEMPT #8" for attempt #1 (W-48, 2026-11-25).
+        n = event.get("n", event.get("gen", 1))
+        return ("ATTEMPT #{}: owner={} gen={} claimed={} settled={} outcome={} summary={} "
+                "deliverables={} evidence={} submissions={} closed=true").format(
+                    n, by, event.get("gen", 0), _nf(event, "claimed_at") or "-", at,
+                    _nf(event, "outcome") or "-", _nf(event, "summary") or "-",
+                    _nlist(event.get("deliverables")), _nlist(event.get("evidence")),
+                    int(event.get("submissions") or 1))
+    if op == W.OP_REVIEW:
+        verdict = _nf(event, "verdict") or "approved"
+        head = "REVIEW APPROVED" if verdict == "approved" else "REVIEW CHANGES"
+        return "{}: by={} at={} note={}".format(head, by, at, _nf(event, "note") or "-")
+    if op == W.OP_RULE:
+        return "RULING: outcome={} status={} by={} at={}\nsummary: {}\nevidence: {}".format(
+            _nf(event, "outcome") or "-", _nf(event, "status") or "-", by, at,
+            _nf(event, "summary") or "-", _nlist(event.get("evidence")))
+    if op == W.OP_REOPEN:
+        return "REOPENED: defect={} by={} at={}".format(_nf(event, "reason") or "-", by, at)
+    if op == W.OP_CLOSE:
+        return "CLOSED: note={} by={} at={}".format(_nf(event, "note") or "-", by, at)
+    if op == W.OP_CANCEL:
+        return "CANCELLED: reason={} by={} at={}".format(_nf(event, "reason") or "-", by, at)
+    if op == W.OP_BLOCK:
+        return "BLOCKED: reason={} by={} at={} blocked_from={}".format(
+            _nf(event, "reason") or "-", by, at, _nf(event, "blocked_from") or "-")
+    if op == W.OP_UNBLOCK:
+        return "UNBLOCKED: by={} at={}".format(by, at)
+    return None
+
+
+_BEAD_DEP_TYPES = frozenset({"blocks", "blocked-by", "depends-on"})
+
+
+def _sync_bead_deps(team, bead_id: str, desired_wids: Sequence[str]) -> None:
+    """Make the authoritative bead's dependency set match the work item.
+
+    A native `work update --deps` used to be a no-op: only a comment was
+    written, so `bd show` still reported dependency_count=0 while the derived
+    cache claimed the edges existed. Any failed `bd dep add/remove` raises
+    NativeWriteError so the cache event is NOT appended and the fault marker
+    is set -- never a silent rc=0 with an unwired graph.
+    """
+    db = get_db_path(team)
+    rc, out, err = _run_bd(["show", bead_id, "--json"], db_path=db)
+    if rc != 0 or not out:
+        raise NativeWriteError("cannot read bead {} deps: {}".format(bead_id, (err or out)[:200]))
+    try:
+        rows = json.loads(out)
+    except Exception:
+        raise NativeWriteError("unparseable bead {} for deps".format(bead_id))
+    bead = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
+    current = set()
+    for dep in (bead.get("dependencies") or []):
+        if not isinstance(dep, dict):
+            continue
+        # bd 1.3.1 returns different shapes from different commands:
+        #   bd show --json : {"id": ..., "dependency_type": "blocks", ...}
+        #   bd list --json : {"depends_on_id": ..., "type": "blocks", ...}
+        # Reading only one shape made `current` always empty, so dep removals
+        # were dead code while adds looked fine.
+        dep_type = dep.get("dependency_type") or dep.get("type")
+        if dep_type not in _BEAD_DEP_TYPES:
+            continue  # parent-child edges belong to epics, not work deps
+        dep_id = str(dep.get("id") or dep.get("depends_on_id") or "")
+        if dep_id and dep_id != bead_id:
+            current.add(dep_id)
+    desired = set()
+    for wid in (desired_wids or []):
+        dep_bead = _native_bead_id(team, str(wid))
+        if not dep_bead:
+            raise NativeWriteError("no bead for dependency {} (parent {})".format(wid, bead_id))
+        desired.add(dep_bead)
+    for dep_bead in sorted(desired - current):
+        rc, out, err = _run_bd(["dep", "add", bead_id, dep_bead], db_path=db)
+        if rc != 0:
+            raise NativeWriteError("dep add {} -> {} failed: {}".format(
+                bead_id, dep_bead, (err or out)[:200]))
+    for dep_bead in sorted(current - desired):
+        rc, out, err = _run_bd(["dep", "remove", bead_id, dep_bead], db_path=db)
+        if rc != 0:
+            raise NativeWriteError("dep remove {} -> {} failed: {}".format(
+                bead_id, dep_bead, (err or out)[:200]))
+
+
+def sync_bead_deps(team, wid: str, desired_wids: Sequence[str]) -> None:
+    """Wire a work item's dependency edges in bd after a native create.
+
+    ``add_mirror`` resolves dependencies through the *derived cache's*
+    ``item.bead_id`` field. Native mode never writes that field (the bead is
+    found by its ``synapse-work-id`` label), so a bead created natively with
+    ``--deps`` had ``dependency_count=0`` while the cache claimed an ordered
+    graph -- and a native formula's step chain was created unordered. Resolve
+    the bead by label and make its edges match the item.
+    """
+    bead_id = _native_bead_id(team, str(wid))
+    if not bead_id:
+        raise NativeWriteError("no bead for {} when wiring deps".format(wid))
+    _sync_bead_deps(team, bead_id, desired_wids)
+
+
+def _native_bead_labels(team, bead_id: str) -> List[str]:
+    """Labels on one bead (used to decide whether a submit awaits review)."""
+    return [str(x) for x in (_native_bead(team, bead_id).get("labels") or []) if isinstance(x, str)]
+
+
+def _native_bead(team, bead_id: str) -> Dict[str, Any]:
+    """One bead row from `bd show`, or {} when it cannot be read."""
+    rc, out, _err = _run_bd(["show", bead_id, "--json"], db_path=get_db_path(team))
+    if rc != 0 or not out:
+        return {}
+    try:
+        rows = json.loads(out)
+    except Exception:
+        return {}
+    return rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
+
+
+def _bead_native_status(team, bead: Dict[str, Any]) -> Optional[str]:
+    """Status implied by the native model: state dimension first, then comments."""
+    bead_id = str(bead.get("id") or "")
+    if not bead_id:
+        return None
+    db = get_db_path(team)
+    rc, out, _err = _run_bd(["state", bead_id, NATIVE_DIMENSION], db_path=db)
+    state = out.strip() if rc == 0 else ""
+    # bd 1.3.1 prints "(no synapse_review state set)" with rc=0; that sentence is
+    # not a state and must not suppress comment-derived status.
+    if state.startswith("(no ") or "no " + NATIVE_DIMENSION + " state" in state:
+        state = ""
+    if state == "awaiting":
+        return W.STATUS_IN_REVIEW
+    if state == "changes":
+        return W.STATUS_CHANGES
+    rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
+    if rc != 0 or not out:
+        return None
+    try:
+        comments = json.loads(out)
+    except Exception:
+        return None
+    return parse_native_comments(comments).get("status")
+
+
+def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Optional[str]:
+    """CC-01: bead mutation + structured comment as one logical event.
+
+    On comment/state failure raises NativeWriteError. The caller must then NOT
+    append the derived work.jsonl event, and must call mark_native_fault().
+    """
+    op = str(event.get("op") or "")
+    wid = str(event.get("id") or "")
+    db = get_db_path(team)
+    bead_id = ""
+    if op == W.OP_CREATE:
+        item = W.Item(
+            id=wid, title=str(event.get("title") or ""), requester=str(actor or "human"),
+            created_at=str(event.get("at") or ""), owner=event.get("owner"),
+            deps=list(event.get("deps") or []), review_by=list(event.get("review_by") or []),
+            epic=event.get("epic"), run=event.get("run"))
+        bead_id = BeadsWorkStore().add_mirror(team, item) or ""
+        for reviewer in (event.get("review_by") or []):
+            _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
+    else:
+        bead_id = _native_bead_id(team, wid)
+    if not bead_id:
+        raise NativeWriteError("no bead for {} (op={})".format(wid, op))
+
+    # 1. authoritative bead mutation
+    rc, out, err = 0, "", ""
+    settle_waiting = False
+    if op == W.OP_CLAIM:
+        # A closed bead is finished work. `bd update --status in_progress` will
+        # happily reopen it (probed 2026-12-05), so the claim has to refuse on
+        # the bead's own status before asking bd to change it. This is what
+        # resurrected approved W-418 as in_progress after its review.
+        bead_row = _native_bead(team, bead_id)
+        if str(bead_row.get("status") or "") in ("closed", "done"):
+            raise HerdrTeamError(
+                "work_not_claimable",
+                "{} is closed; reopen it first: herdr-synapse work reopen {} \"why\"".format(wid, wid),
+                EXIT_REFUSED, {"id": wid, "status": W.STATUS_DONE},
+            )
+        argv = ["update", bead_id, "--status", "in_progress",
+                "--assignee", str(event.get("by") or actor or "")]
+        rc, out, err = _run_bd(argv, db_path=db)
+        if rc == 0:
+            # A new attempt starts clean: a stale awaiting/changes state would
+            # make a working item read back as still in review.
+            _run_bd(["set-state", bead_id, "{}={}".format(NATIVE_DIMENSION, "none"),
+                     "--reason", "work claim {}".format(wid)], db_path=db)
+    elif op == W.OP_SETTLE:
+        outcome = _nf(event, "outcome") or "succeeded"
+        labels = _native_bead_labels(team, bead_id)
+        reviewer_labels = [lab.split(":", 1)[1] for lab in labels
+                           if lab.startswith("synapse-review-by:")]
+        # A reviewer named at create time can be missing from the bead label
+        # list (failed/omitted label write). Closing on that absence made a
+        # submitted item read back as finished; trust the item's declared
+        # reviewers and repair the label so the bead self-describes the gate.
+        if not reviewer_labels:
+            try:
+                cached_item = W.load(team).get(wid)
+                reviewer_labels = list(getattr(cached_item, "review_by", None) or [])
+            except Exception:  # noqa: BLE001 - cache is advisory here
+                reviewer_labels = []
+            for reviewer in reviewer_labels:
+                _run_bd(["label", "add", bead_id,
+                         "synapse-review-by:{}".format(reviewer)], db_path=db)
+        settle_waiting = outcome == "succeeded" and bool(reviewer_labels)
+        if settle_waiting:
+            # `work done` submits for review; it is NOT approval. Closing the
+            # bead here made an in-review item indistinguishable from a
+            # finished one, so reconstruction read it back as done and work
+            # verify reported a permanent `closed vs in_review` divergence.
+            rc, out, err = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+            if rc != 0:
+                _run_bd(["reopen", bead_id], db_path=db)
+                rc, out, err = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+        elif outcome == "partial":
+            rc, out, err = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+        else:
+            rc, out, err = _run_bd(["close", bead_id, "--force"], db_path=db)
+    elif op in (W.OP_CLOSE, W.OP_CANCEL):
+        rc, out, err = _run_bd(["close", bead_id, "--force"], db_path=db)
+    elif op == W.OP_RULE:
+        # A ruling decides the item, so it must move the bead too. Writing only
+        # the RULING comment left `bd ready` listing an item herdr considered
+        # decided (work rule had no native status branch).
+        ruled_status = _nf(event, "status") or ""
+        target = _status_to_beads(ruled_status)
+        if target == "closed":
+            rc, out, err = _run_bd(["close", bead_id, "--force"], db_path=db)
+        elif target:
+            rc, out, err = _run_bd(["update", bead_id, "--status", target], db_path=db)
+    elif op == W.OP_REOPEN:
+        # bd 1.3.1 'reopen' accepts only -r/--reason; --force is invalid
+        # (runner3 A08, 2026-11-25). Legacy mirror used --force; native must not.
+        reason = _nf(event, "reason") or _nf(event, "defect")
+        argv = ["reopen", bead_id]
+        if reason:
+            argv += ["--reason", reason]
+        rc, out, err = _run_bd(argv, db_path=db)
+    elif op == W.OP_BLOCK:
+        rc, out, err = _run_bd(["update", bead_id, "--status", "blocked"], db_path=db)
+    elif op == W.OP_UNBLOCK:
+        rc, out, err = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+    elif op == W.OP_ASSIGN:
+        rc, out, err = _run_bd(["update", bead_id, "--assignee", str(event.get("owner") or "")], db_path=db)
+    elif op == W.OP_UPDATE:
+        # runner3 A13: native update was a no-op. Apply title via bd update,
+        # brief via description, deps/reviewers via labels. Best-effort per field
+        # so a partial update still records the rest; failures surface as errors.
+        if event.get("title") is not None:
+            rc, out, err = _run_bd(["update", bead_id, "--title", str(event["title"])], db_path=db)
+            if rc != 0:
+                raise NativeWriteError("update title failed for {}: {}".format(wid, (err or out)[:200]))
+        brief = event.get("brief")
+        if isinstance(brief, dict) and brief:
+            desc_lines = ["{}: {}".format(k, v) for k, v in brief.items() if v]
+            if desc_lines:
+                # The W-ID label is the source of truth; the description's
+                # `synapse-work-id:` line is a legacy fallback for beads that
+                # predate labels. Never overwrite it with a brief update.
+                desc_lines.insert(0, "synapse-work-id: {}".format(wid))
+                rc, out, err = _run_bd(["update", bead_id, "--description", "; ".join(desc_lines)], db_path=db)
+                if rc != 0:
+                    _warn_native(team, "update description failed for {}: {}".format(wid, (err or out)[:200]))
+        for reviewer in (event.get("review_by") or []):
+            if reviewer:
+                _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
+        # A deps update must reach bd's dependency graph, not just the cache and
+        # an UPDATE comment. _sync_bead_deps is idempotent and raises on any
+        # failed dep add/remove, so a silently unwired graph is impossible.
+        if "deps" in event:
+            _sync_bead_deps(team, bead_id, event.get("deps") or [])
+        rc, out, err = 0, "", ""  # update success defined by individual field ops above
+    if rc != 0:
+        raise NativeWriteError("bead mutation failed for {} ({}): {}".format(wid, op, (err or out)[:200]))
+
+    # 2. CC-04: native review state dimension (atomic, with event bead).
+    # On approval the item is settled: close the bead and clear review state to
+    # 'none'; on changes the owner gets it back (reopened, in progress) with
+    # state=changes (runner3 A05).
+    if op == W.OP_REVIEW:
+        verdict = _nf(event, "verdict") or "approved"
+        if verdict == "approved":
+            rc, out, err = _run_bd(["close", bead_id, "--force"], db_path=db)
+            if rc != 0:
+                raise NativeWriteError("review approval close failed for {}: {}".format(
+                    wid, (err or out)[:200]))
+            value = "none"
+        else:
+            # `changes` returns the item to its owner. Leaving the bead closed
+            # made the next `work claim` fail and hid the item from bd ready.
+            upd_rc, _o, _e = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+            if upd_rc != 0:
+                _run_bd(["reopen", bead_id], db_path=db)
+                _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+            value = "changes"
+        rc, out, err = _run_bd(["set-state", bead_id, "{}={}".format(NATIVE_DIMENSION, value),
+                                "--reason", "work review {}".format(wid)], db_path=db)
+        if rc != 0:
+            raise NativeWriteError("review state failed for {}: {}".format(wid, (err or out)[:200]))
+    elif op == W.OP_SETTLE:
+        # The native state dimension is what makes "submitted" recoverable:
+        # awaiting = in review, none = finished. Without it a submitted item
+        # and a finished item look identical in bd.
+        value = "awaiting" if settle_waiting else "none"
+        rc, out, err = _run_bd(["set-state", bead_id, "{}={}".format(NATIVE_DIMENSION, value),
+                                "--reason", "work done {}".format(wid)], db_path=db)
+        if rc != 0:
+            raise NativeWriteError("settle state failed for {}: {}".format(wid, (err or out)[:200]))
+    elif op in (W.OP_CLOSE, W.OP_CANCEL):
+        # Terminal: never leave a stale `awaiting` state behind.
+        s_rc, s_out, s_err = _run_bd(
+            ["set-state", bead_id, "{}={}".format(NATIVE_DIMENSION, "none"),
+             "--reason", "work {}".format(op)], db_path=db)
+        if s_rc != 0:
+            _warn_native(team, "state clear failed for {}: {}".format(wid, (s_err or s_out)[:120]))
+
+    # 2b. runner3 A03/A04: non-success outcomes need their synapse-outcome label.
+    if op == W.OP_SETTLE:
+        outcome = _nf(event, "outcome") or ""
+        if outcome in ("failed", "partial"):
+            _run_bd(["label", "add", bead_id, "synapse-outcome:{}".format(outcome)], db_path=db)
+
+    # 3. CC-01: lifecycle comment. Failure is an explicit error, never a silent success.
+    comment = _native_comment(event, str(actor or "human"))
+    if comment:
+        rc, out, err = _run_bd(["comments", "add", bead_id, comment], db_path=db)
+        if rc != 0:
+            raise NativeWriteError("lifecycle comment failed after bead mutation for {}: {}".format(
+                wid, (err or out)[:200]))
+    return bead_id
+
+
+def _split_value(text: str, key: str) -> Optional[str]:
+    """Read a space-delimited key=value token from a structured comment line."""
+    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\s;]*)", text or "")
+    if not m:
+        return None
+    value = m.group(1).strip()
+    return None if value in ("", "-") else value
+
+
+def _split_tail(text: str, key: str) -> Optional[str]:
+    """Read a free-text key= value that runs to the end of the line."""
+    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\n]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", text or "")
+    if not m:
+        return None
+    value = m.group(1).strip()
+    return None if value in ("", "-") else value
+
+
+def _colon_value(text: str, key: str) -> Optional[str]:
+    """Read a `key: value` continuation line (RULING summary/evidence)."""
+    m = re.search(r"(?:^|\n)\s*" + re.escape(key) + r":\s*([^\n]*)", text or "")
+    if not m:
+        return None
+    value = m.group(1).strip()
+    return None if value in ("", "-") else value
+
+
+def _split_list_value(text: str, key: str) -> Optional[str]:
+    """Read a semicolon-separated list token (delimiters are part of the value)."""
+    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*)", text or "")
+    if not m:
+        return None
+    value = m.group(1).strip()
+    return None if value in ("", "-") else value
+
+
+def _split_items(value: Optional[str]) -> List[str]:
+    if not value:
+        return []
+    return [part.strip() for part in re.split(r"[;/]", value) if part.strip()]
+
+
+def parse_native_comments(comments: Any) -> Dict[str, Any]:
+    """Parse §4.2 structured comments into reconstruction fields (R2 §5)."""
+    out: Dict[str, Any] = {
+        "attempts": [], "reviews": [], "rulings": [], "history": [],
+        "review_by": [], "block_reason": None, "blocked_from": None,
+        "submissions": 0, "closed": False, "status": None,
+    }
+    rows = comments if isinstance(comments, list) else []
+    for row in sorted(rows, key=lambda c: str(c.get("created_at") or "") if isinstance(c, dict) else ""):
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("text") or "")
+        line = text.splitlines()[0] if text.splitlines() else ""
+        by = _split_value(line, "by") or str(row.get("author") or "human")
+        at = _split_value(line, "at") or str(row.get("created_at") or "")
+        try:
+            if line.startswith("ASSIGN:"):
+                # runner3 A12: ownership change visible in reconstruction.
+                out["history"].append({"op": "assigned", "owner": _split_value(line, "owner"),
+                                       "at": at, "by": by})
+            elif line.startswith("UPDATE:"):
+                # runner3 A13: record that an edit happened (fields named).
+                out["history"].append({"op": "updated", "fields": _split_value(line, "fields"),
+                                       "at": at, "by": by})
+            elif line.startswith("CLAIM:"):
+                gen = int(_split_value(line, "gen") or 0)
+                # ATTEMPT #N is keyed by the attempt number (n), not the member
+                # generation. New comments carry n= explicitly; old ones (W-48)
+                # did not, so fall back to gen for backward compatibility.
+                n = int(_split_value(line, "n") or 0) or gen or len(out["attempts"]) + 1
+                existing = next((a for a in out["attempts"] if a["n"] == n), None)
+                owner = _split_value(line, "owner") or by
+                if existing is not None:
+                    # The bead comment is written before the event is validated
+                    # (CC-01), so a refused re-claim can leave a claim for an
+                    # attempt number that already exists. A claim naming a
+                    # *settled* attempt is a phantom -- it never moved the item
+                    # (W-418 collected two after its review approved). A claim
+                    # on an attempt still open is a real re-claim: keep the
+                    # newest claimed_at and do not duplicate the attempt
+                    # (W-425 read back as three attempts numbered 1).
+                    if existing.get("settled_at"):
+                        out["history"].append({"op": "claim_ignored", "n": n, "at": at, "by": by})
+                    else:
+                        existing["claimed_at"] = at
+                        existing["owner"] = owner
+                        existing["gen"] = gen or existing.get("gen")
+                        out["status"] = W.STATUS_IN_PROGRESS
+                    continue
+                out["attempts"].append({
+                    "n": n, "owner": owner,
+                    "gen": gen, "claimed_at": at,
+                    "settled_at": None, "outcome": None, "summary": None,
+                    "deliverables": [], "evidence": [], "submissions": 0, "closed": False,
+                })
+                # A real claim starts a new attempt: it is newer truth than an
+                # earlier REVIEW CHANGES and the bead's state label is reset to
+                # "none" by the same write. Without this the comment-derived
+                # status stayed changes_requested, the supervisor re-claimed on
+                # every pass, and each pass appended another CLAIM comment
+                # (W-425, 2026-12-05). A claim_ignored phantom (settled attempt)
+                # deliberately does NOT reach this line.
+                out["status"] = W.STATUS_IN_PROGRESS
+            elif line.startswith("ATTEMPT #"):
+                match = re.match(r"ATTEMPT #(\d+)", line)
+                if not match:
+                    continue
+                n = int(match.group(1))
+                attempt = next((a for a in out["attempts"] if a["n"] == n), None)
+                if attempt is None:
+                    attempt = {"n": n, "owner": by, "gen": 0, "claimed_at": at,
+                               "settled_at": None, "outcome": None, "summary": None,
+                               "deliverables": [], "evidence": [], "submissions": 0, "closed": False}
+                    out["attempts"].append(attempt)
+                attempt.update({
+                    "settled_at": _split_value(line, "settled"),
+                    "outcome": _split_value(line, "outcome"),
+                    "summary": _split_tail(line, "summary"),
+                    "deliverables": _split_items(_split_list_value(line, "deliverables")),
+                    "evidence": _split_items(_split_list_value(line, "evidence")),
+                    "submissions": int(_split_value(line, "submissions") or 0),
+                    "closed": str(_split_value(line, "closed")).lower() == "true",
+                })
+                # A settle is the newer truth: it supersedes an earlier verdict.
+                # W-359 was reviewed "changes" at 17:34 and then settled PARTIAL
+                # at 21:27; keeping the review status reported changes_requested
+                # when the item was in fact waiting on a ruling (2026-12-02).
+                if attempt.get("settled_at"):
+                    out["status"] = None
+            elif line.startswith("REVIEW REQUESTED:"):
+                out["reviews"].append({"op": "requested", "by": by, "at": at})
+                if by not in out["review_by"]:
+                    out["review_by"].append(by)
+                out["status"] = W.STATUS_IN_REVIEW
+            elif line.startswith("REVIEW APPROVED:") or line.startswith("REVIEW CHANGES:"):
+                approved = line.startswith("REVIEW APPROVED:")
+                out["reviews"].append({"op": "approved" if approved else "changes", "by": by, "at": at,
+                                       "note": _split_tail(line, "note")})
+                out["status"] = W.STATUS_DONE if approved else W.STATUS_CHANGES
+            elif line.startswith("RULING:"):
+                out["rulings"].append({
+                    "outcome": _split_value(line, "outcome"), "status": _split_value(line, "status"),
+                    "summary": _split_tail(text, "summary") or _colon_value(text, "summary"),
+                    "by": by, "at": at,
+                    "evidence": _split_items(_split_list_value(text, "evidence") or _colon_value(text, "evidence")),
+                })
+                state = _split_value(line, "status")
+                if state in W.RULING_STATUSES:
+                    out["status"] = state
+            elif line.startswith("BLOCKED:"):
+                out["block_reason"] = _split_tail(line, "reason") or ""
+                out["blocked_from"] = _split_value(line, "blocked_from")
+                out["status"] = W.STATUS_BLOCKED
+                out["history"].append({"op": "blocked", "reason": out["block_reason"], "at": at, "by": by})
+            elif line.startswith("UNBLOCKED:"):
+                out["block_reason"] = None
+                out["blocked_from"] = None
+                out["status"] = None  # the bead's own status is authoritative again
+                out["history"].append({"op": "unblocked", "at": at, "by": by})
+            elif line.startswith(("CLOSED:", "REOPENED:", "CANCELLED:")):
+                op_name = line.split(":")[0].lower()
+                if op_name == "closed":
+                    out["status"] = W.STATUS_DONE
+                elif op_name == "cancelled":
+                    out["status"] = W.STATUS_CANCELLED
+                else:
+                    out["status"] = W.STATUS_IN_PROGRESS if out["attempts"] else None
+                out["history"].append({"op": op_name, "at": at, "by": by})
+        except (ValueError, TypeError):
+            continue  # malformed line: skip, never fail the read
+    # Derive a status when no explicit status comment exists. This is the
+    # difference between "submitted, awaiting review" and "approved": native
+    # `work done` closes the bead (see native_write), so a closed bead with a
+    # settled attempt and no verdict is IN_REVIEW, not DONE. Without this,
+    # every submitted item read back as done and work verify reported a
+    # permanent `closed vs in_review` divergence.
+    if out["status"] is None:
+        # The newest of the two terminal-ish events decides. Comment order is
+        # not enough: attempts are keyed by number, not time, so a review can
+        # sort after a later settle in the list (W-359, 2026-12-02).
+        timeline: List[Any] = []
+        for rev in out["reviews"]:
+            timeline.append((str(rev.get("at") or ""), "review", rev))
+        for att in out["attempts"]:
+            if att.get("settled_at"):
+                timeline.append((str(att.get("settled_at") or ""), "settle", att))
+        timeline.sort(key=lambda e: e[0])
+        last_review = ""
+        last_settle = None
+        if timeline:
+            kind, payload = timeline[-1][1], timeline[-1][2]
+            if kind == "review":
+                last_review = payload.get("op") or ""
+            else:
+                last_settle = payload
+        if last_review == "approved":
+            out["status"] = W.STATUS_DONE
+        elif last_review == "changes":
+            out["status"] = W.STATUS_CHANGES
+        else:
+            if last_settle is not None:
+                outcome = str(last_settle.get("outcome") or "").strip()
+                if outcome == "partial":
+                    out["status"] = W.STATUS_PARTIAL
+                elif outcome in ("failed", "cancelled"):
+                    out["status"] = W.STATUS_FAILED
+                # A successful settle is deliberately NOT derived here: the
+                # native state dimension (awaiting) carries "in review", and a
+                # closed bead with no state and no verdict is genuinely done.
+            elif out["attempts"]:
+                out["status"] = W.STATUS_IN_PROGRESS
+    return out
+
+
+def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]] = None,
+                 snapshot: bool = False,
+                 wid_counts: Optional[Dict[str, int]] = None) -> Optional[W.Item]:
+    """R2 §5 reconstruction: bd state -> comments -> labels -> bead status.
+
+    ``snapshot=True`` means ``bead`` came from a single
+    ``load_beads_with_comments`` read: the review state is taken from the row's
+    synapse_review label (``bd state`` is documented as a label query) and the
+    comments from the row, so one batch read reconstructs every item with no
+    per-item bd call.
+    """
+    if not isinstance(bead, dict):
+        return None
+    base = BeadsWorkStore()._bead_to_item(bead, team, bead_to_w or {})
+    bead_id = str(bead.get("id") or "")
+    db = get_db_path(team)
+
+    # W-ID collision guard: fail closed on ambiguous labels (R2 §5 step 1).
+    wid = base.id
+    if snapshot:
+        if (wid_counts or {}).get(wid, 0) > 1 and not str(getattr(base, "bead_id", "") or ""):
+            return None
+    else:
+        rc, out, _err = _run_bd(["list", "--label", "synapse-work-id:{}".format(wid), "--all", "--json"], db_path=db)
+        if rc == 0 and out:
+            try:
+                rows = json.loads(out)
+                if isinstance(rows, list) and len(rows) > 1:
+                    if not str(getattr(base, "bead_id", "") or ""):
+                        return None
+            except Exception:
+                pass
+
+    # Authoritative native review state first (CC-04 / R2 precedence).
+    _label_review = ""
+    for _lab in (bead.get("labels") or []):
+        if str(_lab).startswith(NATIVE_DIMENSION + ":"):
+            _label_review = str(_lab).split(":", 1)[1].strip()
+            break
+    if snapshot:
+        # bd state is "the current value of a state dimension from an issue's
+        # labels", so the snapshot row's label IS the authoritative value.
+        state = _label_review
+        if state.startswith("(no "):
+            state = ""
+    else:
+        rc, out, _err = _run_bd(["state", bead_id, NATIVE_DIMENSION], db_path=db)
+        state = out.strip() if rc == 0 else ""
+        # bd 1.3.1 prints "(no synapse_review state set)" with rc=0 instead of
+        # returning empty. Treating that sentence as a real state blocked every
+        # comment-derived status (a partial/failed attempt read back as done).
+        if state.startswith("(no ") or "no " + NATIVE_DIMENSION + " state" in state:
+            state = ""
+        # Spec §5 step 0: warn (never silently pick) when the label cache
+        # disagrees with the authoritative bd state (runner2 D5, 2026-11-25).
+        if _label_review and state and _label_review != state:
+            _warn_native(team, "{} label {}={} disagrees with bd state={}".format(
+                bead_id, NATIVE_DIMENSION, _label_review, state))
+    if state == "awaiting":
+        base.status = W.STATUS_IN_REVIEW
+    elif state == "changes":
+        base.status = W.STATUS_CHANGES
+
+    if snapshot:
+        comments = bead.get("comments")
+        if not isinstance(comments, list):
+            comments = []
+        if bead.get("comments_omitted"):
+            # A snapshot that omitted comment bodies is not authoritative:
+            # fetch that one row rather than reconstructing it as commentless.
+            rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
+            comments = []
+            if rc == 0 and out:
+                try:
+                    comments = json.loads(out)
+                except Exception:
+                    comments = []
+    else:
+        rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
+        # A transient bd/proxy hiccup during a bulk rebuild used to yield zero
+        # attempts, so an in_progress bead came back as assigned with no CLAIM
+        # event in the reconstructed cache. Retry once before accepting emptiness.
+        if rc != 0 and base.status in (W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW,
+                                       W.STATUS_CHANGES, W.STATUS_BLOCKED):
+            rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
+        comments = []
+        if rc == 0 and out:
+            try:
+                comments = json.loads(out)
+            except Exception:
+                comments = []
+    parsed = parse_native_comments(comments)
+    # A `bd comments add` does not bump the bead's `updated_at` (probed
+    # 2026-12-05), so an item whose only recent movement is a lifecycle comment
+    # read as hours quiet and the daemon nudged it on a loop (W-425 "quiet for
+    # 6 h" minutes after its owner claimed it). The newest comment is the
+    # truest activity stamp.
+    newest = ""
+    for row in comments:
+        if isinstance(row, dict):
+            stamp = str(row.get("created_at") or "")
+            if stamp > newest:
+                newest = stamp
+    if newest and str(getattr(base, "updated_at", "") or "") < newest:
+        base.updated_at = newest
+    # Spec §5 step 0 hard precedence: bd state (authoritative native dimension)
+    # wins over comment-derived status. Apply a comment status only when there
+    # is NO native state for the dimension. Previously a REVIEW APPROVED comment
+    # could overwrite awaiting -> done (runner2 D3, 2026-11-25).
+    # "none" is an explicit absence of awaiting/changes, not a status: it must
+    # not suppress a comment-derived standing the bead status cannot express
+    # (W-359: bead in_progress, comments say the latest attempt settled
+    # PARTIAL, 2026-12-02).
+    if parsed["status"] and state in ("", "none"):
+        base.status = parsed["status"]
+    reviewers = [str(label).split(":", 1)[1] for label in (bead.get("labels") or [])
+                 if str(label).startswith("synapse-review-by:")]
+    base.review_by = parsed["review_by"] or reviewers
+    base.block_reason = parsed["block_reason"]
+    base.blocked_from = parsed["blocked_from"]
+    attempts = []
+    for row in parsed["attempts"]:
+        attempts.append(W.Attempt(
+            n=int(row["n"]), owner=str(row["owner"]), gen=int(row["gen"]),
+            claimed_at=str(row["claimed_at"]), settled_at=row.get("settled_at"),
+            outcome=row.get("outcome"), summary=row.get("summary"),
+            deliverables=list(row.get("deliverables") or []), evidence=list(row.get("evidence") or []),
+            submissions=int(row.get("submissions") or 0), closed=bool(row.get("closed"))))
+    base.attempts = attempts
+    base.reviews = parsed["reviews"]
+    base.rulings = parsed["rulings"]
+    base.history = parsed["history"]
+    return base
+
+
+def rebuild_cache(team) -> Dict[str, Any]:
+    """CC-03: regenerate work.jsonl from beads using bead_to_item()."""
+    store = Tier4ParallelWorkStore()
+    if not store.available(team):
+        raise NativeWriteError("beads unavailable; cannot rebuild cache")
+    db = get_db_path(team)
+    label = _team_label(team)
+    rc, out, err = _run_bd(["list", "--label", label, "--all", "--json", "-n", "0"], db_path=db)
+    if rc != 0 or not out:
+        raise NativeWriteError("beads list failed: {}".format(err))
+    try:
+        beads = json.loads(out)
+    except json.JSONDecodeError:
+        raise NativeWriteError("unparseable bead list")
+    if not isinstance(beads, list) or not beads:
+        raise NativeWriteError("no beads to reconstruct")
+    # Map every bead id to its W-ID, then reconstruct with the NATIVE path
+    # (bd state -> structured comments -> labels -> bead status). The base
+    # converter drops native comment/state fields and silently collapses
+    # duplicate W-ID beads, which caused a failed migration (2026-11-24).
+    bead_to_w: Dict[str, str] = {}
+    for bead in beads:
+        if not isinstance(bead, dict):
+            continue
+        wid = BeadsWorkStore._work_id_from_labels(bead.get("labels", []))
+        if wid:
+            bead_to_w[str(bead.get("id"))] = wid
+    by_wid: Dict[str, Any] = {}
+    duplicates: List[str] = []
+    for bead in beads:
+        if not isinstance(bead, dict):
+            continue
+        item = bead_to_item(team, bead, bead_to_w)
+        if item is None:
+            continue
+        existing = by_wid.get(item.id)
+        if existing is not None:
+            duplicates.append(item.id)
+            # Prefer the most recently updated bead as the canonical holder.
+            if str(bead.get("updated_at") or "") <= str(getattr(existing, "_updated_at", "") or ""):
+                continue
+        setattr(item, "_updated_at", str(bead.get("updated_at") or ""))
+        by_wid[item.id] = item
+    items = by_wid
+    import herdr_team.store as _st
+    path = W.work_jsonl(team)
+    events: List[Dict[str, Any]] = []
+    for item in items.values():
+        events.append({"op": W.OP_CREATE, "id": item.id, "title": item.title,
+                       "owner": item.owner, "deps": list(item.deps),
+                       "review_by": list(item.review_by), "epic": item.epic,
+                       "run": item.run, "bead_id": item.bead_id,
+                       "at": item.created_at or ""})
+        for attempt in item.attempts:
+            events.append({"op": W.OP_CLAIM, "id": item.id, "by": attempt.owner,
+                           "gen": attempt.gen, "at": attempt.claimed_at})
+            if attempt.outcome or attempt.settled_at:
+                events.append({"op": W.OP_SETTLE, "id": item.id, "by": attempt.owner,
+                               "gen": attempt.gen, "outcome": attempt.outcome,
+                               "summary": attempt.summary, "deliverables": attempt.deliverables,
+                               "evidence": attempt.evidence, "submissions": attempt.submissions,
+                               "at": attempt.settled_at or ""})
+        for ruling in item.rulings:
+            events.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),
+                           "status": ruling.get("status"), "summary": ruling.get("summary"),
+                           "evidence": ruling.get("evidence") or [], "by": ruling.get("by"),
+                           "at": ruling.get("at")})
+        # Reviews are part of the item's real history. Omitting them made a
+        # later REVIEW CHANGES invisible to the rebuilt cache, which replayed an
+        # older RULING(status=done) and reported the item as done.
+        for review in item.reviews:
+            events.append({"op": W.OP_REVIEW, "id": item.id,
+                           "verdict": "approved" if review.get("op") == "approved" else "changes",
+                           "note": review.get("note"), "by": review.get("by"),
+                           "at": review.get("at")})
+        # Replay BLOCK/UNBLOCK history so the rebuilt cache reflects the
+        # bead's real standing (W-350: blocked at 22:46 after a partial settle).
+        for h in getattr(item, "history", []):
+            if h.get("op") == "blocked":
+                events.append({"op": W.OP_BLOCK, "id": item.id,
+                               "reason": h.get("reason"), "at": h.get("at"),
+                               "by": h.get("by")})
+            elif h.get("op") == "unblocked":
+                events.append({"op": W.OP_UNBLOCK, "id": item.id,
+                               "at": h.get("at"), "by": h.get("by")})
+        # The bead's assignee is authoritative for ownership, but replaying the
+        # attempt comments can leave the last claimant as the owner after the
+        # bead was reassigned (W-359/W-354: last attempt Git-Executor, assignee
+        # git-helper2/git-helper1). Close with an owner-only update so the
+        # rebuilt cache cannot report an assignee the bead does not have.
+        if item.owner:
+            events.append({"op": W.OP_UPDATE, "id": item.id, "owner": item.owner,
+                           "bead_id": item.bead_id, "by": "beads-rebuild",
+                           "at": item.updated_at or ""})
+        # A bead can be terminal without a structured attempt/ruling (legacy
+        # items). Replay of create+claim would leave it assigned/open, so emit
+        # an explicit ruling to make the rebuilt cache reproduce bead truth.
+        if item.status in W.RULING_STATUSES:
+            events.append({"op": W.OP_RULE, "id": item.id, "outcome": "accepted",
+                           "status": item.status,
+                           "summary": "cache rebuilt from authoritative bead status",
+                           "evidence": ["bead:" + str(item.bead_id or "")],
+                           "by": "beads-rebuild", "at": item.updated_at or ""})
+    with _st.team_lock(team):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+        for event in events:
+            _st.append_line(path, json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    clear_native_fault(team)
+    return {"rebuilt": len(items), "events": len(events),
+            "beads_seen": len(beads), "duplicate_wids": sorted(set(duplicates))}
+
+
+# -- native-aware read used by the daemon and CLI displays -------------------------------
+# The daemon tails a 1 s loop. A full native reconstruction of every bead would
+# issue several `bd` subprocesses per item per pass. Only ACTIVE beads can carry
+# an in_review / changes_requested native state, so overlay just those, and cache
+# the result for a few seconds because four nudge generators read per pass.
+_NUDGE_OVERLAY_CACHE = {}
+_NUDGE_CACHE_TTL_S = 120.0  # 2 min: covers all nudge intervals (60s, 300s) so beads query runs once per cycle
+
+
+def load_beads_for_nudges(team):
+    """Authoritative beads read with a bounded native-state overlay.
+
+    Returns None on any beads failure (never the JSON cache), preserving the
+    daemon's fail-closed contract. In native mode, active items are replaced by
+    their full native reconstruction so review/change/attempt state is visible
+    to the nudge generators and to `work list` / `work next`.
+
+    One `bd list --include-comments` feeds the whole read. The previous
+    implementation paid a `bd list` + `bd state` + `bd comments` per active
+    item (20 items cost ~70s on the git team); the batch is one round-trip.
+    """
+    import time as _time
+    key = str(getattr(team, "name", "?"))
+    now = _time.monotonic()
+    hit = _NUDGE_OVERLAY_CACHE.get(key)
+    if hit is not None and now - float(hit[0]) < _NUDGE_CACHE_TTL_S:
+        return hit[1]
+    store = BeadsWorkStore()
+    beads = store.load_beads_with_comments(team)
+    if beads is None:
+        # Older bd without --include-comments, or a failed batch read: keep the
+        # pre-batch behaviour (fast projection + per-item native overlay)
+        # instead of losing the native view or silently reading the cache.
+        items = store.load_beads(team)
+        if items is None:
+            return None
+        if native_enabled(team):
+            for wid, fast in list(items.items()):
+                if fast.status not in (W.STATUS_IN_PROGRESS, W.STATUS_ASSIGNED,
+                                       W.STATUS_OPEN, W.STATUS_BLOCKED):
+                    continue
+                native = store.load_item_native(team, wid)
+                if native is not None:
+                    items[wid] = native
+        _NUDGE_OVERLAY_CACHE[key] = (now, items)
+        return items
+    bead_to_w: Dict[str, str] = {}
+    wid_counts: Dict[str, int] = {}
+    for bead in beads:
+        wid = store._work_id_from_labels(bead.get("labels", []))
+        if wid:
+            bead_to_w[str(bead.get("id"))] = wid
+            wid_counts[wid] = wid_counts.get(wid, 0) + 1
+    # Fast projection for every row (pure in-memory, no extra bd calls).
+    items: Dict[str, W.Item] = {}
+    for bead in beads:
+        item = store._bead_to_item(bead, team, bead_to_w)
+        items[item.id] = item
+    if not items:
+        return None
+    if native_enabled(team):
+        for bead in beads:
+            wid = bead_to_w.get(str(bead.get("id")))
+            if not wid:
+                continue
+            fast = items.get(wid)
+            if fast is None or fast.status not in (W.STATUS_IN_PROGRESS, W.STATUS_ASSIGNED,
+                                                   W.STATUS_OPEN, W.STATUS_BLOCKED):
+                continue
+            native = bead_to_item(team, bead, bead_to_w, snapshot=True,
+                                  wid_counts=wid_counts)
+            if native is not None:
+                items[native.id] = native
+    _NUDGE_OVERLAY_CACHE[key] = (now, items)
+    return items
+
+
+def load_for_display(team):
+    """Authoritative work read for CLI displays (`list`, `next`, hints)."""
+    try:
+        mode = get_mode(team)
+        if is_beads_mode(mode):
+            store = get_store(team)
+            if isinstance(store, BeadsWorkStore) and store.available(team):
+                items = load_beads_for_nudges(team)
+                if items is not None:
+                    return items
+    except Exception:  # noqa: BLE001 - fall back to the cache, as `work list` always did
+        pass
+    return JsonWorkStore().load(team)

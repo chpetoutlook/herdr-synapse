@@ -18,13 +18,13 @@ class NudgeTextTests(unittest.TestCase):
     def test_exact_plural_text(self):
         self.assertEqual(
             nudge_text("reviewer", [41, 42], 17),
-            "[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Run: herdr-synapse board --new [n17]",
+            "[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)",
         )
 
     def test_exact_singular_text(self):
         self.assertEqual(
             nudge_text("reviewer", [41], 17),
-            "[herdr-team nudge] 1 new board post for reviewer (seq 41). Run: herdr-synapse board --new [n17]",
+            "[herdr-team nudge] 1 new board post for reviewer (seq 41). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)",
         )
 
     def test_build_alias_and_ranges(self):
@@ -39,9 +39,16 @@ class NudgeTextTests(unittest.TestCase):
         text = nudge_text(long_name, [9999999, 99999999], 999999999)
         self.assertLessEqual(len(text), MAX_NUDGE_CHARS)
         self.assertNotIn("(seq", text, "the seq range is dropped before the cap is exceeded")
-        self.assertTrue(text.startswith("[herdr-team nudge] 2 new board posts for " + long_name + ". Run: herdr-synapse board --new [n"))
+        self.assertTrue(text.startswith("[herdr-team nudge] 2 new board posts for " + long_name + ". Do not reply; run: herdr-synapse board --new [n"))
         with self.assertRaises(NudgeTextError):
             nudge_text(long_name, [1] * 5, 10 ** 30)
+
+    def test_nudge_says_do_not_reply_even_on_fallback(self):
+        full = nudge_text("reviewer", [41, 42], 17)
+        self.assertIn("Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)", full)
+        fallback = nudge_text("a" * 32, [9999999, 99999999], 999999999)
+        self.assertNotIn("(seq", fallback)
+        self.assertIn("Do not reply; run: herdr-synapse board --new [n999999999]", fallback)
 
     def test_only_validated_names_and_integers(self):
         for bad in ("Reviewer", "rev iewer", "human", "all", "me", "", "x\n", "-x", "a" * 33, 42):

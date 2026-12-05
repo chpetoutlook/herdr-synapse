@@ -39,9 +39,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from herdr_team import store
 from herdr_team.api import HerdrApi, scrub_env
-from herdr_team.roster import remember_session, same_session, session_key, session_of, short_session, write_briefing_job
+from herdr_team.roster import adoptable_name, label_for, name_owner, remember_session, same_session, session_key, session_of, short_session, write_briefing_job
 from herdr_team.errors import HerdrTeamError
 from herdr_team.paths import Layout, TeamPaths, ensure_dir, ensure_session_dirs, resolve_layout, socket_allowed
+from herdr_team.nudge import ACTION_HINT
 
 EVENTS = ("agent_detected", "pane_closed", "pane_exited")
 STOP_BLOCKS_PER_WINDOW = 3
@@ -314,7 +315,11 @@ def _stamp_tokens(api: Any, pane_id: str, team_name: str, role: str, log: Any, c
 
 
 def _apply_name(api: Any, pane_id: str, name: str, log: Any) -> Optional[str]:
-    """Re-apply the roster name; returns the resulting status override (``name_conflict``) or None."""
+    """Name an agent Herdr reports as unnamed; returns the status override or None.
+
+    Only ever called for a team whose ``config.agent_names`` is on. The hook
+    paths otherwise adopt the agent's name instead of writing one.
+    """
     try:
         api.request("agent.rename", {"target": pane_id, "name": name}, timeout=CALL_TIMEOUT_S)
         log("re-applied name {} on {}".format(name, pane_id))
@@ -326,11 +331,45 @@ def _apply_name(api: Any, pane_id: str, name: str, log: Any) -> Optional[str]:
         return None
 
 
+def _agent_names(doc: Dict[str, Any]) -> bool:
+    """``config.agent_names`` for a team document: may Synapse name this team's agents?
+
+    Off by default. See ``Team.agent_names``: an agent's own name is the
+    operator's, and the hook only adopts it. Absent reads as off, so a roster
+    written before this setting existed keeps its agents as they are.
+    """
+    config = doc.get("config") if isinstance(doc, dict) else None
+    return bool(isinstance(config, dict) and config.get("agent_names") is True)
+
+
+def _adopt_pane_name(doc: Dict[str, Any], member: Dict[str, Any], agent: Optional[Dict[str, Any]], pane: Optional[Dict[str, Any]], say: Any) -> Optional[str]:
+    """The operator's name for an unnamed agent, if it is legal and free in this roster."""
+    adopt = adoptable_name(agent, pane)
+    if adopt is None or adopt == member.get("name"):
+        return None
+    owner = name_owner(doc.get("members", []), adopt, exclude=member)
+    if owner is not None:
+        say("not adopting name {}; {} already holds it".format(adopt, owner.get("name")))
+        return None
+    return adopt
+
+
 def _apply_label(api: Any, pane_id: str, label: str, log: Any) -> None:
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": label}, timeout=CALL_TIMEOUT_S)
     except HerdrTeamError as err:
         log("pane.rename {} failed: {}".format(pane_id, err.code))
+
+
+def _pane_labels(doc: Dict[str, Any]) -> bool:
+    """``config.pane_labels`` for a team document: may Synapse name this team's panes?
+
+    False means the panes keep exactly the names the operator typed, so the hook
+    paths send no ``pane.rename`` at all. Absent reads as on: the label is what
+    re-matches a member after a restart.
+    """
+    config = doc.get("config") if isinstance(doc, dict) else None
+    return not (isinstance(config, dict) and config.get("pane_labels") is False)
 
 
 # --------------------------------------------------------------------------
@@ -485,7 +524,7 @@ def _reconcile_available(layout: Layout, api: Any, teams: Dict[str, Dict[str, An
     live_name = agent.get("name")
     live_session = session_of(agent)
     launch_pending = bool(agent.get("launch_pending"))
-    pane_label: Optional[str] = None
+    pane_doc: Optional[Dict[str, Any]] = None
     pane_fetched = False
     for team_name, doc in teams.items():
         if team_name in skipped:
@@ -502,15 +541,22 @@ def _reconcile_available(layout: Layout, api: Any, teams: Dict[str, Dict[str, An
             if not pane_fetched:
                 pane_fetched = True
                 pane, _code = _pane_get(api, pane_id)
-                pane_label = pane.get("label") if isinstance(pane, dict) and isinstance(pane.get("label"), str) else None
+                pane_doc = pane if isinstance(pane, dict) else None
+            pane_label = pane_doc.get("label") if pane_doc is not None and isinstance(pane_doc.get("label"), str) else None
             if pane_label:
-                for candidate in doc.get("members", []):
-                    if not isinstance(candidate, dict) or candidate.get("kind") == "human" or candidate.get("status") not in LIVE_STATUSES:
-                        continue
-                    label = candidate.get("label") or "team:{}/{}".format(team_name, candidate.get("role"))
-                    if label == pane_label and candidate.get("kind") == live_kind and not _claimed_elsewhere(teams, team_name, terminal_id):
+                # Only a label exactly one live member claims is evidence; a
+                # shared label (a role two members hold on a roster written
+                # before labels fell back to names) names nobody.
+                labelled = [
+                    candidate for candidate in doc.get("members", [])
+                    if isinstance(candidate, dict) and candidate.get("kind") != "human"
+                    and candidate.get("status") in LIVE_STATUSES
+                    and (candidate.get("label") or "team:{}/{}".format(team_name, candidate.get("role"))) == pane_label
+                ]
+                if len(labelled) == 1:
+                    candidate = labelled[0]
+                    if candidate.get("kind") == live_kind and not _claimed_elsewhere(teams, team_name, terminal_id):
                         member, how = candidate, "label"
-                        break
         if member is None:
             for candidate in _members_on_pane(doc, pane_id):
                 if candidate.get("kind") == live_kind and not _claimed_elsewhere(teams, team_name, terminal_id):
@@ -540,8 +586,9 @@ def _reconcile_available(layout: Layout, api: Any, teams: Dict[str, Dict[str, An
             if fields:
                 say("{}: {} present on {} ({}) with no detected kind yet; ids adopted, status {} kept".format(team_name, name, terminal_id, pane_id, member.get("status")))
                 role = str(member.get("role") or "")
-                label = member.get("label") or "team:{}/{}".format(team_name, role)
-                _apply_label(api, pane_id, str(label), say)
+                label = member.get("label") or label_for(team_name, role, str(member.get("name") or ""), shared=False)
+                if _pane_labels(doc):
+                    _apply_label(api, pane_id, str(label), say)
                 _stamp_tokens(api, pane_id, team_name, role, say, _color_slot_of(doc))
                 _write_pane_record(layout, terminal_id, team_name, name, int(member.get("generation") or 1))
         else:
@@ -574,19 +621,43 @@ def _reconcile_available(layout: Layout, api: Any, teams: Dict[str, Dict[str, An
                         team_name, name, pane_id, short_session(member.get("session")), short_session(live_session)))
             if not launch_pending:
                 if live_name is None:
-                    conflict = _apply_name(api, pane_id, name, say)
-                    if conflict:
-                        fields["status"] = conflict
+                    # The pane reports no agent name. Adopt the name the operator
+                    # is reading; only a team with ``config.agent_names`` on may
+                    # push the roster's name onto the agent instead.
+                    if not pane_fetched:
+                        pane_fetched = True
+                        pane, _code = _pane_get(api, pane_id)
+                        pane_doc = pane if isinstance(pane, dict) else None
+                    adopted = _adopt_pane_name(doc, member, agent, pane_doc, say)
+                    if adopted is not None:
+                        history = list(member.get("previous_names") or [])
+                        history.append({"name": name, "retired_at": _now_iso()})
+                        fields["name"] = adopted
+                        fields["previous_names"] = history
+                    elif _agent_names(doc):
+                        conflict = _apply_name(api, pane_id, name, say)
+                        if conflict:
+                            fields["status"] = conflict
                 elif isinstance(live_name, str) and live_name != name:
-                    # A human rename is adopted; the old name stays resolvable for 10 minutes.
-                    history = list(member.get("previous_names") or [])
-                    history.append({"name": name, "retired_at": _now_iso()})
-                    fields["name"] = live_name
-                    fields["previous_names"] = history
-                    say("{}: adopting rename {} -> {}".format(team_name, name, live_name))
+                    # A human rename is adopted; the old name stays resolvable for 10
+                    # minutes. Only onto a free name: ``Roster._adopt_rename_locked``
+                    # refuses a collision and so does the daemon's reconcile, because
+                    # two members on one name leave the two lookups resolving to
+                    # different records and the reconcile never converging.
+                    owner = name_owner(doc.get("members", []), live_name, exclude=member)
+                    if owner is not None:
+                        say("{}: not adopting rename {} -> {}; {} already holds that name".format(
+                            team_name, name, live_name, owner.get("name")))
+                    else:
+                        history = list(member.get("previous_names") or [])
+                        history.append({"name": name, "retired_at": _now_iso()})
+                        fields["name"] = live_name
+                        fields["previous_names"] = history
+                        say("{}: adopting rename {} -> {}".format(team_name, name, live_name))
             role = str(member.get("role") or "")
-            label = member.get("label") or "team:{}/{}".format(team_name, role)
-            _apply_label(api, pane_id, str(label), say)
+            label = member.get("label") or label_for(team_name, role, str(member.get("name") or ""), shared=False)
+            if _pane_labels(doc):
+                _apply_label(api, pane_id, str(label), say)
             _stamp_tokens(api, pane_id, team_name, role, say, _color_slot_of(doc))
             _write_pane_record(layout, terminal_id, team_name, str(fields.get("name", name)), int(fields.get("generation", member.get("generation") or 1)), fields.get("session") or member.get("session"))
             if rebrief:
@@ -830,7 +901,7 @@ def stop_decision(layout: Layout, team: str, member: str, stdin_payload: Dict[st
         return 0, ""
     count = len(unread)
     span = "seq {}".format(seqs[0]) if len(seqs) == 1 else ("seq {}-{}".format(seqs[0], seqs[-1]) if seqs else "seq ?")
-    message = "{} {} unread board post{} for {} ({}). Run: herdr-synapse board --new, then herdr-synapse ack, then finish.".format(
-        STOP_MARKER, count, "" if count == 1 else "s", member, span,
+    message = "{} {} unread board post{} for {} ({}). {}herdr-synapse board --new, then herdr-synapse ack, then finish.".format(
+        STOP_MARKER, count, "" if count == 1 else "s", member, span, ACTION_HINT,
     )
     return 2, message

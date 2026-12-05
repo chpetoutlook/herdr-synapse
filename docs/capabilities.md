@@ -259,12 +259,28 @@ histories.
 - Renaming: `herdr-synapse rename <old> <new>`, or Herdr's `herdr agent rename`,
   which the daemon adopts on its next 2 s scan: the roster updates, a
   `renamed` record goes to the board, and the old name keeps resolving for
-  ten minutes. `team.json` `config.name_policy: "enforce"` makes the daemon
-  re-apply roster names instead.
-- Names are re-applied automatically after the agent exits and restarts in
-  the same pane, after a session change under an installed integration,
-  after a live handoff, and after a cold server restart once the agent is
-  running again.
+  ten minutes.
+- **The roster adopts the pane's name; it does not impose its own.**
+  `config.agent_names` (default `false`) is the switch. Off — the default —
+  means no reconcile or hook path may send `agent.rename` at all, so the name
+  the operator sees in Claude Code (or any harness) is the one that survives a
+  restart. On, the roster may give an agent its roster name, and only as a
+  *first* naming of an agent that has never carried one. `config.pane_labels`
+  (default `true`) governs `pane.rename` the same way. A team whose pane titles
+  are the operator's own sets both to `false`.
+- When Herdr reports no `agent.name` — it does for every agent after a restart —
+  the pane's `terminal_title_stripped`, then its `label`, then its
+  `terminal_title`, is normalised and adopted into the roster. A value that is
+  not a legal member name (a prose title, a reserved word, a harness label)
+  adopts nothing; the roster keeps the name it had.
+- `team.json` `config.name_policy: "enforce"` is the legacy way to ask for the
+  old behaviour; `config.agent_names: true` is the supported switch now.
+- A name survives an agent restart in the same pane, a session change under an
+  installed integration, a live handoff, and a cold server restart. With
+  `config.agent_names` off (the default) that is *survival*, not re-application:
+  the pane keeps whatever name it has and the roster follows it. Turning the
+  switch on is what makes the daemon re-apply a roster name after the agent
+  exits and restarts in the same pane.
 - A member is tied to its **harness session**, not only to a terminal. Herdr
   reports one per pane through each harness's integration (`agent_session`
   in `agent list`, for the 17 kinds it ships one for: claude, codex, copilot,
@@ -410,7 +426,7 @@ tails every board and, for each post addressed to a member, types one line
 once that member is safe to interrupt:
 
 ```
-[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Run: herdr-synapse board --new [n17]
+[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]
 ```
 
 Posts arriving within 1 s of each other (`burst_window_ms`) become one

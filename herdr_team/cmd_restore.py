@@ -61,11 +61,10 @@ def empty_labelled_panes(team: roster.Team, agents: List[Dict[str, Any]], panes:
     derives it -- filled in on the loaded copy only, which ``restore`` discards;
     nothing is written back.
     """
-    members = []
-    for member in team.agents():
+    members = list(team.agents())
+    for member in members:
         if member.label is None and member.role:
-            member.label = roster.label_for(team.name, member.role)
-        members.append(member)
+            member.label = roster.label_for_member(team.name, member.role, member.name, members)
     found = roster.rehydrate_match(members, agents, panes).empty_panes
     return {str(entry["member"]): entry["pane"] for entry in found if isinstance(entry.get("pane"), dict)}
 

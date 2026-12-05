@@ -734,6 +734,8 @@ def render_who(
             tags.append(("nudges:{}" if ascii_only else "↪{}").format(pending) + (" ({})".format(_safe_token(str(hold), 24)) if hold else ""))
         if member.get("muted_until"):
             tags.append("muted")
+        if member.get("briefings_enabled") is False and not is_human:
+            tags.append("no briefings")
         if roster_status not in ("active", "starting") and not is_human:
             seen = parse_ts(member.get("last_seen_at"))
             tags.append("gone {}".format(age_text(current - seen) if seen is not None else _safe_token(roster_status, 16)))

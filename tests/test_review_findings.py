@@ -750,6 +750,13 @@ class RehydrateByLabelTests(unittest.TestCase):
         with TempState() as ts:
             ts.members[0].update({"terminal_id": "term_old", "pane_id": "w2:p9", "status": "missing"})
             ts.write_team_json()
+            # The rebind is the subject here, not the naming policy: a team that
+            # has opted into Synapse naming its agents still gets its roster name
+            # re-applied when the pane reports none. Without the opt-in the
+            # default is to adopt the pane's name and write nothing outward.
+            doc = store.read_json(ts.team.team_json)
+            doc["config"] = {"agent_names": True}
+            store.write_json(ts.team.team_json, doc)
             d, api, clock = _member_daemon(ts)
             rows = [fake_agent("w3:p4", "term_new", "codex", None), dict(FAKE_AGENTS[1])]
             api.set_response("agent.list", {"type": "agent_list", "agents": rows})

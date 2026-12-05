@@ -40,7 +40,12 @@ import random
 import string
 import subprocess
 import sys
+import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+
+# Standalone module (no herdr_team imports): local constant for hidden console.
+# CREATE_NO_WINDOW prevents the canvas-draw CLI from flashing a console window.
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 GRID = 20
 Point = Union[str, Sequence[float]]
@@ -243,7 +248,8 @@ class Sketch:
     def send(self, cli: str = "herdr-synapse", timeout: float = 60.0) -> Dict[str, Any]:
         """Run ``<cli> canvas draw --file - --json`` with this batch; its parsed result (or its error object)."""
         done = subprocess.run([cli, "canvas", "draw", "--file", "-", "--json"], input=self.to_json(), capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                              creationflags=_CREATE_NO_WINDOW)
         for stream in (done.stdout, done.stderr):
             for line in stream.splitlines():
                 line = line.strip()

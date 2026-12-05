@@ -85,7 +85,7 @@ MAX_FIELD_CHARS = 1000
 MAX_SUMMARY_CHARS = 800
 MAX_LIST_ITEMS = 20
 #: An attempt this long without a word from its owner is worth a look.
-QUIET_AFTER_S = 2 * 3600
+QUIET_AFTER_S = 5 * 60
 
 OP_CREATE = "create"
 OP_ASSIGN = "assign"
@@ -173,6 +173,10 @@ class Item:
     #: The operator's rulings on this item, newest last. A ruling is not an
     #: attempt: it decides an item that has none.
     rulings: List[Dict[str, Any]] = field(default_factory=list)
+    #: Beads ID for Tier 1+ mirror. Optional, missing = not synced.
+    bead_id: Optional[str] = None
+    epic: Optional[str] = None  # Tier 4b: the parent work item this one belongs to
+    run: Optional[str] = None   # run label slug, mirrored to beads as run:<slug>
 
     @property
     def attempt(self) -> Optional[Attempt]:
@@ -199,6 +203,7 @@ class Item:
             "requester": self.requester, "deps": list(self.deps), "review_by": list(self.review_by),
             "brief": dict(self.brief), "created_at": self.created_at, "updated_at": self.updated_at,
             "updated_by": self.updated_by, "block_reason": self.block_reason,
+            "epic": self.epic, "run": self.run,
             "attempt": current.to_json() if current is not None else None,
             "attempts": [a.to_json() for a in self.attempts], "reviews": list(self.reviews),
             "rulings": [dict(r) for r in self.rulings],
@@ -238,6 +243,8 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             review_by=_strs(event.get("review_by")),
             status=STATUS_ASSIGNED if isinstance(event.get("owner"), str) else STATUS_OPEN,
             updated_at=at, updated_by=by,
+            epic=event.get("epic") if isinstance(event.get("epic"), str) else None,
+            run=event.get("run") if isinstance(event.get("run"), str) else None,
         )
         items[work_id].history.append({"op": op, "at": at, "by": by})
         return
@@ -259,10 +266,19 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         if current is not None:
             current.closed = True
         item.owner = by
-        n = len(item.attempts) + 1
+        # The attempt number may have been decided by the native write seam from
+        # the authoritative bead (see cmd_work._native_append): the lifecycle
+        # comment is written before this replay runs, and it has to name the same
+        # attempt the cache will hold. Without this every CLAIM comment said n=1,
+        # so a re-claim after changes collapsed into the settled attempt 1 and
+        # the item read back as changes_requested forever (W-425, 2026-12-05).
+        n = _int(event.get("n"), 0) or (len(item.attempts) + 1)
         item.attempts.append(Attempt(n=n, owner=by, gen=_int(event.get("gen"), 1), claimed_at=at))
         item.status = STATUS_IN_PROGRESS
         item.block_reason = None
+        # Carry the attempt number on the event so CC-01 comments can key on it
+        # (W-48/49, 2026-11-25: ATTEMPT #n used gen instead of n).
+        event["n"] = n
         entry.update({"attempt": n, "gen": event.get("gen")})
     elif op == OP_BLOCK:
         item.blocked_from = item.status if item.status != STATUS_BLOCKED else item.blocked_from
@@ -327,6 +343,13 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         if current is not None:
             current.closed = True
         if status in RULING_STATUSES:
+            if status == STATUS_BLOCKED and item.status != STATUS_BLOCKED:
+                # A ruling that blocks must remember the standing it interrupted,
+                # exactly as `work block` does. Without it the later
+                # `work unblock` has no blocked_from to restore and demotes an
+                # in-progress item to merely assigned -- the cache row for W-349
+                # lost its in-progress standing this way (2026-12-02).
+                item.blocked_from = item.status
             item.status = status
             item.block_reason = summary if status == STATUS_BLOCKED else None
         entry.update({"outcome": outcome, "status": status})
@@ -343,6 +366,20 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             item.deps = _strs(event["deps"])
         if isinstance(event.get("review_by"), list):
             item.review_by = _strs(event["review_by"])
+        if event.get("bead_id") is not None:
+            item.bead_id = str(event["bead_id"])
+        if isinstance(event.get("owner"), str):
+            # Owner reconciliation only. A rebuild replays an item's attempt
+            # history, and the last attempt can belong to a seat the bead was
+            # since reassigned away from (W-359/W-354, 2026-12-02). The bead's
+            # assignee is authoritative, so the rebuild closes with an update
+            # naming it. Standing is never touched here: an update is not an
+            # assign, and only an assign/claim moves the item to assigned.
+            item.owner = event["owner"] or None
+        if "epic" in event:
+            item.epic = str(event["epic"]) if isinstance(event.get("epic"), str) and event["epic"] else None
+        if "run" in event:
+            item.run = str(event["run"]) if isinstance(event.get("run"), str) and event["run"] else None
         entry["fields"] = sorted(k for k in event if k not in ("v", "op", "id", "at", "by", "by_via", "by_gen"))
     else:
         return
@@ -407,6 +444,77 @@ def newly_ready(before: Dict[str, Item], after: Dict[str, Item]) -> List[Item]:
     return out
 
 
+# --------------------------------------------------------------------------
+# epics and swarms (Tier 4b)
+
+
+def epic_children(items: Dict[str, Item], epic_id: str) -> List[Item]:
+    """Every item whose ``epic`` is ``epic_id``, in id order."""
+    return [i for i in sorted_items(items) if i.epic == epic_id]
+
+
+def epic_progress(items: Dict[str, Item], epic_id: str) -> Dict[str, Any]:
+    """Counts for one epic: total, done, active, ready, blocked.
+
+    ``waves`` groups the unfinished children by dependency depth, so the
+    manager can say "Wave 1: 3/5 done" rather than only a flat count.
+    """
+    children = epic_children(items, epic_id)
+    done = [c for c in children if c.status == STATUS_DONE]
+    cancelled = [c for c in children if c.status == STATUS_CANCELLED]
+    active = [c for c in children if c.status == STATUS_IN_PROGRESS]
+    ready = [c for c in children if is_ready(c, items)]
+    blocked = [c for c in children if c.status == STATUS_BLOCKED or
+               (c.status in (STATUS_OPEN, STATUS_ASSIGNED) and not deps_done(c, items))]
+    return {
+        "epic": epic_id,
+        "total": len(children),
+        "done": len(done),
+        "cancelled": len(cancelled),
+        "active": len(active),
+        "ready": len(ready),
+        "blocked": len(blocked),
+        "remaining": len(children) - len(done) - len(cancelled),
+        "complete": bool(children) and all(c.status in (STATUS_DONE, STATUS_CANCELLED) for c in children),
+        "waves": epic_waves(items, epic_id),
+        "children": children,
+    }
+
+
+def epic_waves(items: Dict[str, Item], epic_id: str) -> List[Dict[str, Any]]:
+    """Unfinished children bucketed by dependency depth (wave 1 = no unfinished deps)."""
+    children = [c for c in epic_children(items, epic_id)
+                if c.status not in (STATUS_DONE, STATUS_CANCELLED)]
+    child_ids = {c.id for c in children}
+    depth: Dict[str, int] = {}
+
+    def _depth(item: Item, seen: set) -> int:
+        if item.id in depth:
+            return depth[item.id]
+        if item.id in seen:
+            return 0  # a cycle: treat it as a root rather than recursing forever
+        seen.add(item.id)
+        deps = [d for d in item.deps if d in child_ids]
+        value = 0 if not deps else 1 + max(_depth(items[d], seen) for d in deps)
+        depth[item.id] = value
+        return value
+
+    buckets: Dict[int, List[Item]] = {}
+    for child in children:
+        buckets.setdefault(_depth(child, set()), []).append(child)
+    out = []
+    for index in sorted(buckets):
+        wave = buckets[index]
+        out.append({
+            "wave": index + 1,
+            "total": len(wave),
+            "done": sum(1 for i in wave if i.status == STATUS_DONE),
+            "active": sum(1 for i in wave if i.status == STATUS_IN_PROGRESS),
+            "ids": [i.id for i in wave],
+        })
+    return out
+
+
 def check_deps(items: Dict[str, Item], work_id: Optional[str], deps: Sequence[str]) -> List[str]:
     """Validated dependency ids: known, not itself, and no cycle."""
     out: List[str] = []
@@ -451,6 +559,20 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     if isinstance(event.get("deps"), list) and op in (OP_CREATE, OP_UPDATE):
         # Again here, under the lock: two concurrent updates could otherwise close a cycle.
         check_deps(items, work_id if op == OP_UPDATE else None, event["deps"])
+    if isinstance(event.get("epic"), str) and event["epic"]:
+        # Tier 4b: a child belongs to a live epic, and never to itself.
+        epic_id = event["epic"]
+        if epic_id == work_id:
+            raise HerdrTeamError("work_epic_invalid", "{} cannot be its own epic".format(work_id),
+                                 EXIT_REFUSED, {"id": work_id})
+        parent = items.get(epic_id)
+        if parent is None:
+            raise HerdrTeamError("work_epic_not_found", "no work item {}".format(epic_id),
+                                 EXIT_REFUSED, {"id": epic_id, "epic": epic_id})
+        if parent.status in FINAL:
+            raise HerdrTeamError("work_epic_final",
+                                 "{} is {} and cannot take new children".format(epic_id, parent.status),
+                                 EXIT_REFUSED, {"id": epic_id, "status": parent.status})
     if op == OP_CREATE:
         if work_id in items:
             raise _refuse("work_exists", "{} already exists".format(work_id))
@@ -509,6 +631,12 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     elif op == OP_UPDATE:
         if item.status in FINAL:
             raise _refuse("work_final", "{} is {}; reopen it first".format(item.id, item.status), item)
+        # P1-5: clearing reviewers while awaiting a verdict leaves an
+        # in_review item with no actor and no nudge. Force is the explicit
+        # escape hatch (the board post records why).
+        if (item.status == STATUS_IN_REVIEW and "review_by" in event
+                and not event.get("review_by") and not event.get("force")):
+            raise _refuse("work_no_reviewers", "{} is in review; name a reviewer or use --force".format(item.id), item)
     elif op == OP_RULE:
         if item.status in FINAL:
             raise _refuse("work_final", "{} is {}; reopen it first".format(item.id, item.status), item)

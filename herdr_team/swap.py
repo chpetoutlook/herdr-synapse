@@ -307,7 +307,7 @@ def execute(book: roster.Roster, api: Any, name: str, op: Dict[str, Any], author
             member = book.load().find(name)
             if member is None:
                 raise HerdrTeamError("member_not_found", name, EXIT_REFUSED)
-            roster.label_pane(api, member.pane_id, member.label)
+            roster.label_pane(api, member.pane_id, member.label, when=book.load().pane_labels)
             roster.execute_token_commands(api, roster.token_commands(member, book.name, color_slot=book.load().color_slot))
             roster.remove_pane_record(book.layout.session, op["source"].get("terminal_id"))
             roster.write_pane_record(book.layout.session, member.terminal_id, book.name, name, member.generation, member.session)

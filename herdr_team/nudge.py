@@ -5,8 +5,10 @@ refuses any text starting with ``[herdr-team`` or containing ``[n<digits>]``
 (``is_echo`` is that rule).
 
 Nudge, exact: ``[herdr-team nudge] 2 new board posts for reviewer (seq
-41-42). Run: herdr-synapse board --new [n17]`` (singular for one post,
-``<= 120`` chars). Briefing: one line ``<= 400`` chars, no newlines, the
+41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)`` (singular for
+one post, ``<= 140`` chars). A nudge is an instruction to act, not a message
+to answer: every typed nudge says so explicitly, because replying is
+echo-rejected and advances nothing. Briefing: one line ``<= 400`` chars, no newlines, the
 teammate list collapsing to ``<n> teammates, run herdr-synapse who`` when the
 roster is long, then an optional second line with the member's role brief
 (``<= 300`` chars of it). Probe: ``[herdr-team probe <nonce>]``.
@@ -31,8 +33,20 @@ MARKER_BRIEFING = "[herdr-team briefing]"
 MARKER_PROBE = "[herdr-team probe"
 MARKER_INTERRUPT = "[herdr-team interrupt]"
 MARKER_PREFIX = "[herdr-team"
-MAX_NUDGE_CHARS = 120
-MAX_INTERRUPT_CHARS = 160
+MAX_NUDGE_CHARS = 165
+MAX_INTERRUPT_CHARS = 215  # room for the explicit ack command while keeping names + seq span
+#: Typed nudges are not conversation. An agent that replies to one gets an
+#: echo_rejected error and no state changes; it must run the named CLI command.
+#: Keep this phrase in every nudge and interrupt template so the instruction
+#: survives the seq-span and short-template fallbacks.
+ACTION_HINT = "Do not reply; run: "
+#: Reading a board post without acking leaves the member's unread count intact,
+#: so every nudge must name both steps. The CLI prefix is implied by the first
+#: command; appending the full `herdr-synapse ack` would exceed the 140-char cap.
+ACK_HINT = "; then herdr-synapse ack (clears unread)"
+#: Long names force the short template; keep the ack there too, but drop the
+#: parenthetical so the 140-char cap still holds.
+ACK_HINT_SHORT = "; then herdr-synapse ack"
 MAX_BRIEFING_CHARS = 400
 MAX_BRIEF_LINE_CHARS = 300
 MAX_CHARTER_HEADLINE_CHARS = 120
@@ -112,7 +126,7 @@ def _cut(text: str, limit: int, ellipsis: str = "…") -> str:
 
 
 def nudge_text(name: str, seqs: Sequence[int], nonce: int) -> str:
-    """``[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Run: herdr-synapse board --new [n17]``."""
+    """``[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)``."""
     safe_name = validate_name(name)
     values = sorted({_validate_int(s, "seq") for s in seqs})
     if not values:
@@ -121,12 +135,14 @@ def nudge_text(name: str, seqs: Sequence[int], nonce: int) -> str:
     count = len(values)
     noun = "post" if count == 1 else "posts"
     span = str(values[0]) if count == 1 else "{}-{}".format(values[0], values[-1])
-    text = "{marker} {n} new board {noun} for {name} (seq {span}). Run: {cli} board --new [n{nonce}]".format(
-        marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, span=span, cli=DEFAULT_CLI, nonce=safe_nonce,
+    text = "{marker} {n} new board {noun} for {name} (seq {span}). {hint}{cli} board --new [n{nonce}]{ack}".format(
+        marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, span=span, hint=ACTION_HINT,
+        cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT,
     )
     if len(text) > MAX_NUDGE_CHARS:
-        text = "{marker} {n} new board {noun} for {name}. Run: {cli} board --new [n{nonce}]".format(
-            marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, cli=DEFAULT_CLI, nonce=safe_nonce,
+        text = "{marker} {n} new board {noun} for {name}. {hint}{cli} board --new [n{nonce}]{ack}".format(
+            marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, hint=ACTION_HINT,
+            cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT_SHORT,
         )
     if len(text) > MAX_NUDGE_CHARS:
         raise NudgeTextError("nudge text exceeds {} chars".format(MAX_NUDGE_CHARS))
@@ -139,12 +155,13 @@ def build(name: str, seqs: Sequence[int], ledger_id: int) -> str:
 
 
 def interrupt_text(name: str, seqs: Sequence[int], nonce: int, sender: str) -> str:
-    """``[herdr-team interrupt] reviewer could not wait: 1 urgent board post for worker (seq 41). Run: herdr-synapse board --new [n17]``.
+    """``[herdr-team interrupt] reviewer could not wait: 1 urgent board post for worker (seq 41). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)``.
 
     The line the daemon types into a member's running turn for a teammate's
     ``post --interrupt``. Same shape as a nudge, so the recipient's skill
     applies unchanged: it names the sender, never carries the post text, and
-    ends in the nonce. Longer names fall back to shorter templates.
+    ends in the nonce. Longer names fall back to shorter templates; every
+    template keeps the do-not-reply instruction.
     """
     safe_name = validate_name(name)
     safe_sender = "human" if sender == "human" else validate_name(sender)
@@ -156,14 +173,17 @@ def interrupt_text(name: str, seqs: Sequence[int], nonce: int, sender: str) -> s
     noun = "post" if count == 1 else "posts"
     span = str(values[0]) if count == 1 else "{}-{}".format(values[0], values[-1])
     templates = (
-        "{marker} {sender} could not wait: {n} urgent board {noun} for {name} (seq {span}). Run: {cli} board --new [n{nonce}]",
-        "{marker} {sender} could not wait: {n} urgent board {noun} for {name}. Run: {cli} board --new [n{nonce}]",
-        "{marker} from {sender}. Run: {cli} board --new [n{nonce}]",
+        "{marker} {sender} could not wait: {n} urgent board {noun} for {name} (seq {span}). {hint}{cli} board --new [n{nonce}]{ack}",
+        "{marker} {sender} could not wait: {n} urgent board {noun} for {name}. {hint}{cli} board --new [n{nonce}]{ack}",
+        "{marker} from {sender}. {hint}{cli} board --new [n{nonce}]{ack}",
     )
     for template in templates:
-        text = template.format(marker=MARKER_INTERRUPT, sender=safe_sender, n=count, noun=noun, name=safe_name, span=span, cli=DEFAULT_CLI, nonce=safe_nonce)
-        if len(text) <= MAX_INTERRUPT_CHARS:
-            return text
+        for ack in (ACK_HINT, ACK_HINT_SHORT):
+            text = template.format(marker=MARKER_INTERRUPT, sender=safe_sender, n=count, noun=noun,
+                                   name=safe_name, span=span, hint=ACTION_HINT, cli=DEFAULT_CLI,
+                                   nonce=safe_nonce, ack=ack)
+            if len(text) <= MAX_INTERRUPT_CHARS:
+                return text
     raise NudgeTextError("interrupt text exceeds {} chars".format(MAX_INTERRUPT_CHARS))
 
 

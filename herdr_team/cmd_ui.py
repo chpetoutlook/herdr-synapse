@@ -164,10 +164,35 @@ def is_console_label(value: Any) -> bool:
     return isinstance(value, str) and (value == CONSOLE_TITLE or value.startswith(CONSOLE_TITLE + ":"))
 
 
-def label_console_pane(api: Any, pane_id: Any, team: Optional[str]) -> None:
+def _team_pane_labels(session: Any, team: Optional[str]) -> bool:
+    """The team's ``config.pane_labels``, read from disk; a missing team reads as on.
+
+    ``label_console_pane`` writes a pane label, so it must obey the same switch
+    every other label writer does. Reading the roster here (not caching it) lets a
+    ``herdr-synapse config`` change take effect on the next console open.
+
+    ``session`` is a ``Layout`` in production and a ``SessionPaths`` in tests;
+    both answer ``team(name)`` with the same ``TeamPaths``.
+    """
+    if not team:
+        return False
+    from herdr_team import roster as _roster
+
+    paths = getattr(session, "session", session)
+    try:
+        return _roster.load_team(paths.team(team)).pane_labels
+    except (HerdrTeamError, OSError):
+        return True
+
+
+def label_console_pane(api: Any, pane_id: Any, team: Optional[str], *, when: bool = True) -> None:
     """Name the pane after its team. ``plugin.pane.open`` takes no title, so this
-    is a follow-up ``pane.rename``; best effort, never fatal."""
-    if not team or not isinstance(pane_id, str) or not pane_id:
+    is a follow-up ``pane.rename``; best effort, never fatal.
+
+    ``when=False`` is the team's ``config.pane_labels: false``: the operator's
+    panes keep the names they gave them, including this one.
+    """
+    if not team or not isinstance(pane_id, str) or not pane_id or not when:
         return
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": console_label(team)})
@@ -451,7 +476,7 @@ def _run_ui(args: argparse.Namespace) -> int:
     payload = open_pane(api, target, getattr(args, "target_pane", None), env, team, retry=not getattr(args, "no_retry", False), layout=layout)
     if payload.get("opened") and (target in ("console", "who") or payload.get("fallback") == "console"):
         record_console_launch(layout, team)  # protects the booting pane from reconcile_console's close rule
-        label_console_pane(api, payload.get("pane_id"), team)
+        label_console_pane(api, payload.get("pane_id"), team, when=_team_pane_labels(layout, team))
     human = "{} opened ({})".format(target, payload["placement"])
     if payload.get("fallback") and payload.get("focused"):
         human = "{} popup failed; live console {} focused instead".format(target, payload["pane_id"])

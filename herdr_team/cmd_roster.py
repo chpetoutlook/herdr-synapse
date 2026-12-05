@@ -1,4 +1,4 @@
-"""Command group: create add remove leave bind dissolve use teams rename me who audit charter brief.
+"""Command group: create add remove leave bind dissolve use teams rename me who audit charter brief briefings.
 
 Roster writes go through ``herdr_team.roster`` (``Roster``, ``resolve_target``,
 ``claim_check``, token projection, briefing jobs); charter and brief writes
@@ -413,11 +413,11 @@ def perform_join(layout: Layout, api: Any, team: _roster.Team, spec: _JoinSpec, 
     resolved = spec.resolved
     assert resolved is not None
     previous_owner = _roster.claim_check(layout, resolved.terminal_id, team.team, steal=steal)
-    label = _roster.label_for(team.team, spec.final_role)
+    label = _roster.label_for_member(team.team, spec.final_role, spec.final_name, team.members, adding=True)
     if resolved.name != spec.final_name or force_rename:
         _roster.rename_agent(api, resolved.pane_id, spec.final_name)
         spec.renamed = True
-    _roster.label_pane(api, resolved.pane_id, label)
+    _roster.label_pane(api, resolved.pane_id, label, when=team.pane_labels)
     member = _roster.Member(
         name=spec.final_name, role=spec.final_role, kind=str(resolved.kind), terminal_id=resolved.terminal_id,
         pane_id=resolved.pane_id, workspace_id=resolved.workspace_id, tab_id=resolved.tab_id, label=label,
@@ -485,7 +485,12 @@ def build_layout_request(team: str, leaves: List[Dict[str, Any]], team_dir: str,
             env = {
                 "HERDR_TEAM": team, "HERDR_TEAM_ROLE": leaf["role"], "HERDR_TEAM_MEMBER": leaf["name"], "HERDR_TEAM_DIR": team_dir,
             }
-            out: Dict[str, Any] = {"type": "pane", "label": _roster.label_for(team, leaf["role"]), "env": env}
+            # Every leaf in this request is a member being created together, so a
+            # role two leaves share must take the name-based label here too --
+            # otherwise the layout writes one label on two panes before the
+            # roster exists to notice.
+            label = _roster.label_for_member(team, leaf["role"], leaf["name"], leaves, adding=False)
+            out: Dict[str, Any] = {"type": "pane", "label": label, "env": env}
             if leaf.get("cwd"):
                 out["cwd"] = leaf["cwd"]
             return out
@@ -546,7 +551,7 @@ def _spawn_member(layout: Layout, api: Any, team: _roster.Team, team_paths: Team
     kind = str(leaf["kind"])
     brief = briefs.get(name) or briefs.get(role)
     roster = _roster.Roster(layout, team.team)
-    label = _roster.label_for(team.team, role)
+    label = _roster.label_for_member(team.team, role, name, team.members, adding=True)
     member = _roster.Member(
         name=name, role=role, kind=kind, terminal_id=_pane_terminal(api, pane_id), pane_id=pane_id,
         workspace_id=pane_id.split(":")[0] if ":" in pane_id else None, tab_id=None, label=label, cwd=leaf.get("cwd"),
@@ -606,7 +611,7 @@ def _spawn_member(layout: Layout, api: Any, team: _roster.Team, team_paths: Team
             renamed = True
         except HerdrTeamError as err:
             warn(args, "{}: rename failed ({}); the daemon re-applies it".format(name, err.code))
-    _roster.label_pane(api, resolved.pane_id, label)
+    _roster.label_pane(api, resolved.pane_id, label, when=team.pane_labels)
     active = roster.set_status(
         name, "active", terminal_id=resolved.terminal_id, pane_id=resolved.pane_id, workspace_id=resolved.workspace_id,
         tab_id=resolved.tab_id, cwd=resolved.cwd or leaf.get("cwd"), last_seen_at=_roster.now_iso(), managed=True,
@@ -1744,8 +1749,24 @@ def _run_operator(args: argparse.Namespace) -> int:
             raise UsageError("operator revoke needs a member name")
         member = doc.find(args.member)
         if member is None or member.is_human or member.status == "left":
-            raise HerdrTeamError("member_not_found", "{!r} is not an agent member of team {!r}".format(args.member, team_name), EXIT_REFUSED,
-                                 {"name": args.member, "team": team_name, "roster": doc.names()})
+            # A grant outlives the seat that held it: the member leaves, is
+            # renamed, or never rejoins, and the delegation stays on record
+            # with no one to use it. That is precisely when it most needs
+            # removing, so a revoke for a name that is not a current agent
+            # member drops the grant instead of refusing - but only when one
+            # is actually on record; a genuinely unknown name still fails.
+            stale_name = args.member
+            dropped = _operator.revoke(layout.session, team_name, stale_name)
+            if not dropped:
+                raise HerdrTeamError("member_not_found", "{!r} is not an agent member of team {!r}".format(args.member, team_name), EXIT_REFUSED,
+                                     {"name": args.member, "team": team_name, "roster": doc.names()})
+            _roster.append_system_record(
+                layout.team(team_name), "operator_revoked",
+                "{} no longer acts with the operator's authority (grant for a seat that is not a current agent member)".format(stale_name),
+                to=["all"], extra={"member": stale_name, "stale": True}, socket=os.fspath(layout.socket))
+            audit(layout, team_name, "operator_revoke", author, {"member": stale_name, "was_granted": dropped, "stale": True})
+            return emit(args, {"team": team_name, "member": stale_name, "revoked": dropped, "stale": True},
+                        "{} no longer holds a delegation (stale grant)".format(stale_name))
         dropped = _operator.revoke(layout.session, team_name, member.name)
         if dropped:
             _roster.append_system_record(
@@ -2533,11 +2554,64 @@ def _run_brief(args: argparse.Namespace) -> int:
         out.write("\n".join(lines) + "\n")
         out.flush()
         return 0
+    if not _roster.briefings_enabled(member):
+        raise HerdrTeamError("briefings_disabled", "briefings are off for {}; turn them on with: herdr-synapse briefings {} --on".format(member["name"], member["name"]), EXIT_REFUSED, {"member": member["name"], "team": team_name})
     status = daemon_status(layout.session)
     if not status["alive"]:
         raise HerdrTeamError("daemon_down", "the team notifier is not running ({}); run: herdr-synapse daemon start".format(status.get("reason")), 5)
-    job = enqueue_job(team_paths, "brief", member["name"], author)
+    job = enqueue_job(team_paths, "brief", member["name"], author, force=True)
     return emit(args, {"team": team_name, "member": member["name"], "job": job}, "briefing job {} queued for {}".format(job, member["name"]))
+
+
+def _add_briefings_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("name", nargs="?", help="the member (omit to list the roster's briefing state)")
+    parser.add_argument("--on", dest="enable", action="store_true", help="let this member take briefings again")
+    parser.add_argument("--off", dest="disable", action="store_true", help="never type a briefing into this member's pane (nudges and posts are untouched)")
+
+
+def _run_briefings(args: argparse.Namespace) -> int:
+    """Show or set which members take team briefings.
+
+    A briefing is the team's join context: the charter, the member's own brief and its
+    teammates. A seat that only executes what it is handed does not need it, and a briefing
+    lands in its pane as an unprompted prompt. The switch is per member and opt-out: nudges
+    and board posts are not affected, and the member keeps its charter and brief in
+    ``herdr-synapse brief <name> --format context`` and ``herdr-synapse orient``.
+    """
+    layout = layout_for(args)
+    api = api_for(args, layout)
+    author = _author(args, layout, api, require_server=False)
+    team_name = resolve_team(args, layout, author)
+    assert team_name is not None
+    team_paths = layout.team(team_name)
+    doc = _roster.load_team(team_paths)
+    enable = bool(getattr(args, "enable", False))
+    disable = bool(getattr(args, "disable", False))
+    if enable and disable:
+        raise UsageError("pass --on or --off, not both")
+    if not args.name:
+        rows = [{"member": m.name, "briefings_enabled": bool(m.briefings_enabled)}
+                for m in doc.members if not m.is_human and m.status != "left"]
+        text = "\n".join("{}: briefings {}".format(row["member"], "on" if row["briefings_enabled"] else "off") for row in rows)
+        return emit(args, {"team": team_name, "members": rows}, text or "no agent members")
+    member = doc.find(args.name)
+    if member is None or member.is_human or member.status == "left":
+        raise HerdrTeamError("member_not_found", "{!r} is not an agent member of {!r}".format(args.name, team_name), EXIT_REFUSED, {"name": args.name, "team": team_name, "roster": doc.names()})
+    if not enable and not disable:
+        return emit(args, {"team": team_name, "member": member.name, "briefings_enabled": bool(member.briefings_enabled)},
+                    "briefings are {} for {}".format("on" if member.briefings_enabled else "off", member.name))
+    check_write_session(args, layout, team_name)
+
+    def mutate(team_doc: "_roster.Team") -> None:
+        target = team_doc.find(member.name)
+        if target is None:
+            raise HerdrTeamError("member_not_found", "{!r} is not an agent member of {!r}".format(member.name, team_name), EXIT_REFUSED, {"name": member.name, "team": team_name})
+        target.briefings_enabled = bool(enable)
+
+    _roster.update_team(team_paths, mutate)
+    audit(layout, team_name, "briefings_set", author, {"member": member.name, "briefings_enabled": bool(enable)})
+    return emit(args, {"team": team_name, "member": member.name, "briefings_enabled": bool(enable), "changed": True},
+                "briefings are {} for {}".format("on" if enable else "off", member.name))
 
 
 def _no_arguments(parser: argparse.ArgumentParser) -> None:
@@ -2564,4 +2638,5 @@ COMMANDS: List[Command] = [
     Command("audit", "author-mismatch and other audited events", _add_audit_arguments, _run_audit),
     Command("charter", "print, set, edit, or list the history of the team charter (human or a delegate of this team writes it)", _add_charter_arguments, _run_charter),
     Command("brief", "set a member's role brief (--set) or enqueue its briefing", _add_brief_arguments, _run_brief),
+    Command("briefings", "show or set which members take team briefings (--off/--on)", _add_briefings_arguments, _run_briefings),
 ]

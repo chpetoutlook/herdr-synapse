@@ -268,7 +268,7 @@ class Workflow1Tests(unittest.TestCase):
         decision = daemon.gate_evaluate(idle, pending, now, None, 0)
         self.assertTrue(decision.deliver, decision)
         text = daemon.nudge_text_for("beta-worker", [post1["seq"], post2["seq"]], 17)
-        self.assertEqual(text, "[herdr-team nudge] 2 new board posts for beta-worker (seq {}-{}). Run: herdr-synapse board --new [n17]".format(post1["seq"], post2["seq"]))
+        self.assertEqual(text, "[herdr-team nudge] 2 new board posts for beta-worker (seq {}-{}). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)".format(post1["seq"], post2["seq"]))
         self.assertLessEqual(len(text), nudge.MAX_NUDGE_CHARS)
         # the marker is refused as post text (echo)
         code, _, err = self.cli(["--json", "--team", TEAM, "post", text])

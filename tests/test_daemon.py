@@ -222,7 +222,11 @@ class DetachTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: len(self.server.requests_for("agent.list")) >= 1, 5.0))
         for request in list(self.server.requests):
             self.assertNotIn("current", json.dumps(request.get("params") or {}))
-        self.assertTrue(self.server.requests_for("events.subscribe"))
+        # The daemon subscribes as part of coming up, but the request may still be
+        # in flight when the log line above lands: wait for it, the way the
+        # ``agent.list`` assertion just above does. Without the wait this raced
+        # under load (210 tests in one process: passed alone, failed in the suite).
+        self.assertTrue(wait_until(lambda: self.server.requests_for("events.subscribe"), 5.0))
         # SIGTERM through stop_daemon releases the lock
         self.assertTrue(D.stop_daemon(self.ts.session, timeout_s=5.0))
         self.assertFalse(D.daemon_alive(self.ts.session))
@@ -1087,6 +1091,51 @@ class JobTests(unittest.TestCase):
 # board tail, gate, delivery
 
 
+class DirectPromptFallbackTests(unittest.TestCase):
+    """The last-resort delivery runs the *resolved* binary, not a bare ``herdr``.
+
+    Pre-existing at ``03c025b``: ``_direct_prompt_fallback`` used
+    ``subprocess.run(["herdr", ...])`` with the daemon's inherited environment, which
+    a packaged install cannot execute (there is no ``herdr`` on PATH) and which would
+    carry pane identity into the child. The packaging invariant
+    (``test_integration.py``) forbids the bare name.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.on_connected()
+        self.team = self.d.teams["alpha"]
+
+    def _pending(self):
+        seq = store.BoardStore(self.ts.team).append({
+            "from": "human", "origin": {"via": "cli", "verified": True},
+            "to": ["alpha-reviewer"], "kind": "handoff", "text": "act on this",
+        })
+        from herdr_team.daemon import Pending
+        return Pending(kind="nudge", seqs={int(seq)}), int(seq)
+
+    def test_the_resolved_binary_and_child_env_are_used(self):
+        pending, _ = self._pending()
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            seen["env"] = kwargs.get("env")
+
+            class R:
+                returncode = 0
+            return R()
+
+        self.d.env = dict(self.d.env, HERDR_BIN_PATH=r"C:\opt\herdr\herdr.exe")
+        with unittest.mock.patch("herdr_team.daemon.subprocess.run", fake_run):
+            self.assertTrue(self.d._direct_prompt_fallback(self.team, "alpha-reviewer", pending))
+        self.assertEqual(seen["argv"][0], r"C:\opt\herdr\herdr.exe")
+        self.assertEqual(seen["argv"][1:4], ["agent", "prompt", "alpha-reviewer"])
+        self.assertIsNotNone(seen["env"], "child_env must be passed, not inherited")
+
+
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.ts = TempState()
@@ -1096,6 +1145,47 @@ class DeliveryTests(unittest.TestCase):
 
     def prompts(self):
         return [p for m, p in self.api.calls if m == "agent.prompt"]
+
+    def _make_superuser(self, name="alpha-worker"):
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == name:
+                m["role"] = "superuser"
+        store.write_json(self.ts.team.team_json, doc)
+        self.d.scan_teams(force=True)
+
+    def _message_to_human(self, kind="done", text="finished the landing copy"):
+        return store.BoardStore(self.ts.team).append({
+            "from": "alpha-reviewer", "from_kind": "codex", "from_terminal": "term_r1",
+            "origin": {"via": "cli", "verified": True},
+            "to": ["human"], "kind": kind, "text": text,
+        })
+
+    def test_a_message_to_the_operator_is_nudged_to_the_superuser(self):
+        self._make_superuser()
+        seq = self._message_to_human()
+        self.d.tick()
+        team = self.d.teams["alpha"]
+        self.assertIn(seq, team.pending["alpha-worker"].seqs)
+        self.assertTrue(any(r.get("seq") == seq for r in store.BoardStore(self.ts.team).read()),
+                        "the operator's record stays on the board for audit")
+
+    def test_a_system_notice_to_the_operator_is_nudged_to_the_superuser(self):
+        self._make_superuser()
+        seq = store.BoardStore(self.ts.team).append({
+            "from": "system", "kind": "system", "event": "toast",
+            "to": ["human"], "text": "toast shown",
+        })
+        self.d.tick()
+        self.assertIn(seq, self.d.teams["alpha"].pending["alpha-worker"].seqs)
+
+    def test_without_a_superuser_the_operator_queue_is_unchanged(self):
+        seq = self._message_to_human()
+        self.d.tick()
+        team = self.d.teams["alpha"]
+        self.assertTrue(any(r.get("seq") == seq for r in store.BoardStore(self.ts.team).read()))
+        self.assertNotIn("alpha-worker", team.pending,
+                         "a message to the human must not wake an ordinary member")
 
     def run_ticks(self, count, step=5):
         for _ in range(count):
@@ -1117,8 +1207,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(prompts), 1)
         self.assertEqual(prompts[0]["target"], "w2:p1")
         self.assertEqual(prompts[0]["wait"], {"until": ["working", "blocked"], "timeout_ms": 8000})
-        self.assertRegex(prompts[0]["text"], r"^\[herdr-team nudge\] 1 new board post for alpha-reviewer \(seq {}\)\. Run: herdr-synapse board --new \[n\d+\]$".format(seq))
-        self.assertLessEqual(len(prompts[0]["text"]), 120)
+        self.assertRegex(prompts[0]["text"], r"^\[herdr-team nudge\] 1 new board post for alpha-reviewer \(seq {}\)\. Do not reply; run: herdr-synapse board --new \[n\d+\]; then herdr-synapse ack \(clears unread\)$".format(seq))
+        self.assertLessEqual(len(prompts[0]["text"]), 165)
         counts = self.d.teams["alpha"].ledger.counts()
         self.assertEqual((counts["intents"], counts["landed_working"], counts["wrong_target"]), (1, 1, 0))
         records = store.BoardStore(self.ts.team).read()
@@ -1477,7 +1567,9 @@ class HeartbeatAndWhoTests(unittest.TestCase):
         self.d.tick()
         member = self.d.teams["alpha"].member("alpha-reviewer")
         self.assertEqual((member["status"], member["terminal_id"], member["generation"]), ("active", "term_r2", 2))
-        self.assertIn(("agent.rename", {"target": "w2:p1", "name": "alpha-reviewer"}), self.api.calls)
+        # A rebound agent keeps the name the operator sees: the daemon never
+        # writes the roster's name back onto it (SYNAPSE-ISSUE-20261204-04).
+        self.assertNotIn("agent.rename", [m for m, _ in self.api.calls])
         self.assertEqual(store.read_json(self.ts.session.pane_record("term_r2"))["gen"], 2)
         restarted = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == "member_restarted"]
         self.assertEqual(len(restarted), 1)
@@ -1832,6 +1924,458 @@ class GateConfigAndFollowUpTests(unittest.TestCase):
 # G9: one matcher for the daemon and the roster (plan 4.2)
 
 
+class DuplicateIdentityTests(unittest.TestCase):
+    """Live 2026-12-04: two members named ``director-plan`` made the reconcile rewrite
+    ``pane.rename`` every four seconds for hours, and one rename re-titled several agents.
+
+    ``_rehydration_members`` builds the dict ``_rebind_update`` computes a change
+    from; ``_apply_changes`` writes the change to the member ``TeamState.member``
+    returns. Those were last-wins and first-wins respectively, so an update
+    derived from the stale duplicate was applied to the live one, the stale one
+    never converged, and ``terminal_id`` stayed in every update -- which is what
+    re-fired ``_apply_label``. ``by_name`` is first-wins now, and a duplicate is
+    announced once with the command that fixes it.
+    """
+
+    DUPLICATE = [
+        {"name": "director-plan", "role": "director", "kind": "claude", "terminal_id": "term_live", "pane_id": "w1S:p7",
+         "workspace_id": "w1S", "label": "team:directors/director", "cwd": "/w", "status": "active"},
+        {"name": "director-plan", "role": "plan", "kind": "claude", "terminal_id": "term_stale", "pane_id": "w1S:p3",
+         "workspace_id": "w1S", "label": "team:directors/plan", "cwd": "/w", "status": "missing"},
+    ]
+
+    def setUp(self):
+        self.ts = TempState(members=self.DUPLICATE)
+        self.addCleanup(self.ts.cleanup)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.api.set_response("agent.list", {"type": "agent_list", "agents": [
+            {"terminal_id": "term_live", "pane_id": "w1S:p7", "workspace_id": "w1S", "agent": "claude",
+             "name": "director-plan", "cwd": "/w", "agent_status": "idle"},
+        ]})
+        self.api.set_response("pane.list", {"type": "pane_list", "panes": [
+            {"terminal_id": "term_live", "pane_id": "w1S:p7", "workspace_id": "w1S", "label": "team:directors/director", "agent": "claude"},
+        ]})
+        self.api.set_response("agent.rename", {"type": "ok"})
+        self.api.set_response("pane.rename", {"type": "ok"})
+        self.d.on_connected()
+
+    def renames(self):
+        return [p for m, p in self.api.calls if m == "pane.rename"]
+
+    def test_the_duplicate_does_not_keep_rewriting_the_label(self):
+        """The churn: the reconcile must reach a fixed point instead of re-firing pane.rename."""
+        self.d.tick()
+        settled = len(self.renames())
+        for _ in range(6):
+            self.clock.advance(4)
+            self.d.reconcile_due = True
+            self.d.tick()
+        self.assertEqual(len(self.renames()), settled, "pane.rename still firing every tick: {}".format(self.d.logged))
+
+    def test_the_update_source_is_the_same_record_as_the_update_target(self):
+        members, by_name = self.d._rehydration_members(list(self.d.teams.values())[0])
+        team = list(self.d.teams.values())[0]
+        self.assertIs(by_name["director-plan"], team.member("director-plan"))
+
+    def test_the_duplicate_is_announced_once_with_a_safe_fix(self):
+        """Never ``rename <name>``: on a duplicate that resolves to the live member."""
+        for _ in range(4):
+            self.clock.advance(4)
+            self.d.reconcile_due = True
+            self.d.tick()
+        said = [line for line in self.d.logged if "duplicate member names" in line]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("remove alpha term_stale --keep-name", said[0])
+        self.assertNotIn("rename", said[0])
+
+    def test_a_live_rename_onto_a_name_in_use_is_refused(self):
+        """Adoption must not create the duplicate that the roster otherwise prevents."""
+        team = list(self.d.teams.values())[0]
+        member = team.member("director-plan")
+        member["status"] = "active"
+        member["name"] = "director-2"
+        update = self.d._rebind_update(team, member, {"pane_id": "w1S:p7", "terminal_id": "term_live", "name": "director-plan", "agent": "claude"}, roster.MATCH_TERMINAL)
+        self.assertNotIn("name", update)
+        self.assertTrue(any("not adopting rename" in line for line in self.d.logged), self.d.logged)
+
+    def test_a_live_rename_onto_a_free_name_is_still_adopted(self):
+        team = list(self.d.teams.values())[0]
+        member = dict(team.member("director-plan"))
+        member["name"] = "director-plan"
+        update = self.d._rebind_update(team, member, {"pane_id": "w1S:p7", "terminal_id": "term_live", "name": "director-plan-renamed", "agent": "claude"}, roster.MATCH_TERMINAL)
+        self.assertEqual(update.get("name"), "director-plan-renamed")
+        self.assertEqual(update["previous_names"][-1]["name"], "director-plan")
+
+    def test_the_label_is_written_once_not_once_per_tick(self):
+        """The operator's title bar: a converging member must not re-send its label every reconcile."""
+        team = list(self.d.teams.values())[0]
+        member = team.member("director-plan")
+        for _ in range(5):
+            self.d._apply_label(team, member, "w1S:p7")
+        self.assertEqual(len(self.renames()), 1, self.renames())
+
+    def test_a_changed_label_is_written_again(self):
+        team = list(self.d.teams.values())[0]
+        member = dict(team.member("director-plan"))
+        self.d._apply_label(team, member, "w1S:p7")
+        self.d._apply_label(team, dict(member, label="team:directors/plan"), "w1S:p7")
+        self.assertEqual([p["label"] for p in self.renames()], ["team:directors/director", "team:directors/plan"])
+
+    def test_the_name_is_not_re_applied_on_every_tick(self):
+        """A pane Herdr lists with no name must not make the agent rename itself every few seconds."""
+        team = list(self.d.teams.values())[0]
+        team.roster["config"] = {"agent_names": True}
+        member = team.member("director-plan")
+        for _ in range(5):
+            self.d._apply_name(team, member, "w1S:p7")
+            self.clock.advance(4)
+        names = [p for m, p in self.api.calls if m == "agent.rename"]
+        self.assertEqual(len(names), 1, names)
+
+    def test_the_name_is_re_applied_after_the_cool_off(self):
+        team = list(self.d.teams.values())[0]
+        team.roster["config"] = {"agent_names": True}
+        member = team.member("director-plan")
+        self.d._apply_name(team, member, "w1S:p7")
+        self.clock.advance(D.NAME_REAPPLY_COOLDOWN_S + 1)
+        self.d._apply_name(team, member, "w1S:p7")
+        self.assertEqual(len([p for m, p in self.api.calls if m == "agent.rename"]), 2)
+
+    def test_the_name_is_re_applied_at_once_on_a_new_pane(self):
+        """A moved member is a different pane: the cool-off must not strand it unnamed."""
+        team = list(self.d.teams.values())[0]
+        team.roster["config"] = {"agent_names": True}
+        member = team.member("director-plan")
+        self.d._apply_name(team, member, "w1S:p7")
+        self.d._apply_name(team, member, "w1S:p9")
+        names = [p for m, p in self.api.calls if m == "agent.rename"]
+        self.assertEqual([n["target"] for n in names], ["w1S:p7", "w1S:p9"])
+
+    def test_no_agent_rename_without_an_explicit_opt_in(self):
+        """The default: Synapse never names an agent, however often the reconcile runs.
+
+        Live 2026-12-04: 30 ``agent.rename`` landed within 2 s of a Herdr restart,
+        every one overwriting a name the operator had chosen, and the operator
+        saw it in the Claude Code title. Absent config, nothing may be sent.
+        """
+        team = list(self.d.teams.values())[0]
+        member = team.member("director-plan")
+        self.assertNotIn("agent_names", team.roster.get("config") or {})
+        self.assertFalse(team.agent_names)
+        for _ in range(6):
+            self.d._apply_name(team, member, "w1S:p7")
+            self.clock.advance(D.NAME_REAPPLY_COOLDOWN_S * 2)
+        self.assertEqual([p for m, p in self.api.calls if m == "agent.rename"], [], self.d.logged)
+
+    def test_an_unnamed_agent_adopts_the_name_the_operator_reads(self):
+        """``agent.name`` empty: take the pane's name into the roster, write nothing outward."""
+        team = list(self.d.teams.values())[0]
+        member = team.member("director-plan")
+        self.api.set_response("pane.list", {"type": "pane_list", "panes": [
+            {"terminal_id": "term_live", "pane_id": "w1S:p7", "workspace_id": "w1S",
+             "label": "Git-Plan", "terminal_title_stripped": "Git-Plan", "agent": "claude"},
+        ]})
+        self.d._panes_fetched_ms = None
+        update = {"pane_id": "w1S:p7"}
+        self.d._adopt_pane_name(team, member, update, {"pane_id": "w1S:p7", "terminal_id": "term_live", "name": None})
+        self.assertEqual(update.get("name"), "git-plan")
+        self.assertEqual([p for m, p in self.api.calls if m == "agent.rename"], [])
+
+    def test_adoption_never_creates_a_duplicate_name(self):
+        """The one-name-per-team guard still applies to the adoption direction."""
+        team = list(self.d.teams.values())[0]
+        member = team.member("director-plan")
+        self.api.set_response("pane.list", {"type": "pane_list", "panes": [
+            {"terminal_id": "term_live", "pane_id": "w1S:p7", "workspace_id": "w1S",
+             "label": "director-plan", "terminal_title_stripped": "director-plan", "agent": "claude"},
+        ]})
+        self.d._panes_fetched_ms = None
+        update = {"pane_id": "w1S:p7"}
+        self.d._adopt_pane_name(team, member, update, {"pane_id": "w1S:p7", "terminal_id": "term_live", "name": None})
+        self.assertNotIn("name", update)
+
+    def test_a_deleted_pane_falls_back_to_the_pane_label_default(self):
+        """``pane_labels`` default stays on: only an explicit false turns labels off."""
+        team = list(self.d.teams.values())[0]
+        self.assertTrue(team.pane_labels)
+        team.roster["config"] = {"pane_labels": False}
+        self.assertFalse(team.pane_labels)
+        self.assertFalse(team.agent_names)
+
+    def test_pane_labels_off_sends_no_pane_rename(self):
+        """``config.pane_labels: false``: the panes keep exactly the names the operator typed."""
+        team = list(self.d.teams.values())[0]
+        team.roster["config"] = {"pane_labels": False}
+        member = team.member("director-plan")
+        self.d._apply_label(team, member, "w1S:p7")
+        self.d._clear_stale_label(team, member, "w1S:p3")
+        self.assertEqual(self.renames(), [], self.renames())
+        # the reconcile that would otherwise re-label is equally quiet
+        self.d.tick()
+        self.assertEqual(self.renames(), [], self.renames())
+        self.assertFalse([line for line in self.d.logged if "pane.rename" in line], self.d.logged)
+
+
+class StaleTwinNoteTests(unittest.TestCase):
+    """The live shape (2026-12-05): the operator's name is held by a dead twin record.
+
+    ``git`` runs ``git-helper1`` on ``wA:p61`` while a ``missing`` ``git-plan``
+    still records that same pane and session, so adoption of the title
+    ``Git-Plan`` is refused on every pass. The refusal is not the bug to fix by
+    forcing a rename -- the twin is the operator's to retire -- but it must be
+    said once and must not print a command that resolves to the live member.
+    """
+
+    MEMBERS = [
+        {"name": "git-helper1", "role": "builder", "kind": "claude", "terminal_id": "term_live",
+         "pane_id": "wA:p61", "workspace_id": "wA", "label": "team:git/builder", "cwd": "/w",
+         "status": "active", "session": {"source": "herdr:claude", "value": "sess-1"}},
+        {"name": "git-plan", "role": "plan", "kind": "claude", "terminal_id": "term_stale",
+         "pane_id": "wA:p61", "workspace_id": "wA", "label": "team:git/plan", "cwd": "/w",
+         "status": "missing", "session": {"source": "herdr:claude", "value": "sess-1"}},
+    ]
+
+    def setUp(self):
+        self.ts = TempState(members=self.MEMBERS)
+        self.addCleanup(self.ts.cleanup)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.api.set_response("agent.list", {"type": "agent_list", "agents": [
+            {"terminal_id": "term_live", "pane_id": "wA:p61", "workspace_id": "wA", "agent": "claude",
+             "name": None, "cwd": "/w", "agent_status": "idle"},
+        ]})
+        self.api.set_response("pane.list", {"type": "pane_list", "panes": [
+            {"terminal_id": "term_live", "pane_id": "wA:p61", "workspace_id": "wA", "agent": "claude",
+             "label": "Git-Plan", "terminal_title_stripped": "Git-Plan"},
+        ]})
+        self.api.set_response("agent.rename", {"type": "ok"})
+        self.api.set_response("pane.rename", {"type": "ok"})
+        self.d.on_connected()
+        self.team = list(self.d.teams.values())[0]
+
+    def adopt(self):
+        self.d._panes_fetched_ms = None
+        self.d._adopt_pane_name(self.team, self.team.member("git-helper1"), {"pane_id": "wA:p61"},
+                                {"pane_id": "wA:p61", "terminal_id": "term_live", "name": None})
+
+    def test_the_refusal_is_logged_once_not_every_tick(self):
+        """Live: the same line repeat every ~4.5 s, about 13 a minute."""
+        for _ in range(5):
+            self.adopt()
+        refusals = [line for line in self.d.logged if "not adopting pane name" in line]
+        self.assertEqual(len(refusals), 1, self.d.logged)
+
+    def test_nothing_is_written_outward_while_the_collision_stands(self):
+        self.adopt()
+        self.assertEqual([p for m, p in self.api.calls if m == "agent.rename"], [])
+        # The roster keeps the name it already had: refusal is not a silent rename.
+        self.assertEqual(self.team.member("git-helper1").get("name"), "git-helper1")
+
+    def test_the_note_names_the_stale_record_and_a_command_that_cannot_hit_the_live_one(self):
+        """``remove``/``rename`` resolve by name to the *first* non-left match -- the live one."""
+        self.adopt()
+        note = [line for line in self.d.logged if "not adopting pane name" in line][-1]
+        self.assertIn("term_stale", note)
+        self.assertIn("--keep-name", note)
+        self.assertNotIn("remove git git-plan", note)
+
+    def test_advice_is_terminal_id_addressed_never_placeholder_rename(self):
+        """The real hazard: ``rename <old> <new>`` invites the operator to retype the name.
+
+        On a duplicated name that name resolves to the *live* member, so the advice
+        must give a ``terminal_id`` form (with ``--keep-name``) instead of placeholders.
+        """
+        self.adopt()
+        for _ in range(3):
+            self.clock.advance(4)
+            self.d.reconcile_due = True
+            self.d.tick()
+        lines = [l for l in self.d.logged if "not adopting" in l or "duplicate member names" in l]
+        self.assertTrue(lines, self.d.logged)
+        for line in lines:
+            self.assertNotIn("<old>", line)
+            self.assertNotIn("<new>", line)
+        dup = [l for l in lines if "duplicate member names" in l]
+        for line in dup:
+            self.assertIn("term_stale", line)
+            self.assertIn("--keep-name", line)
+
+
+class LeadEscalateCadenceTests(unittest.TestCase):
+    """The lead-question scan walks a 2000-record window per team, so it must not ride the tick.
+
+    Live 2026-12-05: the phase ran on every ~2 s tick, read 2000 board records
+    for each of 4 teams, and wrote ~17 unconditional diagnostic lines per tick.
+    The daemon accumulated 8 CPU-hours in a day and the log reached 737 KB with
+    ``lead_escalate`` making up 3250 of its last 4000 lines.
+    """
+
+    def setUp(self):
+        # A team with a lead: the scan reads the board only for a team that has a
+        # questioner, and the read is the cost this test is about.
+        members = [
+            {"name": "alpha-lead", "role": "lead", "kind": "claude", "terminal_id": "term_l1",
+             "pane_id": "w2:p3", "workspace_id": "w2", "tab_id": "w2:t1", "label": "team:alpha/lead",
+             "cwd": "/tmp/work", "managed": False, "session": None, "status": "active", "generation": 1,
+             "delivery": "nudge", "joined_at": "2026-09-04T10:00:00Z", "last_seen_at": None,
+             "briefed_at": None, "briefing_seq": None, "charter_seq_acked": None, "brief": None},
+            {"name": "human", "role": "operator", "kind": "human", "terminal_id": None, "status": "active"},
+        ]
+        self.ts = TempState(members=members)
+        self.addCleanup(self.ts.cleanup)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.on_connected()
+        # Count the disk reads the scan makes: the board is read through the
+        # store, not the API, so the API calls cannot see it.
+        self.reads = 0
+        original = store.BoardStore.read
+        test = self
+
+        def counting(board_self, *args, **kwargs):
+            test.reads += 1
+            return original(board_self, *args, **kwargs)
+
+        store.BoardStore.read = counting
+        self.addCleanup(setattr, store.BoardStore, "read", original)
+
+    def test_the_scan_is_throttled_to_its_own_interval(self):
+        """A second call inside ``LEAD_ESCALATE_POLL_S`` does no board work at all."""
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        first = self.reads
+        self.assertGreater(first, 0, "the first call is expected to scan")
+        # Ten ticks later (the loop advances ~2 s a tick) is still inside 30 s.
+        for _ in range(10):
+            self.clock.advance(2)
+            self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(self.reads, first, "the scan must not repeat inside its interval")
+
+    def test_the_scan_runs_again_once_the_interval_has_passed(self):
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        first = self.reads
+        self.clock.advance(D.LEAD_ESCALATE_POLL_S + 1)
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertGreater(self.reads, first, "the scan must resume after its interval")
+
+    def test_a_quiet_scan_says_nothing(self):
+        """No question is due, so the log must stay empty - not one line per team."""
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual([l for l in self.d.logged if "lead_escalate" in l], [], self.d.logged)
+
+    def test_the_debug_switch_restores_the_per_team_walk(self):
+        self.d.env["HERDR_TEAM_LEAD_ESCALATE_DEBUG"] = "1"
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        lines = [l for l in self.d.logged if "lead_escalate" in l]
+        self.assertTrue(lines, "the debug switch must bring the walk back")
+        self.assertTrue(any("scanned" in l for l in lines), lines)
+
+    def test_the_lookback_is_bounded_by_its_own_constant(self):
+        """The window is a named constant, not a literal buried in the read."""
+        self.assertEqual(D.LEAD_ESCALATE_LOOKBACK, 2000)
+        self.assertLess(D.LEAD_ESCALATE_POLL_S, D.LEAD_QUESTION_ESCALATE_S)
+
+    def _old_question(self, age_s: float = 3600.0) -> int:
+        """Append a question from the lead that is already older than the threshold."""
+        import datetime as _dt
+
+        stamp = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=age_s))
+        iso = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        with unittest.mock.patch.object(store, "now_iso", lambda: iso):
+            return post(self.ts, "human", text="need a ruling on the landing queue",
+                        author="alpha-lead", kind="question")
+
+    def _toasts(self):
+        return [params for method, params in self.api.calls if method == "notification.show"]
+
+    def test_a_waiting_question_is_toasted_once_not_on_every_poll(self):
+        """The scan re-walks the window every 30 s; one open question is one toast.
+
+        Live shape: the same unanswered question was re-toasted on every poll,
+        so a question that sat for an hour produced 120 identical toasts.
+        """
+        self._old_question()
+        self.api.set_response("notification.show", {"shown": True, "reason": "shown"})
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(len(self._toasts()), 1, "the first poll should toast the question")
+        self.clock.advance(D.LEAD_ESCALATE_POLL_S + 1)
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(len(self._toasts()), 1,
+                         "an unchanged, still-open question must not be re-toasted on the next poll")
+
+    def test_the_same_question_toasts_again_after_the_repeat_interval(self):
+        """A reminder is still sent - just not faster than ``LEAD_ESCALATE_REPEAT_S``."""
+        self._old_question()
+        self.api.set_response("notification.show", {"shown": True, "reason": "shown"})
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.clock.advance(D.LEAD_ESCALATE_REPEAT_S + 1)
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(len(self._toasts()), 2, "the reminder interval must still fire")
+
+    def test_a_new_question_escalates_even_while_an_old_one_is_waiting(self):
+        """Dedupe is per question, not per team: a fresh question is never suppressed."""
+        self._old_question()
+        self.api.set_response("notification.show", {"shown": True, "reason": "shown"})
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self._old_question()
+        self.clock.advance(D.LEAD_ESCALATE_POLL_S + 1)
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(len(self._toasts()), 2, "the new question must escalate on the next poll")
+
+    def test_a_failed_toast_is_retried_on_the_next_poll(self):
+        """Only a toast the notifier reports as shown is remembered."""
+        self._old_question()
+        self.api.set_response("notification.show", {"shown": False, "reason": "disabled"})
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.clock.advance(D.LEAD_ESCALATE_POLL_S + 1)
+        self.d._escalate_unanswered_lead_questions(self.d.now_ms())
+        self.assertEqual(len(self._toasts()), 2,
+                         "an undelivered escalation must be retried, not recorded as sent")
+
+
+class CanvasSkipLogTests(unittest.TestCase):
+    """A canvas that has not been drawn on is retried every 10 s, and the reason never changes.
+
+    Unguarded, that one sentence was logged 4 teams x 6/min = ~34,000 lines a
+    day (live 2026-12-05: 744 occurrences in the daemon log). It is said once
+    per distinct reason now, and said again only if the reason changes.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.on_connected()
+        self.team = self.d.teams["alpha"]
+        self.team.roster.setdefault("config", {})["project_dir"] = os.fspath(self.ts.tmp)
+        self.team.canvas_snapshot_ms = None
+        self.team.canvas_snapshot_version = None
+
+    def skips(self):
+        return [l for l in self.d.logged if "canvas snapshot skipped" in l]
+
+    def snap(self):
+        self.d.snapshot_canvas(self.team, self.d.now_ms())
+
+    def test_the_same_reason_is_logged_once(self):
+        self.snap()
+        first = self.skips()
+        self.assertEqual(len(first), 1, self.d.logged)
+        # The snapshot is retried every interval; the reason is unchanged.
+        for _ in range(5):
+            self.clock.advance(D.CANVAS_SNAPSHOT_MIN_INTERVAL_S + 1)
+            self.team.canvas_snapshot_version = None  # force the render path
+            self.snap()
+        self.assertEqual(len(self.skips()), 1, "a steady reason must be said once")
+
+    def test_a_successful_snapshot_clears_the_guard(self):
+        self.snap()
+        self.assertEqual(len(self.skips()), 1)
+        self.team.canvas_skip_logged = "stale reason"
+        self.team.canvas_snapshot_ms = None
+        self.team.canvas_snapshot_version = None
+        self.snap()
+        self.assertIsNotNone(self.team.canvas_skip_logged, "a skip sets the guard")
+        self.assertEqual(len(self.skips()), 2, "a changed reason is said again")
+
+
 class RehydrateFixtureTests(unittest.TestCase):
     """The daemon's reconcile and ``roster.rehydrate_match`` bind the same members to the same agents."""
 
@@ -1893,7 +2437,9 @@ class RehydrateFixtureTests(unittest.TestCase):
         d, expected, members = self.run_fixture("cold_restart.json")
         self.assertEqual(sorted(b.member for b in expected.bindings), ["alpha-reviewer", "alpha-scout", "alpha-twin", "alpha-worker"])
         self.assertEqual({b.member: b.how for b in expected.bindings if b.how == roster.MATCH_SESSION}, {"alpha-reviewer": "session", "alpha-twin": "session"})
-        self.assertIn({"target": "w2:p4", "name": "alpha-reviewer"}, [p for m, p in d.api.calls if m == "agent.rename"])
+        # A cold restart leaves agents unnamed for a moment; the daemon must adopt
+        # the pane's name rather than push the roster's back onto them.
+        self.assertNotIn("agent.rename", [m for m, _ in d.api.calls])
 
     def test_in_session_move_fixture_binds_like_the_roster_matcher(self):
         d, expected, members = self.run_fixture("in_session_move.json")
@@ -1996,7 +2542,7 @@ class LoopBoundaryTests(unittest.TestCase):
         d, api, clock = make_daemon(self.ts)
         d.on_connected()
 
-        def boom(self, team, member, now):
+        def boom(self, team, member, now, force=False):
             raise AttributeError("no such attribute")
 
         original = D.Daemon._enqueue_briefing
@@ -2762,6 +3308,45 @@ class IdleAndSweepTests(unittest.TestCase):
         W.append(self.ts.team, {"op": W.OP_SETTLE, "id": work_id, "by": owner, "at": at,
                                  "outcome": "succeeded", "summary": "Done."})
 
+    def test_lead_is_nudged_for_ready_unassigned_work(self):
+        self.add_item(owner=None)  # open, ready, nobody owns it
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        records = self.records("leader_assignment_gaps")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["to"], ["alpha-reviewer"])
+        self.assertIn("W-1", records[0]["text"])
+        self.assertIn("ready but unassigned", records[0]["text"])
+        self.assertIn("work assign", records[0]["text"])
+        self.assertEqual(records[0]["work"]["op"], "assign_gaps")
+
+    def test_lead_is_nudged_for_assigned_but_unclaimed_work(self):
+        self.add_item(owner="alpha-worker")  # assigned, never claimed
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        records = self.records("leader_assignment_gaps")
+        self.assertEqual(len(records), 1)
+        self.assertIn("assigned but never claimed", records[0]["text"])
+        self.assertIn("W-1 (alpha-worker)", records[0]["text"])
+        self.assertIn("work claim", records[0]["text"])
+
+    def test_lead_is_not_nudged_when_everything_is_claimed(self):
+        from herdr_team import work as W
+        self.add_item(owner="alpha-worker")
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:01:00Z", "gen": 1})
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        self.assertEqual(self.records("leader_assignment_gaps"), [])
+
+    def test_lead_gap_digest_is_deduped_until_new_work_appears(self):
+        self.add_item(owner=None)
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        self.assertEqual(len(self.records("leader_assignment_gaps")), 1,
+                         "an unchanged gap says nothing twice")
+        self.add_item(work_id="W-2", owner=None)
+        self.d._nudge_lead_for_assignment_gaps(self.team())
+        self.assertEqual(len(self.records("leader_assignment_gaps")), 2,
+                         "a new gap is news even if the old one is unread")
+
     def records(self, event, to=None):
         found = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == event]
         if to is not None:
@@ -2864,8 +3449,11 @@ class IdleAndSweepTests(unittest.TestCase):
         self.d.agents["term_w1"]["agent_status"] = "idle"
         self.d.agents["term_r1"]["agent_status"] = "idle"
         self.d._nudge_idle_agents_for_team(self.team())
-        self.assertEqual(self.records("idle_agent"), [],
-                         "an empty ready queue must emit no idle nudge at all")
+        # The empty ready queue still suppresses the "go claim something" nudge,
+        # but an idle seat holding blocked work is woken to move that held item.
+        records = self.records("idle_agent")
+        self.assertFalse([r for r in records if "hold no work item" in r["text"]],
+                         "an empty ready queue must emit no idle no-items nudge")
 
     def test_the_sweep_does_not_claim_that_the_idle_seats_asked(self):
         # The sweep line reports the idle seats and what each still holds. It
@@ -2903,6 +3491,409 @@ class IdleAndSweepTests(unittest.TestCase):
         self.assertEqual(len(self.records("manager_sweep")), 1)
         self.d._nudge_manager_sweep_for_team(self.team())
         self.assertEqual(len(self.records("manager_sweep")), 1)
+
+    def quiet_under_the_owner(self):
+        """An item claimed hours ago and untouched since: quiet under its owner.
+
+        The daemon runs on a fake clock anchored at epoch second 1000, so
+        "hours ago" is measured against that clock, not wall time.
+        """
+        from herdr_team import work as W
+
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                           time.gmtime(max(0.0, self.d.now_ms() / 1000.0 - 3600.0)))
+        W.append(self.ts.team, {"op": W.OP_CREATE, "id": "W-1", "by": "human", "at": at,
+                                 "title": "Quiet work", "owner": "alpha-worker"})
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker",
+                                 "at": at, "gen": 1})
+
+    def test_a_blocked_owner_is_told_the_command_to_run(self):
+        """The nudge has to be runnable as printed: a real W-ID, team-scoped.
+
+        The text used to name the literal ``<W-ID>`` placeholder, so the owner
+        had to invent the command before it could obey -- and a nudge that
+        cannot be obeyed drives nothing (2026-12-02 wording defect).
+        """
+        from herdr_team import work as W
+
+        self.quiet_under_the_owner()
+        W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-1", "by": "alpha-worker",
+                                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                     time.gmtime(self.d.now_ms() / 1000.0)),
+                                 "summary": "waiting on a ruling"})
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        records = self.records("work_blocked", to="alpha-worker")
+        self.assertEqual(len(records), 1)
+        text = records[0]["text"]
+        self.assertIn("work unblock W-1", text)
+        self.assertIn("--team alpha", text)
+        self.assertNotIn("<W-ID>", text)
+
+    def test_a_blocked_item_is_also_put_to_the_decider(self):
+        """A block is a decision, not a waiting room.
+
+        The owner may be waiting on something outside its authority (an
+        external gate, a missing input, an answer it was told to get from the
+        human). The manager has to rule, reassign or cancel; the lane must say
+        so and must not route the wait to the operator (W-423, 2026-12-05).
+        """
+        from herdr_team import work as W
+
+        self.quiet_under_the_owner()
+        W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-1", "by": "alpha-worker",
+                                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                     time.gmtime(self.d.now_ms() / 1000.0)),
+                                 "reason": "blocked on an external gate"})
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        records = self.records("work_decide", to="alpha-reviewer")
+        self.assertEqual(len(records), 1)
+        text = records[0]["text"]
+        self.assertIn("work rule", text)
+        self.assertIn("nothing here waits on the operator", text.lower())
+        self.assertNotIn("<W-ID>", text)
+
+    def test_a_quiet_owner_is_told_the_command_to_run(self):
+        self.quiet_under_the_owner()
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        records = self.records("work_quiet", to="alpha-worker")
+        self.assertEqual(len(records), 1)
+        text = records[0]["text"]
+        self.assertIn("work unblock W-1", text)
+        self.assertIn("--team alpha", text)
+        self.assertNotIn("<W-ID>", text)
+
+    def test_a_quiet_owner_of_finished_work_is_told_to_settle_it(self):
+        """The W-425 loop: the owner kept posting notes but never settled.
+
+        The quiet nudge named only "post a progress note", so an owner that had
+        finished the work had no instruction to close it out and the item sat
+        in_progress for hours. The lane must name `work done` with the real id.
+        """
+        self.quiet_under_the_owner()
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        records = self.records("work_quiet", to="alpha-worker")
+        self.assertEqual(len(records), 1)
+        text = records[0]["text"]
+        self.assertIn("work done W-1", text)
+        self.assertIn("--outcome succeeded", text)
+
+    def test_an_unsettled_item_with_a_reviewer_does_not_wait_on_the_reviewer(self):
+        """In progress means the OWNER still has to settle; the reviewer is later.
+
+        The held-work nudge used to treat in_progress + review_by as "waits on
+        the reviewer" (W-425: "waits on git-plan"), so the owner pinged the
+        reviewer instead of running `work done`. Until it is settled it is the
+        owner's to finish.
+        """
+        from herdr_team import work as W
+
+        self.add_item(owner="alpha-worker", review_by=["alpha-reviewer"])
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:01:00Z", "gen": 1})
+        self.d.agents["term_w1"]["agent_status"] = "idle"
+        self.d._nudge_idle_agents_for_team(self.team())
+        records = self.records("idle_agent", to="alpha-worker")
+        self.assertEqual(len(records), 1)
+        text = records[0]["text"]
+        self.assertIn("work done W-1", text)
+        self.assertNotIn("waits on alpha-reviewer", text)
+
+    def test_an_unsettled_item_does_not_trigger_a_review_dialogue(self):
+        """Only a SETTLED item awaits review; an in_progress one awaits its owner."""
+        from herdr_team import work as W
+
+        self.add_item(owner="alpha-worker", review_by=["alpha-reviewer"])
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:01:00Z", "gen": 1})
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(self.records("work_awaiting_review_stalled"), [])
+
+
+class AssignerSwitchTests(unittest.TestCase):
+    """Ownership rule 7: one assigner per team.
+
+    With ``config.work.assigner = "supervisor"`` the supervisor's ``work assign``
+    is the only hand that hands out work. The daemon must stop nudging the manager
+    about ready-but-unassigned items -- that would be a second voice racing the
+    supervisor -- while every non-assignment lane (owner, reviewer, changes,
+    quiet, orphan) keeps speaking, because those carry no assignment decision.
+    Unset, empty or unknown values keep today's behaviour: the manager assigns.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == "alpha-reviewer":
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.scan_teams(force=True)
+
+    def team(self):
+        return self.d.teams["alpha"]
+
+    def set_assigner(self, value, fallback_after=None):
+        """Write ``config.work.assigner`` the way ``work backend --assigner`` does."""
+        doc = store.read_json(self.ts.team.team_json)
+        config = dict(doc.get("config") or {})
+        work = dict(config.get("work") or {})
+        if value is None:
+            work.pop("assigner", None)
+        else:
+            work["assigner"] = value
+        if fallback_after is None:
+            work.pop("fallback_after", None)
+        else:
+            work["fallback_after"] = fallback_after
+        config["work"] = work
+        doc["config"] = config
+        store.write_json(self.ts.team.team_json, doc)
+        # The daemon holds the roster doc it scanned; feed it the new one so
+        # ``_work_assigner`` reads the value without a re-scan.
+        self.d.teams["alpha"].roster = doc
+
+    def add_item(self, work_id="W-1", owner=None):
+        from herdr_team import work as W
+
+        event = {"op": W.OP_CREATE, "id": work_id, "by": "human",
+                 "at": "2026-10-31T00:00:00Z", "title": "Waiting work"}
+        if owner:
+            event["owner"] = owner
+        W.append(self.ts.team, event)
+
+    def records(self, event, to=None):
+        found = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == event]
+        if to is not None:
+            found = [r for r in found if r.get("to") == [to]]
+        return found
+
+    def test_the_manager_nudge_is_suppressed_when_the_supervisor_assigns(self):
+        self.set_assigner("supervisor")
+        self.add_item(owner=None)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(self.records("manager_nudge"), [],
+                         "the supervisor is the only assigner; the manager must not be nudged")
+
+    def test_the_default_keeps_the_manager_nudge(self):
+        self.set_assigner(None)
+        self.add_item(owner=None)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(len(self.records("manager_nudge")), 1)
+
+    def test_an_unknown_value_keeps_the_manager_nudge(self):
+        self.set_assigner("whatever")
+        self.add_item(owner=None)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(len(self.records("manager_nudge")), 1)
+
+    def test_the_owner_lane_survives_the_switch(self):
+        """The switch silences assignment only; a stalled owner is still woken."""
+        from herdr_team import work as W
+
+        self.set_assigner("supervisor")
+        self.add_item(owner="alpha-worker")
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:01:00Z", "gen": 1})
+        W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-1", "by": "alpha-worker",
+                                 "at": "2026-10-31T00:05:00Z", "reason": "waiting on a ruling"})
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(len(self.records("work_blocked", to="alpha-worker")), 1,
+                         "an owner lane is not an assignment decision and must still speak")
+
+    def test_the_switch_is_read_from_the_roster_it_was_scanned_with(self):
+        """``_work_assigner`` reads ``team.roster``; unset reads as the manager."""
+        self.assertFalse(isinstance(self.team().roster, dict) and
+                         D._work_assigner(self.team()) == "supervisor")
+        self.set_assigner("supervisor")
+        self.assertEqual(D._work_assigner(self.team()), "supervisor")
+
+    def test_both_keeps_the_manager_nudge(self):
+        """Manager-first: under ``both`` the manager still gets the unassigned list."""
+        self.set_assigner("both", fallback_after=120)
+        self.add_item(owner=None)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(len(self.records("manager_nudge")), 1,
+                         "under both the manager assigns first; its nudge must stay")
+        self.assertEqual(D._work_assigner(self.team()), "both")
+
+    def test_both_exposes_the_grace_window(self):
+        self.set_assigner("both", fallback_after=45)
+        self.assertEqual(D._work_fallback_after(self.team()), 45)
+        self.set_assigner("both", fallback_after="not-a-number")
+        self.assertEqual(D._work_fallback_after(self.team()),
+                         D.DEFAULT_WORK_FALLBACK_AFTER_S)
+        self.set_assigner("both", fallback_after=0)
+        self.assertEqual(D._work_fallback_after(self.team()),
+                         D.MIN_WORK_FALLBACK_AFTER_S)
+        self.set_assigner("both", fallback_after=99999)
+        self.assertEqual(D._work_fallback_after(self.team()),
+                         D.MAX_WORK_FALLBACK_AFTER_S)
+
+    def test_both_does_not_grant_the_supervisor_the_only_voice(self):
+        """``both`` must not read as ``supervisor`` anywhere the gate compares strings."""
+        self.set_assigner("both")
+        self.assertNotEqual(D._work_assigner(self.team()), "supervisor")
+        self.add_item(owner=None)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        self.assertEqual(len(self.records("manager_nudge")), 1)
+
+
+class DirectNudgeGateTests(unittest.TestCase):
+    """The daemon's direct work reminder goes through the gate, never around it.
+
+    It used to be a raw ``agent.prompt`` typed every tick into whatever the
+    owner's pane was doing -- mid-turn, over a draft, while muted. Now it is
+    typed only into an idle, unfocused, stable pane with ``agent.prompt_if_idle``,
+    only when no fresh board record went out the same tick, at most once per
+    re-wake window, and every send is in the ledger as ``direct_nudge``.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == "alpha-reviewer":
+                m["manager"] = True
+                m["role"] = "lead"
+        store.write_json(self.ts.team.team_json, doc)
+        self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.atomic_idle_prompt = True
+        self.d.scan_teams(force=True)
+        self.set_worker()
+
+    def team(self):
+        return self.d.teams["alpha"]
+
+    def set_worker(self, status="idle", **extra):
+        agent = fake_agent("w2:p2", "term_w1", "claude", "alpha-worker", status=status, **extra)
+        self.api.set_response("agent.get", lambda p, a=agent: {"type": "agent_info", "agent": dict(a)})
+
+    def stable_for(self, ms):
+        self.d.stability["term_w1"] = D.Stability(1, self.d.now_ms() - ms, "idle", self.d.now_ms() - ms, 0)
+
+    def prompts(self):
+        return [(m, p) for m, p in self.api.calls if m in ("agent.prompt", "agent.prompt_if_idle")]
+
+    def direct_attempts(self):
+        return [e for e in self.team().ledger.attempts().values() if e.get("delivery") == "direct_nudge"]
+
+    def send(self, event="work_quiet"):
+        return self.d._send_direct_nudge(self.team(), "alpha-worker", ["W-1"], event, "Post a progress note.")
+
+    def test_an_idle_stable_pane_gets_prompt_if_idle_with_the_expected_ids(self):
+        self.stable_for(120000)
+        self.assertIsNone(self.send())
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 1)
+        method, params = prompts[0]
+        self.assertEqual(method, "agent.prompt_if_idle", "never the unguarded agent.prompt")
+        self.assertEqual(params["target"], "w2:p2")
+        self.assertEqual(params["expected_terminal_id"], "term_w1")
+        self.assertEqual(params["expected_state_change_seq"], 1)
+        self.assertIn("W-1", params["text"])
+        attempts = self.direct_attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["result"], ledger.RESULT_LANDED_WORKING)
+        self.assertEqual(attempts[0]["event"], "work_quiet")
+        self.assertFalse(ledger.is_round_trip(attempts[0]), "a direct nudge is not a cursor round trip")
+
+    def test_a_working_pane_is_not_prompted(self):
+        self.set_worker(status="working")
+        self.stable_for(120000)
+        self.assertIn("working", self.send())
+        self.assertEqual(self.prompts(), [])
+        self.assertEqual(self.direct_attempts(), [])
+
+    def test_a_freshly_idle_pane_waits_out_the_done_hold(self):
+        self.stable_for(1000)
+        self.assertIn("idle", self.send())
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_pane_never_seen_idle_before_waits_out_the_done_hold(self):
+        # agent.get is the first sighting: the stable window starts now.
+        self.assertIn("idle", self.send())
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_focused_pane_is_not_prompted(self):
+        self.set_worker(focused=True)
+        self.stable_for(120000)
+        self.assertEqual(self.send(), "pane focused")
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_muted_member_is_not_prompted(self):
+        store.write_json(self.ts.team.mute_json, {"alpha-worker": None})
+        self.stable_for(120000)
+        self.assertEqual(self.send(), "muted")
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_member_with_a_pending_gated_nudge_is_left_to_the_gate(self):
+        self.team().pending["alpha-worker"] = D.Pending(first_ms=self.d.now_ms())
+        self.stable_for(120000)
+        self.assertIn("pending", self.send())
+        self.assertEqual(self.prompts(), [])
+
+    def test_a_line_already_in_flight_is_not_typed_over(self):
+        self.team().rt("alpha-worker").in_flight = True
+        self.stable_for(120000)
+        self.assertIn("in flight", self.send())
+        self.assertEqual(self.prompts(), [])
+
+    def test_the_same_event_is_not_repeated_inside_the_rewake_window(self):
+        self.stable_for(120000)
+        self.assertIsNone(self.send())
+        self.assertIn("ago", self.send())
+        self.assertEqual(len(self.prompts()), 1)
+        # A different event for the same owner is its own reminder.
+        self.assertIsNone(self.send(event="work_blocked"))
+        self.assertEqual(len(self.prompts()), 2)
+
+    def test_dry_nudge_records_dry_and_types_nothing(self):
+        self.d.dry_nudge = True
+        self.stable_for(120000)
+        self.assertIsNone(self.send())
+        self.assertEqual(self.prompts(), [])
+        attempts = self.direct_attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["result"], ledger.RESULT_DRY)
+
+    def test_herdr_refusing_a_busy_pane_is_recorded_not_raised(self):
+        self.api.set_error("agent.prompt_if_idle", "agent_not_idle", "agent is working")
+        self.stable_for(120000)
+        self.assertEqual(self.send(), "working")
+        attempts = self.direct_attempts()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["result"], ledger.RESULT_REFUSED)
+
+    def test_no_atomic_idle_prompt_means_no_direct_nudge(self):
+        self.d.atomic_idle_prompt = False
+        self.stable_for(120000)
+        self.assertIn("unavailable", self.send())
+        self.assertEqual(self.prompts(), [])
+
+    def test_the_sweep_sends_no_direct_voice_on_the_tick_it_writes_a_record(self):
+        """A fresh board record becomes a gated pending nudge next tick: no second voice now."""
+        from herdr_team import work as W
+
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600.0))
+        W.append(self.ts.team, {"op": W.OP_CREATE, "id": "W-1", "by": "human", "at": at,
+                                 "title": "Quiet work", "owner": "alpha-worker"})
+        W.append(self.ts.team, {"op": W.OP_CLAIM, "id": "W-1", "by": "alpha-worker", "at": at, "gen": 1})
+        self.stable_for(120000)
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        quiet = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == "work_quiet"]
+        self.assertEqual(len(quiet), 1, "the board record is written")
+        self.assertEqual(self.prompts(), [], "and the direct voice stands down the same tick")
+        # Next tick the record is unread, so emit writes nothing: the direct reminder may speak.
+        self.d._nudge_manager_for_team(self.team(), owners=True, assign=True)
+        quiet = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == "work_quiet"]
+        self.assertEqual(len(quiet), 1, "an unread digest is not repeated")
+        sent = self.prompts()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "agent.prompt_if_idle")
+
 
 class SweepHeldItemsTests(unittest.TestCase):
     """The sweep says what a seat still holds, not what it ever held.
@@ -3209,3 +4200,62 @@ class MisroutedApprovalsTests(unittest.TestCase):
         self.settle_with_reviewer("W-1", "alpha-worker", owner="alpha-reviewer")
         self.d._nudge_manager_sweep_for_team(self.team())
         self.assertNotIn("name the lead as reviewer", self.sweep_text())
+
+
+class ForeignSkipLogTests(unittest.TestCase):
+    """A folder path the mirror will never touch is logged once, not on every scan.
+
+    A member document left in a team folder by another team is skipped on each
+    two-second scan. Logging that unchanged fact every tick buried the daemon's
+    real lines: 1,492 of the last 2,000 were this one sentence (2026-12-02).
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        self.d = object.__new__(D.Daemon)
+        self.d.layout = self.ts.session
+        self.logs = []
+        self.d.log = self.logs.append
+        self.d._append_system = lambda *a, **k: 1
+        self.d._announce_move = lambda *a, **k: None
+        self.d._announce_edits = lambda *a, **k: None
+        self.team = D.TeamState(name=self.ts.team_name, paths=self.ts.team,
+                                ledger=ledger.Ledger(self.ts.team))
+        from herdr_team import workdir as WD
+        from herdr_team import document_sync as DS
+        self.render = unittest.mock.patch.object(
+            WD, "render", return_value={"skipped": [], "foreign_members": []}).start()
+        for patch in (
+            unittest.mock.patch.object(WD, "project_dir_of", return_value="C:/project"),
+            unittest.mock.patch.object(DS, "scan", return_value={"errors": []}),
+            unittest.mock.patch.object(DS, "mark_reported", return_value=None),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(unittest.mock.patch.stopall)
+
+    def skipped_lines(self):
+        return [line for line in self.logs if "it is not ours" in line]
+
+    def test_a_permanently_skipped_path_is_logged_once(self):
+        self.render.return_value = {"skipped": ["a.md"], "foreign_members": []}
+        self.d._refresh_workdir(self.team)
+        self.d._refresh_workdir(self.team)
+        self.assertEqual(len(self.skipped_lines()), 1, self.logs)
+        self.assertIn("a.md", self.skipped_lines()[0])
+
+    def test_a_foreign_member_is_logged_once(self):
+        self.render.return_value = {"skipped": [], "foreign_members": ["b.md"]}
+        self.d._refresh_workdir(self.team)
+        self.d._refresh_workdir(self.team)
+        self.assertEqual(len([l for l in self.logs if "does not use" in l]), 1, self.logs)
+
+    def test_a_path_that_returns_after_clearing_is_logged_again(self):
+        self.render.return_value = {"skipped": ["a.md"], "foreign_members": []}
+        self.d._refresh_workdir(self.team)
+        self.render.return_value = {"skipped": [], "foreign_members": []}
+        self.d._refresh_workdir(self.team)
+        self.render.return_value = {"skipped": ["a.md"], "foreign_members": []}
+        self.d._refresh_workdir(self.team)
+        self.assertEqual(len(self.skipped_lines()), 2, self.logs)

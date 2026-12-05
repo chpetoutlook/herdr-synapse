@@ -67,6 +67,7 @@ MODULE_TITLES = {
     "herdr_team.cmd_whiteboard": "Whiteboard switches and page",
     "herdr_team.cmd_canvas": "Canvas",
     "herdr_team.cmd_watch": "Watch",
+    "herdr_team.cmd_kb": "Team knowledge base",
 }
 
 

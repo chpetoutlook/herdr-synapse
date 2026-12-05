@@ -350,6 +350,27 @@ class Rulings(Rig):
         record = W.load(self.ts.team)["W-1"]
         self.assertEqual([h["op"] for h in record.history], ["create", "rule"])
 
+    def test_a_ruling_that_blocks_keeps_the_standing_a_later_unblock_restores(self):
+        # Incident 2026-12-02: a rebuild ruled W-349 blocked while its attempt
+        # was open. The rule path did not remember the interrupted standing the
+        # way `work block` does, so the later unblock restored nothing and
+        # demoted the item to merely assigned. Beads said in_progress; the
+        # cache said assigned; every item verb was down at the time so nobody
+        # could see it until the cache was rebuilt.
+        items = {}
+        W._apply(items, {"op": W.OP_CREATE, "id": "W-1", "title": "cleanup",
+                         "owner": WORKER, "by": "human", "at": "2026-12-02T05:40:32Z"})
+        W._apply(items, {"op": W.OP_CLAIM, "id": "W-1", "by": WORKER, "gen": 26,
+                         "at": "2026-12-02T05:51:47.737Z"})
+        W._apply(items, {"op": W.OP_RULE, "id": "W-1", "by": "beads-rebuild",
+                         "outcome": "accepted", "status": W.STATUS_BLOCKED,
+                         "summary": "cache rebuilt from authoritative bead status",
+                         "at": "2026-12-02T05:51:56Z"})
+        self.assertEqual(items["W-1"].status, W.STATUS_BLOCKED)
+        W._apply(items, {"op": W.OP_UNBLOCK, "id": "W-1", "by": WORKER,
+                         "at": "2026-12-02T21:29:14.779Z"})
+        self.assertEqual(items["W-1"].status, W.STATUS_IN_PROGRESS)
+
     def test_the_ruling_reaches_the_board_as_a_readable_record(self):
         self.ok(self.human("work", "add", "GAP-B20 ruling", "--to", WORKER, "--review-by", REVIEWER, "--quick"))
         payload = self.ok(self.human("work", "rule", "W-1", "--outcome", "ruled_recover_on_origin_main",
@@ -557,6 +578,23 @@ class Model(unittest.TestCase):
         with self.assertRaises(Exception):
             W.parse_id("W-0")
 
+    def test_an_update_reconciles_the_owner_without_moving_the_standing(self):
+        # A rebuild replays attempt comments; the last claimant can be a seat
+        # the bead was since reassigned away from (W-359/W-354, 2026-12-02).
+        # The bead's assignee wins, and an update is not an assign: the
+        # in-progress standing must survive the reconciliation.
+        items = {}
+        W._apply(items, {"op": W.OP_CREATE, "id": "W-1", "title": "t",
+                         "owner": "alpha-worker", "by": "human", "at": "2026-12-02T05:57:41Z"})
+        W._apply(items, {"op": W.OP_CLAIM, "id": "W-1", "by": "Git-Executor",
+                         "gen": 1, "at": "2026-12-02T21:27:19Z"})
+        self.assertEqual((items["W-1"].owner, items["W-1"].status),
+                         ("Git-Executor", W.STATUS_IN_PROGRESS))
+        W._apply(items, {"op": W.OP_UPDATE, "id": "W-1", "owner": "git-helper2",
+                         "by": "beads-rebuild", "at": "2026-12-02T22:00:00Z"})
+        self.assertEqual((items["W-1"].owner, items["W-1"].status),
+                         ("git-helper2", W.STATUS_IN_PROGRESS))
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -698,3 +736,27 @@ class ReassignmentKeepsReviewable(Rig):
         self.ok(self.human("work", "add", "No reviewer", "--to", WORKER, "--quick"))
         item = self.ok(self.human("work", "assign", "W-1", REVIEWER))["work"]
         self.assertEqual(item["review_by"], [])
+class BackendAssignerCli(Rig):
+    """``work backend --assigner`` wires the daemon contract and reports it."""
+
+    def test_both_stores_a_grace_window_and_reports_it(self):
+        payload = self.ok(self.human("work", "backend", "--assigner", "both",
+                                     "--fallback-after", "45"))
+        self.assertEqual(payload["assigner"], "both")
+        self.assertEqual(payload["fallback_after"], 45)
+        shown = self.ok(self.human("work", "backend"))
+        self.assertEqual(shown["assigner"], "both")
+        self.assertEqual(shown["fallback_after"], 45)
+
+    def test_a_grace_window_requires_the_both_assigner(self):
+        code, _payload, err = self.human("work", "backend", "--fallback-after", "45")
+        self.assertNotEqual(code, 0)
+        self.assertIn("both", str(err))
+
+    def test_switching_away_from_both_drops_the_grace_window(self):
+        self.ok(self.human("work", "backend", "--assigner", "both", "--fallback-after", "45"))
+        payload = self.ok(self.human("work", "backend", "--assigner", "manager"))
+        self.assertEqual(payload["assigner"], "manager")
+        self.assertIsNone(payload["fallback_after"])
+        doc = store.read_json(self.ts.team.team_json)
+        self.assertNotIn("fallback_after", (doc.get("config") or {}).get("work") or {})

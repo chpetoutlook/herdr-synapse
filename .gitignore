@@ -3,3 +3,18 @@ __pycache__/
 .pytest_cache/
 .local/
 .DS_Store
+
+# local in-place edit backups (never commit)
+*.bak-*
+*.orig
+*.rej
+
+# local scratch scripts
+/=6644
+/check_items.py
+/check_work.py
+/check_config.py
+/fix_team_json.py
+
+# built binary
+/bin/herdr-synapse.exe

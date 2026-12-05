@@ -1,0 +1,730 @@
+"""Unit tests for opt-in beads-native mode (CC-01..CC-05).
+
+No live beads DB and no live team state: bd calls are mocked.
+"""
+from __future__ import annotations
+
+import json
+import unittest
+from types import SimpleNamespace
+
+from herdr_team import work as W
+from herdr_team import work_store as WS
+
+
+def team(native=True, mode=WS.MODE_BEADS_TIER4_PARALLEL):
+    return SimpleNamespace(
+        name="synapse",
+        config={"work_backend": mode, "beads_native": native, "beads_db": "C:/scratch/.beads"},
+    )
+
+
+class ConfigTests(unittest.TestCase):
+    def test_flag_is_scoped_to_parallel_mode(self):
+        self.assertTrue(WS.native_enabled(team()))
+        self.assertFalse(WS.native_enabled(team(native=False)))
+        self.assertFalse(WS.native_enabled(team(mode=WS.MODE_JSON)))
+        self.assertFalse(WS.native_enabled(team(mode=WS.MODE_BEADS_TIER4)))
+
+    def test_error_type(self):
+        self.assertTrue(issubclass(WS.NativeWriteError, RuntimeError))
+
+
+class GrammarTests(unittest.TestCase):
+    def test_round_trip_all_prefixes(self):
+        comments = [
+            {"author": "Test", "created_at": "2026-11-24T21:00:01Z",
+             "text": "CLAIM: owner=alice gen=1 at=2026-11-24T21:00:01Z"},
+            {"author": "Test", "created_at": "2026-11-24T21:00:02Z",
+             "text": "ATTEMPT #1: owner=alice gen=1 claimed=2026-11-24T21:00:01Z "
+                     "settled=2026-11-24T21:00:02Z outcome=succeeded summary=first pass "
+                     "deliverables=d1;d2 evidence=e1;e2 submissions=1 closed=true"},
+            {"author": "Test", "created_at": "2026-11-24T21:00:03Z",
+             "text": "REVIEW REQUESTED: by=bob at=2026-11-24T21:00:03Z"},
+            {"author": "Test", "created_at": "2026-11-24T21:00:04Z",
+             "text": "REVIEW CHANGES: by=bob at=2026-11-24T21:00:04Z note=fix the thing"},
+            {"author": "Test", "created_at": "2026-11-24T21:00:05Z",
+             "text": "BLOCKED: reason=waiting on gate by=bob at=2026-11-24T21:00:05Z blocked_from=in_progress"},
+            {"author": "Test", "created_at": "2026-11-24T21:00:06Z",
+             "text": "RULING: outcome=accepted status=done by=human at=2026-11-24T21:00:06Z\n"
+                     "summary: ruled done\nevidence: C-matrix-1.txt / C-matrix-2.txt"},
+        ]
+        parsed = WS.parse_native_comments(comments)
+        self.assertEqual(len(parsed["attempts"]), 1)
+        attempt = parsed["attempts"][0]
+        self.assertEqual(attempt["owner"], "alice")
+        self.assertEqual(attempt["gen"], 1)
+        self.assertEqual(attempt["summary"], "first pass")
+        self.assertEqual(attempt["deliverables"], ["d1", "d2"])
+        self.assertEqual(attempt["evidence"], ["e1", "e2"])
+        self.assertEqual(attempt["submissions"], 1)
+        self.assertTrue(attempt["closed"])
+        self.assertEqual(parsed["review_by"], ["bob"])
+        self.assertEqual(parsed["status"], W.STATUS_DONE)
+        self.assertEqual(parsed["block_reason"], "waiting on gate")
+        self.assertEqual(parsed["blocked_from"], "in_progress")
+        self.assertEqual(parsed["rulings"][0]["evidence"],
+                         ["C-matrix-1.txt", "C-matrix-2.txt"])
+
+    def test_unknown_and_malformed_lines_are_skipped(self):
+        parsed = WS.parse_native_comments([
+            {"text": "totally free-form prose", "created_at": "x"},
+            {"text": "ATTEMPT #bogus: owner=alice", "created_at": "x"},
+            {"text": "UNBLOCKED: by=bob at=2026-11-24T21:00:07Z", "created_at": "x"},
+        ])
+        self.assertEqual(parsed["attempts"], [])
+        self.assertIsNone(parsed["block_reason"])
+        self.assertEqual(len(parsed["history"]), 1)
+
+    def test_a_settle_after_a_changes_verdict_is_the_newer_truth(self):
+        """A later settle supersedes an earlier verdict.
+
+        W-359 was reviewed "changes" at 17:34 and then settled PARTIAL at 21:27.
+        Reading comment order alone reported changes_requested, hiding that the
+        item was waiting on a ruling (2026-12-02).
+        """
+        parsed = WS.parse_native_comments([
+            {"created_at": "2026-12-02T06:17:51Z",
+             "text": "CLAIM: owner=git-helper2 n=1 gen=5 at=2026-12-02T06:17:49.939Z"},
+            {"created_at": "2026-12-02T16:59:54Z",
+             "text": "ATTEMPT #1: owner=git-helper2 gen=5 claimed=2026-12-02T06:17:49.939Z "
+                     "settled=2026-12-02T16:59:51.143Z outcome=succeeded summary=done"},
+            {"created_at": "2026-12-02T17:34:38Z",
+             "text": "REVIEW CHANGES: by=git-plan at=2026-12-02T17:34:36.344Z note=fix it"},
+            {"created_at": "2026-12-02T21:27:19Z",
+             "text": "ATTEMPT #5: owner=git-helper2 gen=5 claimed=- "
+                     "settled=2026-12-02T21:27:14.331Z outcome=partial summary=applied"},
+        ])
+        self.assertEqual(parsed["status"], W.STATUS_PARTIAL)
+
+    def test_a_partial_settle_is_not_a_raw_status_mismatch(self):
+        """bd cannot express PARTIAL; the outcome label carries it."""
+        normalize = WS.Tier4ParallelWorkStore._normalize_status_for_verify
+        bead = {"status": "in_progress", "assignee": "git-helper2",
+                "labels": ["synapse-outcome:partial", "synapse-work-id:W-359"]}
+        self.assertEqual(normalize(bead), W.STATUS_PARTIAL)
+        self.assertEqual(normalize({"status": "in_progress", "labels": []}),
+                         W.STATUS_IN_PROGRESS)
+
+
+class NativeWriteTests(unittest.TestCase):
+    def test_comment_failure_is_explicit_and_propagates(self):
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+
+        def fake_bd(args, **kwargs):
+            calls.append(args[0])
+            if args[0] == "update":
+                return 0, "", ""
+            if args[0] == "comments":
+                return 3, "", "injected comment failure"
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        try:
+            with self.assertRaises(WS.NativeWriteError) as ctx:
+                WS.native_write(team(), {"op": W.OP_CLAIM, "id": "W-1", "by": "alice", "gen": 1}, "alice")
+            self.assertIn("lifecycle comment failed", str(ctx.exception))
+            self.assertIn("update", calls)
+            self.assertIn("comments", calls)
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+
+    def test_review_uses_native_state_dimension(self):
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+
+        def fake_bd(args, **kwargs):
+            calls.append(args)
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        try:
+            WS.native_write(team(), {"op": W.OP_REVIEW, "id": "W-1", "verdict": "changes"}, "bob")
+            state_calls = [a for a in calls if a and a[0] == "set-state"]
+            self.assertEqual(len(state_calls), 1)
+            self.assertEqual(state_calls[0][2], "synapse_review=changes")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+
+
+class StoreFallbackTests(unittest.TestCase):
+    """Incident 2026-12-02: a beads outage killed every item verb team-wide.
+
+    ``get_store`` used to hand a beads-native team the cache-only store when bd
+    did not answer; every item verb then died with
+    ``AttributeError: 'JsonWorkStore' object has no attribute 'load_item_native'``
+    (W-349 and all 15 open items on the git team). The native store must be
+    kept, and no store may be missing the native read.
+    """
+
+    def setUp(self):
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: False
+
+    def tearDown(self):
+        WS.BeadsWorkStore.available = self._orig_available
+
+    def test_a_native_team_keeps_its_beads_store_when_beads_is_down(self):
+        store = WS.get_store(team())
+        self.assertIsInstance(store, WS.BeadsWorkStore)
+        self.assertEqual(store.load_item_native(team(), "W-349"), None)
+
+    def test_a_non_native_team_still_falls_back_to_the_cache(self):
+        store = WS.get_store(team(native=False))
+        self.assertIsInstance(store, WS.JsonWorkStore)
+
+    def test_the_cache_store_has_the_native_read(self):
+        self.assertIsNone(WS.JsonWorkStore().load_item_native(team(), "W-349"))
+
+
+class FormulaNativeTests(unittest.TestCase):
+    """`work add --template` must create one authoritative bead per step.
+
+    Before this, ``_add_from_formula`` called ``W.append`` (the derived cache)
+    and ``WS.mirror_add``, which is a no-op under native mode. A formula then
+    produced cache-only phantoms: no bead, invisible to ``work list``/``show``
+    and to ``work verify`` (which iterates beads), and ``gate_add`` failed with
+    "has no bead yet". bd is mocked; the formula and the team are real files.
+    """
+
+    def setUp(self):
+        import json as _json
+        import os
+        from pathlib import Path
+        from support import TempState
+        from test_cmd_roster import env_no_daemon, json_out, live_api, run_cli
+
+        self._json = _json
+        self._env_no_daemon = env_no_daemon
+        self._json_out = json_out
+        self._run_cli = run_cli
+        self._live_api = live_api
+
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        db = Path(self.ts.tmp) / "scratch-beads"
+        doc = self.ts.write_team_json()
+        doc["config"] = {
+            "work_backend": WS.MODE_BEADS_TIER4_PARALLEL,
+            "beads_native": True,
+            "beads_db": os.fspath(db),
+        }
+        from herdr_team import store
+        store.write_json(self.ts.team.team_json, doc)
+
+        formulas = db / "formulas"
+        formulas.mkdir(parents=True)
+        (formulas / "demo.formula.toml").write_text(
+            'name = "demo"\n'
+            "[[steps]]\n"
+            'name = "first"\n'
+            'title = "First {target}"\n'
+            'assignee = "alpha-worker"\n'
+            "[[steps]]\n"
+            'name = "second"\n'
+            'title = "Second"\n'
+            'deps = ["first"]\n'
+            'gate = "approval:reviewer signs off"\n',
+            encoding="utf-8",
+        )
+
+        self.beads = []
+        self.dep_adds = []
+        self.gate_creates = []
+        self._orig_run_bd = WS._run_bd
+        WS._run_bd = self._fake_bd
+        self.addCleanup(setattr, WS, "_run_bd", self._orig_run_bd)
+
+    def _fake_bd(self, args, timeout=15, db_path=None):
+        """A minimal bd: create/list/show/dep/gate, enough for the native seam."""
+        if args and args[0] == "create":
+            bead = {"id": "bd-{}".format(len(self.beads) + 1),
+                    "title": args[1],
+                    "labels": [args[i + 1] for i, a in enumerate(args) if a == "--label"],
+                    "status": "open", "assignee": None, "dependencies": []}
+            self.beads.append(bead)
+            return 0, "Created issue: {}\n".format(bead["id"]), ""
+        if args and args[0] == "list":
+            label = args[args.index("--label") + 1] if "--label" in args else ""
+            rows = [b for b in self.beads if label and label in b["labels"]]
+            return 0, self._json.dumps(rows), ""
+        if args and args[0] == "show":
+            row = next((b for b in self.beads if b["id"] == args[1]), None)
+            return (0, self._json.dumps(row), "") if row else (1, "", "not found")
+        if args and args[0] == "dep":
+            self.dep_adds.append((args[2], args[3]))
+            return 0, "", ""
+        if args and args[0] == "gate":
+            self.gate_creates.append(list(args))
+            return 0, "", ""
+        return 0, "", ""
+
+    def cli(self, *argv):
+        return self._run_cli(["--json"] + list(argv),
+                             self._env_no_daemon(self.ts, HERDR_PANE_ID="w2:p2"),
+                             self._live_api())
+
+    def test_each_formula_step_gets_its_own_bead_and_ordered_deps(self):
+        code, payload, err = self._json_out(self.cli(
+            "work", "add", "--template", "demo", "--var", "target=thing"))
+        self.assertEqual(code, 0, err)
+
+        self.assertEqual(len(payload["work"]), 2)
+        # Two authoritative beads, labelled with their W-ID, in step order.
+        self.assertEqual([b["title"] for b in self.beads], ["First thing", "Second"])
+        self.assertEqual([b["labels"][1] for b in self.beads],
+                         ["synapse-work-id:W-1", "synapse-work-id:W-2"])
+        # The step chain lives in bd's graph, not only in the cache.
+        self.assertEqual(self.dep_adds, [("bd-2", "bd-1")])
+        # The gate now resolves against a real bead (previously "has no bead yet").
+        self.assertEqual([g[:4] for g in self.gate_creates],
+                         [["gate", "create", "--blocks", "bd-2"]])
+
+    def test_native_add_with_deps_wires_the_bead_graph(self):
+        """The same defect existed on a plain `work add --deps`."""
+        self.assertEqual(self._json_out(self.cli("work", "add", "Parent"))[0], 0)
+        code, payload, err = self._json_out(self.cli(
+            "work", "add", "Child", "--deps", "W-1"))
+        self.assertEqual(code, 0, err)
+
+        self.assertEqual([b["title"] for b in self.beads], ["Parent", "Child"])
+        self.assertEqual(self.dep_adds, [("bd-2", "bd-1")])
+
+
+class BatchReadTests(unittest.TestCase):
+    """`work next` / `work sync` must not pay one bd call per item.
+
+    Measured on the live git team (117 beads): ``load_for_display`` took ~72s
+    and ``sync_pull`` ~150s because every active item ran its own
+    ``bd list``/``bd state``/``bd comments`` and every synced item its own
+    ``bd show``. The batch paths reconstruct from one
+    ``bd list --include-comments`` and compare from one ``bd list``.
+    """
+
+    def setUp(self):
+        import json as _json
+        self._json = _json
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        self.calls = []
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        WS._NUDGE_OVERLAY_CACHE.clear()
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        WS._NUDGE_OVERLAY_CACHE.clear()
+        # The positive availability cache is process-wide state.
+        WS._TEAM_AVAILABLE_CACHE.clear()
+
+    def _bd(self, rows, extra=None):
+        def fake(args, **kwargs):
+            self.calls.append(list(args))
+            if args[0] == "list":
+                return 0, self._json.dumps(rows), ""
+            if extra is not None:
+                return extra(args)
+            return 1, "", "unexpected bd call"
+        WS._run_bd = fake
+
+    def _bead(self, wid, bead_id="bd-1", status="in_progress", labels=None,
+              comments=None, deps=None, assignee="git-head", title="T"):
+        row = {
+            "id": bead_id,
+            "title": title,
+            "description": "synapse-work-id: {}".format(wid),
+            "status": status,
+            "assignee": assignee,
+            "created_by": "Test",
+            "created_at": "2026-12-05T04:00:00Z",
+            "updated_at": "2026-12-05T05:00:00Z",
+            "labels": list(labels if labels is not None else
+                           ["team:git", "synapse-work-id:{}".format(wid)]),
+            "dependencies": list(deps or []),
+        }
+        if comments is not None:
+            row["comments"] = list(comments)
+            row["comment_count"] = len(comments)
+        return row
+
+    def test_snapshot_reconstruction_needs_no_bd_call(self):
+        def boom(*_a, **_k):
+            raise AssertionError("snapshot reconstruction issued a bd call")
+        WS._run_bd = boom
+        bead = self._bead("W-1", labels=[
+            "team:git", "synapse-work-id:W-1", "synapse_review:none",
+            "synapse-review-by:git-plan",
+        ], comments=[
+            {"author": "Git-Head", "created_at": "2026-12-05T06:20:27Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T06:20:27.593Z"},
+            {"author": "Git-Head", "created_at": "2026-12-05T06:30:00Z",
+             "text": "ATTEMPT #1: owner=git-head gen=98 claimed=2026-12-05T06:20:27Z "
+                     "settled=2026-12-05T06:30:00Z outcome=succeeded summary=done "
+                     "deliverables=d1 evidence=e1 submissions=1 closed=true"},
+        ])
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True,
+                               wid_counts={"W-1": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual(item.id, "W-1")
+        self.assertEqual(item.bead_id, "bd-1")
+        self.assertEqual(item.status, W.STATUS_IN_PROGRESS)
+        self.assertEqual(item.review_by, ["git-plan"])
+        self.assertEqual([(a.n, a.owner, a.outcome) for a in item.attempts],
+                         [(1, "git-head", "succeeded")])
+
+    def test_snapshot_reads_the_review_state_from_the_label(self):
+        """``bd state`` is a label query, so the snapshot label is authoritative."""
+        WS._run_bd = lambda *_a, **_k: (1, "", "no bd calls expected")
+        awaiting = WS.bead_to_item(
+            team(), self._bead("W-1", labels=["synapse-work-id:W-1", "synapse_review:awaiting"]),
+            {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        changes = WS.bead_to_item(
+            team(), self._bead("W-2", bead_id="bd-2",
+                               labels=["synapse-work-id:W-2", "synapse_review:changes"]),
+            {"bd-2": "W-2"}, snapshot=True, wid_counts={"W-2": 1})
+        self.assertEqual(awaiting.status, W.STATUS_IN_REVIEW)
+        self.assertEqual(changes.status, W.STATUS_CHANGES)
+
+    def test_load_for_nudges_is_one_bd_read(self):
+        rows = [
+            self._bead("W-1", "bd-1", comments=[
+                {"author": "a", "created_at": "2026-12-05T06:00:00Z",
+                 "text": "CLAIM: owner=git-head n=1 gen=1 at=2026-12-05T06:00:00Z"}]),
+            self._bead("W-2", "bd-2", status="closed", assignee=None, comments=[]),
+        ]
+        self._bd(rows)
+        items = WS.load_beads_for_nudges(team())
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("--include-comments", self.calls[0])
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items["W-1"].status, W.STATUS_IN_PROGRESS)
+        self.assertEqual([(a.n, a.owner) for a in items["W-1"].attempts], [(1, "git-head")])
+
+    def test_sync_pull_compares_every_item_with_one_list(self):
+        import types
+        store = WS.BeadsWorkStore()
+        store._json = types.SimpleNamespace(load=lambda _team: {
+            "W-1": W.Item(id="W-1", title="a", requester="Test", created_at="x", status=W.STATUS_IN_PROGRESS, bead_id="bd-1"),
+            "W-2": W.Item(id="W-2", title="b", requester="Test", created_at="x", status=W.STATUS_IN_PROGRESS, bead_id="bd-2"),
+            "W-3": W.Item(id="W-3", title="c", requester="Test", created_at="x", status=W.STATUS_IN_PROGRESS, bead_id="bd-3"),
+        })
+        rows = [
+            self._bead("W-1", "bd-1", status="in_progress"),
+            self._bead("W-2", "bd-2", status="closed"),
+            self._bead("W-3", "bd-3", status="blocked"),
+        ]
+        self._bd(rows)
+        changed = store.sync_pull(team())
+        self.assertEqual(sorted(changed), ["W-2", "W-3"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "list")
+
+    def test_sync_pull_falls_back_for_a_bead_outside_the_team_label(self):
+        import types
+        store = WS.BeadsWorkStore()
+        store._json = types.SimpleNamespace(load=lambda _team: {
+            "W-1": W.Item(id="W-1", title="a", requester="Test", created_at="x", status=W.STATUS_IN_PROGRESS, bead_id="bd-9"),
+        })
+
+        def extra(args):
+            if args[0] == "show":
+                return 0, self._json.dumps([{"id": "bd-9", "status": "closed"}]), ""
+            return 1, "", "unexpected"
+        self._bd([], extra=extra)
+        changed = store.sync_pull(team())
+        self.assertEqual(changed, ["W-1"])
+        self.assertEqual([c[0] for c in self.calls], ["list", "show"])
+
+    def test_load_for_nudges_falls_back_when_include_comments_is_unknown(self):
+        """An older bd must not lose the native overlay to a missing flag."""
+        rows = [self._bead("W-1", "bd-1")]
+
+        def fake(args, **kwargs):
+            self.calls.append(list(args))
+            if "--include-comments" in args:
+                return 2, "", "Error: unknown flag: --include-comments"
+            if args[0] == "list":
+                return 0, self._json.dumps(rows), ""
+            if args[0] == "state":
+                return 0, "none", ""
+            if args[0] == "comments":
+                return 0, "[]", ""
+            return 1, "", "unexpected"
+        WS._run_bd = fake
+        items = WS.load_beads_for_nudges(team())
+        self.assertEqual(list(items), ["W-1"])
+        self.assertTrue(any("--include-comments" in c for c in self.calls))
+        # The fallback really reconstructed the item natively.
+        self.assertTrue(any(c[0] == "state" for c in self.calls))
+        self.assertTrue(any(c[0] == "comments" for c in self.calls))
+
+    def test_bead_statuses_is_one_list_and_fails_closed(self):
+        self._bd([self._bead("W-1", "bd-1", status="in_progress")])
+        statuses = WS.BeadsWorkStore().bead_statuses(team())
+        self.assertEqual(statuses, {"bd-1": "in_progress"})
+        self.assertEqual(len(self.calls), 1)
+
+        WS.BeadsWorkStore.available = lambda _self, _team=None: False
+        self.assertIsNone(WS.BeadsWorkStore().bead_statuses(team()))
+
+
+class StuckStateTests(unittest.TestCase):
+    """The 2026-12-05 git deadlock: a refused transition still moved the bead.
+
+    ``_native_append`` wrote the authoritative bead (status + lifecycle
+    comment) and only then let ``W.append`` validate. A claim on approved W-418
+    was refused by the state machine but had already reopened the bead to
+    in_progress; W-425 collected three CLAIM comments for one attempt that
+    never settled. Refusals must leave no trace.
+    """
+
+    def test_a_refused_claim_never_reaches_the_bead(self):
+        from unittest import mock
+
+        from herdr_team import cmd_work
+
+        item = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                      status=W.STATUS_DONE, owner="alice")
+        author = SimpleNamespace(name="alice")
+        written = []
+        store_stub = SimpleNamespace(load_item_native=lambda *a: None)
+        with mock.patch.object(W, "load", return_value={"W-1": item}), \
+             mock.patch.object(WS, "get_store", return_value=store_stub), \
+             mock.patch.object(WS, "native_write", side_effect=lambda *a, **k: written.append(a)):
+            with self.assertRaises(Exception) as ctx:
+                cmd_work._native_append(
+                    team(), author, {}, {"op": W.OP_CLAIM, "id": "W-1", "by": "alice", "gen": 1})
+        self.assertEqual(getattr(ctx.exception, "code", None), "work_not_claimable")
+        self.assertEqual(written, [], "the bead was written before the refusal")
+
+    def test_a_claim_on_a_bead_with_an_open_attempt_is_refused_even_when_the_cache_is_stale(self):
+        """The cache can show no attempt; beads is the truth.
+
+        This is the W-425 loop: the JSON cache said the item was unclaimed, so
+        a claim validated and each one appended another CLAIM comment to the
+        same attempt. The fresh bead read is what must gate the write.
+        """
+        from unittest import mock
+
+        from herdr_team import cmd_work
+
+        stale = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                       status=W.STATUS_ASSIGNED, owner="alice")
+        open_attempt = W.Attempt(n=1, owner="alice", gen=1, claimed_at="t")
+        fresh = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                       status=W.STATUS_IN_PROGRESS, owner="alice",
+                       attempts=[open_attempt])
+        written = []
+        store_stub = SimpleNamespace(load_item_native=lambda *a: fresh)
+        with mock.patch.object(W, "load", return_value={"W-1": stale}), \
+             mock.patch.object(WS, "get_store", return_value=store_stub), \
+             mock.patch.object(WS, "native_write", side_effect=lambda *a, **k: written.append(a)):
+            with self.assertRaises(Exception) as ctx:
+                cmd_work._native_append(
+                    team(), SimpleNamespace(name="alice"), {},
+                    {"op": W.OP_CLAIM, "id": "W-1", "by": "alice", "gen": 1})
+        self.assertEqual(getattr(ctx.exception, "code", None), "work_already_claimed")
+        self.assertEqual(written, [], "a stale cache let the duplicate claim reach the bead")
+
+    def test_a_stale_cache_is_rechecked_once_before_refusing(self):
+        from unittest import mock
+
+        from herdr_team import cmd_work
+
+        attempt = W.Attempt(n=1, owner="alice", gen=1, claimed_at="t",
+                            settled_at="t", outcome="succeeded")
+        stale = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                       status=W.STATUS_IN_PROGRESS, owner="alice", attempts=[attempt])
+        fresh = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                       status=W.STATUS_IN_REVIEW, owner="alice",
+                       review_by=["git-plan"], attempts=[attempt, ])
+        written = []
+        store_stub = SimpleNamespace(load_item_native=lambda *a: fresh)
+        with mock.patch.object(W, "load", return_value={"W-1": stale}), \
+             mock.patch.object(WS, "get_store", return_value=store_stub), \
+             mock.patch.object(WS, "native_write", side_effect=lambda *a, **k: written.append(a)), \
+             mock.patch.object(W, "append", return_value=({"W-1": fresh}, {"W-1": fresh}, {})):
+            cmd_work._native_append(
+                team(), SimpleNamespace(name="git-plan"), {},
+                {"op": W.OP_REVIEW, "id": "W-1", "by": "git-plan", "verdict": "approved"})
+        self.assertEqual(len(written), 1, "the authoritative item was not consulted")
+
+    def test_a_claim_on_a_closed_bead_is_refused_before_bd_update(self):
+        from unittest import mock
+
+        import json as _json
+
+        calls = []
+
+        def fake_bd(args, **kwargs):
+            calls.append(args)
+            if args and args[0] == "show":
+                return 0, _json.dumps([{"id": "bd-1", "status": "closed"}]), ""
+            return 0, "", ""
+
+        with mock.patch.object(WS, "_native_bead_id", return_value="bd-1"), \
+             mock.patch.object(WS, "_run_bd", side_effect=fake_bd):
+            with self.assertRaises(Exception) as ctx:
+                WS.native_write(team(), {"op": W.OP_CLAIM, "id": "W-1", "by": "alice", "gen": 1}, "alice")
+        self.assertEqual(getattr(ctx.exception, "code", None), "work_not_claimable")
+        self.assertNotIn("update", [c[0] for c in calls])
+        self.assertNotIn("reopen", [c[0] for c in calls])
+
+    def test_a_claim_after_approval_is_a_phantom(self):
+        parsed = WS.parse_native_comments([
+            {"created_at": "2026-12-05T09:55:16Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T09:55:13.281Z"},
+            {"created_at": "2026-12-05T09:59:11Z",
+             "text": "ATTEMPT #1: owner=git-head gen=98 claimed=2026-12-05T09:55:13.281Z "
+                     "settled=2026-12-05T09:59:09.261Z outcome=succeeded summary=done"},
+            {"created_at": "2026-12-05T10:06:03Z",
+             "text": "REVIEW APPROVED: by=git-plan at=2026-12-05T10:06:01.202Z note=-"},
+            {"created_at": "2026-12-05T10:34:54Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T10:34:52.035Z"},
+            {"created_at": "2026-12-05T10:38:21Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T10:38:19.570Z"},
+        ])
+        self.assertEqual(parsed["status"], W.STATUS_DONE)
+        self.assertEqual(len(parsed["attempts"]), 1)
+        self.assertEqual(parsed["attempts"][0]["settled_at"], "2026-12-05T09:59:09.261Z")
+        self.assertEqual([h["op"] for h in parsed["history"]].count("claim_ignored"), 2)
+
+    def test_a_reclaim_before_settling_keeps_one_attempt(self):
+        parsed = WS.parse_native_comments([
+            {"created_at": "2026-12-05T10:16:52Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T10:16:50.682Z"},
+            {"created_at": "2026-12-05T10:47:12Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T10:47:10.998Z"},
+            {"created_at": "2026-12-05T12:14:29Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T12:14:27.689Z"},
+        ])
+        self.assertEqual(len(parsed["attempts"]), 1)
+        self.assertEqual(parsed["attempts"][0]["claimed_at"], "2026-12-05T12:14:27.689Z")
+        self.assertIsNone(parsed["attempts"][0]["settled_at"])
+        self.assertEqual(parsed["status"], W.STATUS_IN_PROGRESS)
+
+    def test_a_claim_after_changes_starts_a_new_attempt(self):
+        """The W-425 loop after review: attempt 1 settled, changes, then re-claim.
+
+        Every CLAIM comment used to be written with n=1, so the re-claim
+        collapsed into the settled attempt 1 and the comment-derived status
+        stayed changes_requested. The item never moved, the supervisor claimed
+        it again on every pass, and each pass added another CLAIM comment.
+        """
+        parsed = WS.parse_native_comments([
+            {"created_at": "2026-12-05T12:14:29Z",
+             "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T12:14:27.689Z"},
+            {"created_at": "2026-12-05T16:52:30Z",
+             "text": "ATTEMPT #1: owner=git-head gen=98 claimed=2026-12-05T12:14:27.689Z "
+                     "settled=2026-12-05T16:52:27.299Z outcome=succeeded summary=done"},
+            {"created_at": "2026-12-05T17:00:39Z",
+             "text": "REVIEW CHANGES: by=git-plan at=2026-12-05T17:00:31.569Z note=rework"},
+            {"created_at": "2026-12-05T17:07:16Z",
+             "text": "CLAIM: owner=git-head n=2 gen=98 at=2026-12-05T17:07:11.167Z"},
+        ])
+        self.assertEqual([a["n"] for a in parsed["attempts"]], [1, 2])
+        self.assertEqual(parsed["attempts"][1]["settled_at"], None)
+        self.assertEqual(parsed["status"], W.STATUS_IN_PROGRESS,
+                         "a re-claim after changes must move the item back to in_progress")
+
+    def test_a_claim_event_carries_the_attempt_number_the_bead_will_record(self):
+        """The comment is written before W.append replays the event.
+
+        If the event has no ``n`` the comment defaults to 1 (the old bug), so
+        the number has to be decided from the authoritative item in
+        ``_native_append`` -- the same number ``W.append`` will store.
+        """
+        from unittest import mock
+
+        from herdr_team import cmd_work
+
+        settled = W.Attempt(n=1, owner="git-head", gen=98, claimed_at="t",
+                            settled_at="t", outcome="succeeded")
+        item = W.Item(id="W-1", title="t", requester="human", created_at="t",
+                      status=W.STATUS_CHANGES, owner="git-head", attempts=[settled])
+        seen = []
+
+        def fake_append(_team, event):
+            seen.append(event)
+            return {"W-1": item}, {"W-1": item}, event
+
+        with mock.patch.object(W, "load", return_value={"W-1": item}), \
+             mock.patch.object(WS, "native_write", return_value="bd-1"), \
+             mock.patch.object(W, "append", side_effect=fake_append):
+            cmd_work._native_append(
+                team(), SimpleNamespace(name="git-head"), {},
+                {"op": W.OP_CLAIM, "id": "W-1", "by": "git-head", "gen": 98})
+        self.assertEqual(seen[0].get("n"), 2,
+                         "the claim event must carry the new attempt number")
+
+    def test_a_comment_moves_the_activity_stamp(self):
+        # `bd comments add` does not bump the bead's updated_at, so the daemon
+        # called an actively claimed item "quiet for 6 h" and nudged it on a loop.
+        bead = {
+            "id": "bd-1", "status": "in_progress", "assignee": "git-head",
+            "updated_at": "2026-12-05T10:16:52Z",
+            "labels": ["synapse-work-id:W-425", "synapse-review-by:git-plan"],
+            "comments": [
+                {"created_at": "2026-12-05T12:14:29Z",
+                 "text": "CLAIM: owner=git-head n=1 gen=98 at=2026-12-05T12:14:27.689Z"},
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-425"}, snapshot=True)
+        self.assertEqual(item.updated_at, "2026-12-05T12:14:29Z")
+
+
+class SyncPushTests(unittest.TestCase):
+    """`work sync --push` must never mirror the same W-ID twice.
+
+    2026-12-05: 51 JSON rows had lost ``bead_id``; 6 of the 7 non-final ones
+    already had their bead. The old push path could only create, so in
+    non-native mode it made a duplicate and in native mode it silently skipped.
+    """
+
+    def test_beads_by_work_id_reads_the_team_once(self):
+        from unittest import mock
+
+        calls = []
+
+        def fake_bd(args, **kwargs):
+            calls.append(args[0])
+            return 0, json.dumps([
+                {"id": "bd-1", "labels": ["team:git", "synapse-work-id:W-1"]},
+                {"id": "bd-2", "labels": ["team:git", "synapse-work-id:W-2"]},
+                {"id": "bd-2-dup", "labels": ["team:git", "synapse-work-id:W-2"]},
+                {"id": "bd-3", "labels": ["team:git"]},
+            ]), ""
+
+        with mock.patch.object(WS.BeadsWorkStore, "available", return_value=True), \
+             mock.patch.object(WS, "_run_bd", side_effect=fake_bd):
+            mapping = WS.BeadsWorkStore().beads_by_work_id(team())
+        self.assertEqual(mapping, {"W-1": "bd-1", "W-2": "bd-2"})
+        self.assertEqual(calls, ["list"], "resolution must be one batch read, not per item")
+
+    def test_add_mirror_returns_an_existing_bead_instead_of_creating_a_second(self):
+        from unittest import mock
+
+        created = []
+        item = W.Item(id="W-1", title="t", requester="human", created_at="t")
+
+        def fake_bd(args, **kwargs):
+            created.append(list(args))
+            return 0, "", ""
+
+        with mock.patch.object(WS.BeadsWorkStore, "available", return_value=True), \
+             mock.patch.object(WS.BeadsWorkStore, "_bead_id_for_work_id", return_value="bd-9"), \
+             mock.patch.object(WS, "_run_bd", side_effect=fake_bd):
+            got = WS.BeadsWorkStore().add_mirror(team(), item)
+        self.assertEqual(got, "bd-9")
+        self.assertEqual(created, [], "a second bead was created for an existing W-ID")
+
+
+if __name__ == "__main__":
+    unittest.main()

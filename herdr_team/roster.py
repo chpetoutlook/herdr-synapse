@@ -390,11 +390,21 @@ class Member:
     status: str = "active"
     generation: int = 1
     delivery: str = "nudge"
+    #: Whether this member takes team briefings (the join briefing, the re-brief after a new
+    #: session, and any briefing queued for it). False means the daemon never types a briefing
+    #: into this member's pane; nudges, board posts and the rest of the delivery path are
+    #: untouched. It rides a rename and dies with the member, so there is no stale name to
+    #: clean up. Set with ``herdr-synapse briefings <name> --off``.
+    briefings_enabled: bool = True
     verified_kind: bool = False
     joined_at: Optional[str] = None
     last_seen_at: Optional[str] = None
     briefed_at: Optional[str] = None
     briefing_seq: Optional[int] = None
+    #: The generation the last briefing landed in. Together with ``briefed_at`` it makes
+    #: briefings exactly-once per session: a member gets one briefing per generation, and
+    #: repeated triggers (restart storms, duplicate jobs, hook + reconcile racing) drop.
+    briefing_generation: Optional[int] = None
     charter_seq_acked: Optional[int] = None
     #: Revision of this member's instructions document, bumped on every write,
     #: and the revision it last acknowledged. Same shape as the charter's pair,
@@ -455,12 +465,17 @@ class Member:
             "last_seen_at": self.last_seen_at,
             "briefed_at": self.briefed_at,
             "briefing_seq": self.briefing_seq,
+            "briefing_generation": self.briefing_generation,
             "charter_seq_acked": self.charter_seq_acked,
             "instructions_seq": int(self.instructions_seq or 0),
             "instructions_seq_acked": self.instructions_seq_acked,
             "rules_seq_acked": self.rules_seq_acked,
             "manager": bool(self.manager),
         }
+        if not self.briefings_enabled:
+            # Written only when the member asked for silence, so a roster that never uses the
+            # switch keeps its exact shape (and its diffs stay empty).
+            obj["briefings_enabled"] = False
         if self.model:
             obj["model"] = self.model
         if self.effort:
@@ -508,11 +523,20 @@ class Member:
             status=status,
             generation=int(obj.get("generation") or 1),
             delivery=delivery,
+            briefings_enabled=bool(obj.get("briefings_enabled", True)),
             verified_kind=bool(obj.get("verified_kind", False)),
             joined_at=obj.get("joined_at"),
             last_seen_at=obj.get("last_seen_at"),
             briefed_at=obj.get("briefed_at"),
             briefing_seq=obj.get("briefing_seq"),
+            # Migration: a record written before the once-per-generation guard has
+            # ``briefed_at`` but no generation. The one briefing it already got was
+            # for the generation it is in, so backfill that instead of re-briefing
+            # every existing member once when the daemon upgrades.
+            briefing_generation=(
+                obj.get("briefing_generation") if isinstance(obj.get("briefing_generation"), int)
+                else (int(obj.get("generation") or 1) if obj.get("briefed_at") else None)
+            ),
             charter_seq_acked=obj.get("charter_seq_acked"),
             instructions_seq=int(obj.get("instructions_seq") or 0),
             instructions_seq_acked=obj.get("instructions_seq_acked"),
@@ -539,6 +563,19 @@ class Member:
             if retired is None or current - retired <= NAME_HISTORY_TTL_S:
                 return True
         return False
+
+
+def briefings_enabled(member: Any) -> bool:
+    """Whether this member takes team briefings (the join brief, the re-brief, a queued brief).
+
+    The switch is opt-out: a member record without the key is on, so only the seats that
+    asked for silence carry it. Accepts a :class:`Member` or the raw member dict.
+    """
+    if isinstance(member, Member):
+        return bool(member.briefings_enabled)
+    if isinstance(member, dict):
+        return bool(member.get("briefings_enabled", True))
+    return True
 
 
 @dataclass
@@ -657,6 +694,36 @@ class Team:
     def name_policy(self) -> str:
         policy = self.config.get("name_policy")
         return NAME_POLICY_ENFORCE if policy == NAME_POLICY_ENFORCE else NAME_POLICY_ADOPT
+
+    @property
+    def pane_labels(self) -> bool:
+        """``config.pane_labels``: may Synapse write ``team:<team>/<role>`` onto a pane?
+
+        On by default, because the label is what lets a Herdr restart re-match a
+        member to its pane when agent names are gone. Set it to ``false`` and
+        Synapse never sends ``pane.rename`` for this team -- the panes keep
+        exactly the names the operator typed, and rehydration falls back to
+        terminal/pane id, name and the (owner-gated) fingerprint.
+        """
+        return self.config.get("pane_labels") is not False
+
+    @property
+    def agent_names(self) -> bool:
+        """``config.agent_names``: may the reconcile rewrite an **agent's** name?
+
+        Off by default, and this is the important default. The reconcile used to
+        restore ``member.name`` onto any pane Herdr reported with ``name: null``,
+        which is every pane for ~a second after a Herdr restart. On a machine
+        where the operator names agents by hand, that is not a restore: it is an
+        overwrite of the name the operator chose, and the pane shows it in the
+        harness's own title (live 2026-12-04: 30 renames within 2 s of
+        ``app.startup``; the operator reports it as "Claude Code renaming
+        itself"). With this off, an agent's own name is authoritative: Synapse
+        adopts it (``adoptable_name``) and never writes one outward. The three
+        explicit commands -- ``join`` of a fresh spawn, ``rename``, ``bind`` --
+        still name agents, because those are requested rather than inferred.
+        """
+        return self.config.get("agent_names") is True
 
 
 # --------------------------------------------------------------------------
@@ -806,8 +873,73 @@ def unique_name(base: str, taken: Iterable[str]) -> str:
     return candidate
 
 
-def label_for(team: str, role: str) -> str:
-    return "team:{}/{}".format(team, role)
+def label_for(team: str, role: str, name: Optional[str] = None, *, shared: bool = False) -> str:
+    """``team:<team>/<role>``, or ``team:<team>/<name>`` for a role two members hold.
+
+    A label is a matching key during rehydration (``rehydrate_match`` step b), so
+    two members carrying one label are indistinguishable the moment a Herdr
+    restart drops agent names: the matcher binds them to whichever panes it
+    iterates first, and the daemon then renames each onto the wrong agent (live
+    2026-12-04: three ``builder`` members took three arbitrary panes in one
+    pass). Names are unique inside a team (``name_owner``), so a shared role
+    falls back to the name; a role held once keeps the short label the operator
+    already reads.
+    """
+    tail = name if shared and name else role
+    return "team:{}/{}".format(team, tail)
+
+
+def _member_field(member: Any, key: str) -> Any:
+    """``key`` from a roster dict or a ``Member``: both shapes reach these helpers."""
+    if isinstance(member, dict):
+        return member.get(key)
+    return getattr(member, key, None)
+
+
+def role_is_shared(role: Any, members: Iterable[Any], *, adding: bool = False) -> bool:
+    """True when more than one live member holds ``role``.
+
+    ``adding`` counts the member that is not in ``members`` yet, which is the
+    shape a join or a spawn has when it builds its label before the roster write.
+    """
+    if not isinstance(role, str) or not role:
+        return False
+    count = sum(
+        1 for member in members
+        if _member_field(member, "role") == role
+        and _member_field(member, "status") != "left"
+        and _member_field(member, "kind") != "human"
+    )
+    return count + (1 if adding else 0) > 1
+
+
+def label_for_member(team: str, role: Any, name: Any, members: Iterable[Any], *, adding: bool = False) -> str:
+    """The label one member should carry, given the team's other members."""
+    role_text = str(role or "")
+    shared = role_is_shared(role_text, members, adding=adding)
+    return label_for(team, role_text, str(name) if isinstance(name, str) else None, shared=shared)
+
+
+def name_owner(members: Iterable[Any], name: str, exclude: Any = None) -> Optional[Any]:
+    """The other live member already holding ``name``, if any: the one-name-per-team guard.
+
+    ``Roster._adopt_rename_locked`` refuses a rename onto a name in use, but the
+    daemon and the hook adopt whatever name a live pane reports, so a rename
+    could still land two members on one name (live 2026-12-04: ``director-2``
+    adopted ``director-plan`` while a ``director-plan`` existed). A duplicated
+    name makes ``by_name`` and ``TeamState.member`` resolve to different records,
+    so the reconcile can never converge -- it rewrote the same ``pane.rename``
+    every four seconds for hours. Both adoption paths refuse through here.
+    """
+    for member in members:
+        if member is exclude:
+            continue
+        if _member_field(member, "name") != name:
+            continue
+        if _member_field(member, "status") == "left" or _member_field(member, "kind") == "human":
+            continue
+        return member
+    return None
 
 
 _LABEL_RE = re.compile(r"^team:([a-z][a-z0-9_-]{0,14})/([a-z][a-z0-9_-]{0,31})\Z")
@@ -821,6 +953,57 @@ def parse_label(label: Optional[str]) -> Optional[Tuple[str, str]]:
     if not match:
         return None
     return match.group(1), match.group(2)
+
+
+def _normalize_member_name(value: Any) -> Optional[str]:
+    """A pane's human-facing name as a legal member name, or ``None``.
+
+    ``terminal_title_stripped`` and the operator's pane label are display text:
+    ``Git-Plan``, ``oc-synapse-runner3``, ``Process-Skills2``. Herdr's agent-name
+    grammar is lowercase, so the roster stores the lowered form. A value that
+    still fails the grammar after that (a prose title, an empty string) is not a
+    name and must not be invented -- ``None`` means "adopt nothing".
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if not MEMBER_NAME_RE.match(lowered):
+        return None
+    try:
+        validate_member_name(lowered)
+    except HerdrTeamError:
+        return None
+    return lowered
+
+
+def adoptable_name(agent: Optional[Dict[str, Any]], pane: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """The name the operator is actually reading for this agent, as a member name.
+
+    In priority order: the agent's own live name (Herdr's ``agent.name``, which
+    is what the harness shows and what ``/rename`` set), then the pane's
+    ``terminal_title_stripped``, then the operator's pane label.
+
+    This is the *adoption* source, never a write target. Live 2026-12-04: 20 of
+    39 agents carried ``agent.name: null`` while their pane label and terminal
+    title held the operator's real names (``wA:p4F`` -- ``agent.name=None``,
+    label ``git-helper1``). The reconcile treated the empty agent name as "the
+    pane lost its name, restore the roster's"; the roster name was the stale
+    copy. Reading the operator's name from the pane is what makes Synapse follow
+    the operator instead of overwriting them.
+    """
+    for source in (
+        (agent or {}).get("name"),
+        (pane or {}).get("terminal_title_stripped"),
+        (pane or {}).get("label"),
+        (pane or {}).get("terminal_title"),
+    ):
+        name = _normalize_member_name(source)
+        if name is not None:
+            return name
+    return None
 
 
 def parse_name_taken_candidates(message: str) -> List[Dict[str, str]]:
@@ -1377,17 +1560,32 @@ def rehydrate_match(members: Sequence[Member], agent_list_rows: Sequence[Dict[st
             result.kind_changed.append({"member": member.name, "agent": row})
     pending = rest
 
-    # (b) label + kind
+    # (b) label + kind. A label is only evidence when it names one member and
+    # one candidate pane: a role two members still share (a roster written
+    # before labels fell back to names) matches either of them equally well, so
+    # binding would pick by dict order and hand the daemon a wrong name to
+    # re-apply (live 2026-12-04: three `builder` members took three arbitrary
+    # panes in one pass). Ambiguous labels fall through to (c)/(d)/(e), where
+    # identity is evidence rather than a guess. A stale pane still carrying the
+    # label but hosting no agent of the member's kind is not a candidate, so a
+    # cold restart keeps matching by label exactly as before.
+    member_label_counts: Dict[str, int] = {}
+    for member in pending:
+        if member.label:
+            member_label_counts[member.label] = member_label_counts.get(member.label, 0) + 1
     rest = []
     for member in pending:
         found = None
-        for terminal_id, pane in panes_by_terminal.items():
-            if terminal_id in used or pane.get("label") != member.label or not member.label:
-                continue
-            row = next((a for a in agents if a["terminal_id"] == terminal_id), None)
-            if row is not None and _agent_kind(row) == member.kind:
-                found = row
-                break
+        if member.label and member_label_counts.get(member.label) == 1:
+            candidates: List[Dict[str, Any]] = []
+            for terminal_id, pane in panes_by_terminal.items():
+                if terminal_id in used or pane.get("label") != member.label:
+                    continue
+                row = next((a for a in agents if a["terminal_id"] == terminal_id), None)
+                if row is not None and _agent_kind(row) == member.kind:
+                    candidates.append(row)
+            if len(candidates) == 1:
+                found = candidates[0]
         if found is None:
             rest.append(member)
         else:
@@ -1607,6 +1805,7 @@ def build_who_json(
                 "hooks_last_seen": ((hooks_last_seen or {}).get(team_name) or {}).get(member.name),
                 "last_seen_at": member.last_seen_at,
                 "briefed": member.briefed_at is not None,
+                "briefings_enabled": bool(member.briefings_enabled),
                 "charter_stale": _charter_stale(member, charter),
                 "instructions_stale": _instructions_stale(member),
                 "unread": int(((unread or {}).get(team_name) or {}).get(member.name, 0)),
@@ -1732,8 +1931,16 @@ def rename_agent(api: Any, pane_id: str, name: Optional[str]) -> None:
         raise
 
 
-def label_pane(api: Any, pane_id: str, label: Optional[str]) -> bool:
-    """``pane.rename``; failures are tolerated (labels are a projection)."""
+def label_pane(api: Any, pane_id: str, label: Optional[str], *, when: bool = True) -> bool:
+    """``pane.rename``; failures are tolerated (labels are a projection).
+
+    ``when=False`` is the team's ``config.pane_labels: off`` switch: the caller
+    has already decided this team's panes keep the names the operator gave
+    them, so nothing is sent. It is a parameter rather than a check here
+    because the setting lives on the team, not on the transport.
+    """
+    if not when:
+        return False
     try:
         api.request("pane.rename", {"pane_id": pane_id, "label": label})
         return True
@@ -1741,7 +1948,7 @@ def label_pane(api: Any, pane_id: str, label: Optional[str]) -> bool:
         return False
 
 
-def clear_stale_label(api: Any, pane_id: str, label: Optional[str]) -> bool:
+def clear_stale_label(api: Any, pane_id: str, label: Optional[str], *, when: bool = True) -> bool:
     """Drop ``label`` from ``pane_id`` when that pane still carries it and hosts no agent (RT-02).
 
     A member bound elsewhere (``bind`` after a cold restart, or a rebind by
@@ -1752,6 +1959,8 @@ def clear_stale_label(api: Any, pane_id: str, label: Optional[str]) -> bool:
     member may have taken it over). Failures are tolerated.
     """
     if not label or not pane_id:
+        return False
+    if not when:
         return False
     try:
         result = api.request("pane.list", {})
@@ -1873,7 +2082,7 @@ class Roster:
         cleared = execute_token_commands(api, token_commands(member, self.name, clear=True))
         tokens_cleared = all(entry["ok"] for entry in cleared) if cleared else False
         if member.pane_id:
-            label_pane(api, member.pane_id, None)
+            label_pane(api, member.pane_id, None, when=team.pane_labels)
         name_cleared = False
         if not keep_name and member.pane_id:
             try:
@@ -1927,7 +2136,7 @@ class Roster:
             member.generation = int(member.generation) + 1
             member.status = "active"
             member.last_seen_at = now_iso()
-            member.label = label_for(team.team, member.role)
+            member.label = label_for_member(team.team, member.role, member.name, team.members)
 
         owner = claim_owner(self.layout, target.terminal_id, exclude_team=self.name)
         if owner is not None:
@@ -1937,9 +2146,9 @@ class Roster:
         assert member is not None
         if target.name != member.name:
             rename_agent(api, target.pane_id, member.name)
-        label_pane(api, target.pane_id, member.label)
+        label_pane(api, target.pane_id, member.label, when=team.pane_labels)
         if previous_pane and previous_pane[0] and previous_pane[0] != target.pane_id:
-            clear_stale_label(api, previous_pane[0], member.label)  # RT-02: the old pane is a plain shell after a cold restart
+            clear_stale_label(api, previous_pane[0], member.label, when=team.pane_labels)  # RT-02: the old pane is a plain shell after a cold restart
         execute_token_commands(api, token_commands(member, self.name, color_slot=team.color_slot))
         if previous_terminal and previous_terminal[0] and previous_terminal[0] != target.terminal_id:
             remove_pane_record(self.layout.session, previous_terminal[0])
@@ -1967,7 +2176,7 @@ class Roster:
             results = execute_token_commands(api, token_commands(member, self.name, clear=True))
             if results and all(r["ok"] for r in results):
                 cleared += 1
-            label_pane(api, member.pane_id, None)
+            label_pane(api, member.pane_id, None, when=team.pane_labels)
             remove_pane_record(self.layout.session, member.terminal_id)
         stamp = timestamp or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         destination = self.layout.session.team_archive(self.name, stamp)
@@ -2072,7 +2281,7 @@ def join(layout: Layout, api: Any, team: Team, target: str, role: str, name: Opt
     previous_owner = claim_check(layout, resolved.terminal_id, team.team, steal=steal)
 
     roster = Roster(layout, team.team)
-    label = label_for(team.team, role)
+    label = label_for_member(team.team, role, wanted, team.members, adding=True)
     member = Member(
         name=wanted,
         role=role,
@@ -2096,7 +2305,7 @@ def join(layout: Layout, api: Any, team: Team, target: str, role: str, name: Opt
     # Herdr first: a failed rename must leave the roster untouched.
     if resolved.name != wanted:
         rename_agent(api, resolved.pane_id, wanted)
-    label_pane(api, resolved.pane_id, label)
+    label_pane(api, resolved.pane_id, label, when=team.pane_labels)
     saved, _previous = roster.add_member(member, steal=steal or previous_owner is not None, socket=os.fspath(layout.socket))
     team.members = saved.members
     team.revision = saved.revision

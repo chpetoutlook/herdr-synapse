@@ -121,7 +121,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(set(obj), {
             "name", "role", "kind", "terminal_id", "pane_id", "workspace_id", "tab_id", "label", "cwd", "brief",
             "managed", "session", "status", "generation", "delivery", "verified_kind", "joined_at", "last_seen_at",
-            "briefed_at", "briefing_seq", "charter_seq_acked",
+            "briefed_at", "briefing_seq", "briefing_generation", "charter_seq_acked",
             "instructions_seq", "instructions_seq_acked", "rules_seq_acked", "manager",
         })
         self.assertEqual(roster.Member.from_json(obj).to_json(), obj)
@@ -951,6 +951,162 @@ class KindTrustRegressionTests(unittest.TestCase):
         self.assertFalse(roster.kind_trusted({"claude": {"probe": {"ok": True}}}, "codex"))
         self.assertFalse(roster.kind_trusted("garbage", "claude"))
         self.assertFalse(roster.kind_trusted({"claude": {"probe": {"ok": True}}}, ""))
+
+
+class LabelUniquenessRegressionTests(unittest.TestCase):
+    """Live 2026-12-04: one rename re-titled several agents at once, and the reconcile
+    rewrote the same ``pane.rename`` every four seconds for hours.
+
+    Three defects, all reachable from a restart that drops agent names: a label
+    derived from role was shared by every member holding that role, so step (b)
+    of ``rehydrate_match`` bound members to arbitrary panes and the daemon then
+    renamed each onto the wrong agent; ``by_name`` in the daemon's rehydration
+    was last-wins while the update target was first-wins, so a duplicate name
+    never converged; and the rename-adoption path in both the daemon and the
+    hook had no uniqueness check, so a rename could create that duplicate.
+    """
+
+    def test_a_role_two_members_share_takes_a_name_based_label(self) -> None:
+        members = [
+            {"name": "git-helper1", "role": "builder", "status": "active", "kind": "claude"},
+            {"name": "git-helper2", "role": "builder", "status": "active", "kind": "claude"},
+            {"name": "git-plan", "role": "plan", "status": "active", "kind": "claude"},
+        ]
+        labels = [roster.label_for_member("git", m["role"], m["name"], members) for m in members]
+        self.assertEqual(labels, ["team:git/git-helper1", "team:git/git-helper2", "team:git/plan"])
+        self.assertEqual(len(set(labels)), 3)
+
+    def test_a_role_held_once_keeps_the_short_label_operators_read(self) -> None:
+        members = [{"name": "alpha-reviewer", "role": "reviewer", "status": "active", "kind": "codex"}]
+        self.assertEqual(roster.label_for_member("alpha", "reviewer", "alpha-reviewer", members), "team:alpha/reviewer")
+
+    def test_a_left_or_human_member_does_not_make_a_role_shared(self) -> None:
+        members = [
+            {"name": "alpha-reviewer", "role": "reviewer", "status": "active", "kind": "codex"},
+            {"name": "old-reviewer", "role": "reviewer", "status": "left", "kind": "codex"},
+            {"name": "operator", "role": "reviewer", "status": "active", "kind": "human"},
+        ]
+        self.assertEqual(roster.label_for_member("alpha", "reviewer", "alpha-reviewer", members), "team:alpha/reviewer")
+
+    def test_the_member_being_created_is_counted_when_deciding_sharing(self) -> None:
+        existing = [{"name": "git-helper1", "role": "builder", "status": "active", "kind": "claude"}]
+        # the first builder joins a team with no other builder: short label
+        self.assertEqual(roster.label_for_member("git", "builder", "git-helper1", [], adding=True), "team:git/builder")
+        # the second must not collide with the first
+        self.assertEqual(roster.label_for_member("git", "builder", "git-helper2", existing, adding=True), "team:git/git-helper2")
+
+    def test_an_ambiguous_label_binds_nobody(self) -> None:
+        """Three builders, three panes carrying one label: no member may be bound by guess."""
+        builders = [roster.Member("git-helper{}".format(i), "builder", "claude", "STALE-{}".format(i), label="team:git/builder") for i in (1, 2, 3)]
+        rows = [{"terminal_id": "NEW-{}".format(i), "pane_id": "wA:p{}".format(i), "agent": "claude", "name": None, "cwd": "/w", "workspace_id": "wA"} for i in (1, 2, 3)]
+        panes = [{"terminal_id": "NEW-{}".format(i), "pane_id": "wA:p{}".format(i), "label": "team:git/builder"} for i in (1, 2, 3)]
+        result = roster.rehydrate_match(builders, rows, panes)
+        self.assertEqual(result.bindings, [])
+        self.assertEqual(len(result.missing), 3)
+
+    def test_a_unique_label_still_binds_after_a_cold_restart(self) -> None:
+        member = roster.Member("alpha-reviewer", "reviewer", "codex", "term_old", label="team:alpha/reviewer")
+        rows = [{"terminal_id": "term_new", "pane_id": "w1:p5", "agent": "codex", "name": None}]
+        panes = [{"terminal_id": "term_new", "pane_id": "w1:p5", "label": "team:alpha/reviewer"}]
+        result = roster.rehydrate_match([member], rows, panes)
+        self.assertEqual([(b.member, b.how) for b in result.bindings], [("alpha-reviewer", "label")])
+
+    def test_a_stale_empty_pane_does_not_make_a_live_label_ambiguous(self) -> None:
+        """A labelled pane with no agent of the member's kind is not a candidate, so the match still happens."""
+        member = roster.Member("alpha-reviewer", "reviewer", "codex", "term_old", label="team:alpha/reviewer")
+        rows = [{"terminal_id": "term_new", "pane_id": "w1:p5", "agent": "codex", "name": None}]
+        panes = [
+            {"terminal_id": "term_new", "pane_id": "w1:p5", "label": "team:alpha/reviewer"},
+            {"terminal_id": "term_shell", "pane_id": "w1:p1", "label": "team:alpha/reviewer", "agent": None},
+        ]
+        result = roster.rehydrate_match([member], rows, panes)
+        self.assertEqual([(b.member, b.how) for b in result.bindings], [("alpha-reviewer", "label")])
+
+    def test_name_owner_finds_the_other_live_member_holding_a_name(self) -> None:
+        members = [
+            {"name": "director-plan", "role": "director", "status": "active", "kind": "claude"},
+            {"name": "director-2", "role": "plan", "status": "missing", "kind": "claude"},
+        ]
+        self.assertIsNotNone(roster.name_owner(members, "director-plan", exclude=members[1]))
+        self.assertIsNone(roster.name_owner(members, "director-3", exclude=members[1]))
+
+    def test_name_owner_ignores_left_and_human_members(self) -> None:
+        members = [
+            {"name": "bob", "role": "x", "status": "left", "kind": "claude"},
+            {"name": "bob", "role": "operator", "status": "active", "kind": "human"},
+        ]
+        self.assertIsNone(roster.name_owner(members, "bob"))
+
+    def test_parse_label_accepts_a_name_based_label(self) -> None:
+        """Both label shapes must round-trip: the old role form and the name fallback."""
+        self.assertEqual(roster.parse_label("team:git/builder"), ("git", "builder"))
+        self.assertEqual(roster.parse_label("team:git/git-helper2"), ("git", "git-helper2"))
+
+
+class AgentNameAdoptionTests(unittest.TestCase):
+    """Live 2026-12-04: the reconcile restored roster names onto agents after every
+    Herdr restart. Twenty of thirty-nine agents had ``agent.name: null`` while their
+    pane label held the operator's real name, so the "restore" overwrote the name
+    the operator chose -- visible in the Claude Code title bar.
+
+    ``adoptable_name`` is the reading direction: the operator's name wins and the
+    roster follows. ``config.agent_names`` (off by default) is the only way Synapse
+    names an agent, and it exists for a team that wants the roster to lead.
+    """
+
+    def test_the_agents_own_name_wins(self) -> None:
+        self.assertEqual(roster.adoptable_name({"name": "git-plan"}, {"label": "something-else"}), "git-plan")
+
+    def test_a_missing_agent_name_falls_back_to_the_pane_title(self) -> None:
+        """The live shape: ``agent.name`` is gone, the title holds the operator's name."""
+        self.assertEqual(
+            roster.adoptable_name({"name": None}, {"terminal_title_stripped": "Git-Plan", "label": "x"}),
+            "git-plan",
+        )
+
+    def test_the_pane_label_is_the_last_resort(self) -> None:
+        self.assertEqual(
+            roster.adoptable_name({"name": None}, {"terminal_title_stripped": None, "label": "Git-Helper1"}),
+            "git-helper1",
+        )
+
+    def test_display_prose_is_not_a_name(self) -> None:
+        """A title that cannot be a member name must not be invented into one."""
+        self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": "Move exported chat markdown"}))
+        self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": ""}))
+        self.assertIsNone(roster.adoptable_name(None, None))
+
+    def test_a_reserved_or_kind_word_is_refused(self) -> None:
+        """``claude``/``codex``/``human`` are refused, so adoption cannot claim one."""
+        self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": "claude"}))
+        self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": "human"}))
+
+    def test_the_oc_prefix_is_not_stripped(self) -> None:
+        """``OC | Infra-Herdr`` is display chrome; only a legal bare name is adopted."""
+        self.assertIsNone(roster.adoptable_name({"name": None}, {"terminal_title_stripped": "OC | Infra-Herdr"}))
+
+    def test_agent_names_is_off_by_default(self) -> None:
+        """Absent config reads as off: the operator's names are authoritative."""
+        team = roster.Team("alpha", "", "", "")
+        self.assertFalse(team.agent_names)
+        self.assertTrue(team.pane_labels)
+
+    def test_agent_names_needs_an_explicit_true(self) -> None:
+        team = roster.Team("alpha", "", "", "")
+        for value in (False, None, "true", 1, {}):
+            team.config = {"agent_names": value}
+            self.assertFalse(team.agent_names, value)
+        team.config = {"agent_names": True}
+        self.assertTrue(team.agent_names)
+
+    def test_the_two_switches_are_independent(self) -> None:
+        team = roster.Team("alpha", "", "", "")
+        team.config = {"pane_labels": False, "agent_names": True}
+        self.assertFalse(team.pane_labels)
+        self.assertTrue(team.agent_names)
+        team.config = {"pane_labels": True, "agent_names": False}
+        self.assertTrue(team.pane_labels)
+        self.assertFalse(team.agent_names)
 
 
 if __name__ == "__main__":

@@ -413,12 +413,121 @@ def _set_task(team: Any, name: str, text: str) -> None:
 
 def _load_item(team: Any, raw_id: Any) -> Tuple[Dict[str, W.Item], W.Item]:
     work_id = W.parse_id(raw_id)
-    items = W.load(team)
+    from herdr_team import work_store as WS
+    # Beads-native mode: the authoritative item comes from beads, never the cache.
+    if WS.native_enabled(team):
+        store = WS.get_store(team)
+        items = store.load(team)   # fast projection for context (list/hints)
+        native_item = store.load_item_native(team, work_id)
+        if native_item is not None:
+            items[work_id] = native_item
+    else:
+        items = W.load(team)
     item = items.get(work_id)
     if item is None:
         raise HerdrTeamError("work_not_found", "no work item {}".format(work_id), EXIT_REFUSED, {"id": work_id})
     return items, item
 
+
+
+
+def _native_append(team, author, doc, event, before=None):
+    """Beads-native write seam (CC-01).
+
+    In native mode the authoritative bead mutation and its structured lifecycle
+    comment happen BEFORE the derived work.jsonl event. A comment failure raises
+    NativeWriteError and records the fault; no derived event is appended.
+    Other modes keep the existing cache-first behaviour byte-for-byte.
+
+    ``before`` is the authoritative item map a caller already read (``_load_item``
+    returns one with the target item freshly reconstructed from beads). Passing it
+    avoids a second per-item beads read on every write. When it is omitted,
+    native mode reads the one event item fresh -- comments included -- and
+    validates against that, never against the JSON cache.
+    """
+    from herdr_team import work_store as WS
+    if WS.native_enabled(team):
+        # Refuse an impossible transition BEFORE the bead is touched. The bead
+        # write is authoritative and its lifecycle comment is written last, so
+        # validating only afterwards (as CC-01 originally did) left a refused
+        # claim/approval recorded on the bead: W-418 was reviewed and approved,
+        # then reopened to in_progress by late `work claim`s that W.append
+        # refused, and W-425 collected three CLAIM comments for one attempt that
+        # never settled (2026-12-05). Pre-checking here means a refusal changes
+        # nothing anywhere.
+        caller_map = before is not None
+        before = before if before is not None else W.load(team)
+        work_id = event.get("id")
+        # The JSON cache is NOT authoritative in native mode: it can be empty or
+        # can lag beads, so it may show no attempt for an item that already has
+        # one. Validating against it let a second `claim` through (W-425's three
+        # phantom CLAIM comments, each n=1). When the caller did not hand us a
+        # fresh map, read the one item from beads -- comments included, so its
+        # attempts are reconstructed -- and validate against that. Writes are
+        # rare, so one extra read is the right trade.
+        if not caller_map and isinstance(work_id, str) and work_id:
+            authoritative = None
+            try:
+                authoritative = WS.get_store(team).load_item_native(team, work_id)
+            except Exception:  # noqa: BLE001 - a failed read falls back to the cache
+                authoritative = None
+            if authoritative is not None:
+                before[work_id] = authoritative
+        if not event.get("id"):
+            event["id"] = W.next_id(before)
+        if event.get("op") == W.OP_CLAIM and not isinstance(event.get("n"), int):
+            # The lifecycle comment is written before W.append replays the event,
+            # so the attempt number has to be decided here -- from the
+            # authoritative item, not from the event. Every CLAIM comment used to
+            # default to n=1, which made a re-claim after changes collapse into
+            # the settled attempt 1: the item read back as changes_requested, the
+            # supervisor claimed it again on every pass, and each pass added
+            # another CLAIM comment without moving anything (W-425, 2026-12-05).
+            claim_item = before.get(str(event["id"]))
+            if claim_item is not None:
+                event["n"] = len(getattr(claim_item, "attempts", []) or []) + 1
+        # CC-01: stamp `at` before native_write so the bead comment and the
+        # derived cache event record the same timestamp (W-48, 2026-11-25:
+        # the comment previously had at= empty because W.append added `at`
+        # only after native_write had already built the comment).
+        event.setdefault("at", store.now_iso())
+        try:
+            W.validate(before, event)
+        except HerdrTeamError:
+            # A read that failed or raced can still leave `before` stale. Re-read
+            # once against the authoritative item before refusing, so the guard
+            # catches real phantom transitions without blocking a legitimate one.
+            work_id = event.get("id")
+            authoritative = None
+            if isinstance(work_id, str):
+                try:
+                    authoritative = WS.get_store(team).load_item_native(team, work_id)
+                except Exception:  # noqa: BLE001 - a failed re-read must not mask the refusal
+                    authoritative = None
+            if authoritative is None:
+                raise
+            before[work_id] = authoritative
+            W.validate(before, event)
+        if event.get("op") == W.OP_CREATE:
+            # A create has no assigned W-ID until it is allocated; allocate it
+            # from the state already read above, then create the bead from the
+            # stored event. All other mutations keep CC-01 ordering: bead +
+            # comment before the cache event.
+            before, after, stored = W.append(team, event)
+            try:
+                WS.native_write(team, stored, getattr(author, "name", None))
+                WS.clear_native_fault(team)
+            except WS.NativeWriteError as exc:
+                WS.mark_native_fault(team, str(exc))
+                raise
+            return before, after, stored
+        try:
+            WS.native_write(team, event, getattr(author, "name", None))
+            WS.clear_native_fault(team)
+        except WS.NativeWriteError as exc:
+            WS.mark_native_fault(team, str(exc))
+            raise
+    return W.append(team, event)
 
 def _acceptance_policy(doc: Dict[str, Any]) -> str:
     config = doc.get("config") if isinstance(doc.get("config"), dict) else {}
@@ -479,6 +588,8 @@ def _add(args: argparse.Namespace) -> int:
         raise HerdrTeamError("author_unverified", "work add needs a verified member pane ({})".format(author.reason or "identity unverified"), EXIT_REFUSED)
     if not author.is_member and not _can_manage(author, None, doc):
         _require_manage(layout, team_name, author, None, doc, "add")
+    if getattr(args, "template", None):
+        return _add_from_formula(args, layout, author, team_name, team, doc)
     title = _clean(args.title, W.MAX_TITLE_CHARS, "title")
     if not title:
         raise UsageError("work needs a title")
@@ -500,6 +611,12 @@ def _add(args: argparse.Namespace) -> int:
             all_review_specs.append(entry)
     # Validate all reviewers together (including adversarial specs)
     reviewers = _validate_reviewers(doc, team_name, all_review_specs)
+    # P1-5: an explicitly requested reviewer panel that resolves to nobody
+    # silently removes the review gate (settle then goes straight to done).
+    if (args.review_by or []) and not reviewers:
+        raise HerdrTeamError("work_no_reviewers",
+                             "--review-by resolved to no holder; name a reviewer explicitly",
+                             EXIT_REFUSED, {"review_by": list(args.review_by or [])})
     # Expand reviewers (role: -> holders, adversarial: stays as-is for resolution at review time)
     expanded = _expand_reviewers(doc, reviewers)
     # Remove owner from reviewers (nobody reviews their own work), and give the
@@ -507,43 +624,180 @@ def _add(args: argparse.Namespace) -> int:
     reviewers = _reviewable(doc, expanded, owner)
     items = W.load(team)
     deps = W.check_deps(items, None, W.clean_list((",".join(args.deps or [])).split(","), "dependencies"))
-    _before, after, event = W.append(team, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers))
+    epic = W.parse_id(args.epic) if getattr(args, "epic", None) else None
+    run = getattr(args, "run", None) or config.get("default_run_label")
+    _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run))
     item = after[event["id"]]
-    audit(layout, team_name, "work_add", author, {"id": item.id, "owner": owner, "deps": deps, "review_by": reviewers})
+    # Tier 1: mirror to beads
+    from herdr_team import work_store as WS
+    bead_id = WS.mirror_add(team, item)
+    if bead_id:
+        # Store bead_id on the work item
+        _before2, after2, _ev2 = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, bead_id=bead_id))
+        item = after2[item.id]
+    elif WS.native_enabled(team) and deps:
+        # Native create already made the bead; add_mirror cannot resolve its
+        # siblings (no cached bead_id), so wire the dependency graph explicitly.
+        WS.sync_bead_deps(team, item.id, deps)
+    audit(layout, team_name, "work_add", author, {"id": item.id, "owner": owner, "deps": deps, "review_by": reviewers, "bead_id": bead_id, "epic": epic})
     meta = {"id": item.id, "op": "assign" if owner else "open"}
+    if epic:
+        meta["epic"] = epic
     done_when = " Done when: {}.".format(W.clip(brief["acceptance"], 200)) if brief.get("acceptance") else ""
     waits = " It waits on {}.".format(", ".join(deps)) if deps and not W.deps_done(item, after) else ""
+    under = " Under epic {}.".format(epic) if epic else ""
     if owner:
-        seq = _post(layout, team, doc, author, [owner], "request", "{} for you: {}.{}{} Brief: {} work show {}".format(item.id, title, done_when, waits, CLI, item.id), meta)
+        seq = _post(layout, team, doc, author, [owner], "request", "{} for you: {}.{}{}{} Brief: {} work show {}".format(item.id, title, done_when, waits, under, CLI, item.id), meta)
     else:
-        seq = _post(layout, team, doc, author, ["all"], "note", "{} is open: {}.{}{} Take it with: {} work claim {}".format(item.id, title, done_when, waits, CLI, item.id), meta)
+        seq = _post(layout, team, doc, author, ["all"], "note", "{} is open: {}.{}{}{} Take it with: {} work claim {}".format(item.id, title, done_when, waits, under, CLI, item.id), meta)
     payload = {"team": team_name, "work": _row(item, after, doc), "board_seq": seq, "missing_brief": missing}
     return emit(args, payload, "{} created{}: {}".format(item.id, " for {}".format(owner) if owner else " (open)", title))
 
 
+def _add_from_formula(args: argparse.Namespace, layout: Any, author: Any,
+                      team_name: str, team: Any, doc: Dict[str, Any]) -> int:
+    """Tier 4c — instantiate a formula as a dependency-ordered set of work items."""
+    import herdr_team.tier4 as T4
+    from herdr_team import work_store as WS
+
+    variables: Dict[str, str] = {}
+    for raw in (getattr(args, "template_vars", None) or []):
+        key, sep, value = str(raw).partition("=")
+        if sep:
+            variables[key.strip()] = value.strip()
+    compiled = T4.compile_formula(team, str(args.template), variables)
+    if not compiled or not compiled.get("steps"):
+        raise HerdrTeamError("formula_not_found",
+                             "no usable formula named {}".format(args.template),
+                             EXIT_REFUSED, {"template": args.template})
+    created: List[W.Item] = []
+    gates: List[Dict[str, Any]] = []
+    run = getattr(args, "run", None)
+    if not run:
+        cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}
+        run = cfg.get("default_run_label")
+    for step in compiled["steps"]:
+        deps = [created[idx].id for idx in step.get("deps", []) if 0 <= idx < len(created)]
+        # Beads-native mode: a formula step is an ordinary create, so it must go
+        # through the same bead-first seam as `work add`. Writing only the JSON
+        # cache here left each step without an authoritative bead, and `work
+        # verify` (which iterates beads) could not see the orphan.
+        _before, after, event = _native_append(
+            team, author, doc,
+            _event(author, doc, W.OP_CREATE, None, title=step["title"],
+                   brief=step.get("brief") or {}, owner=step.get("assignee"),
+                   deps=deps, run=run),
+        )
+        item = after[event["id"]]
+        bead_id = WS.mirror_add(team, item)
+        if bead_id:
+            _b2, after2, _e2 = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id,
+                                                     bead_id=bead_id))
+            item = after2[item.id]
+        elif WS.native_enabled(team) and deps:
+            # add_mirror cannot resolve native dependencies (no cached
+            # bead_id); wire the step chain into bd explicitly and fail closed.
+            WS.sync_bead_deps(team, item.id, deps)
+        created.append(item)
+        if step.get("gate"):
+            gate_type, _sep, condition = str(step["gate"]).partition(":")
+            gates.append(T4.gate_add(team, item.id, gate_type or "human",
+                                     condition or None,
+                                     reason="formula {} step {}".format(compiled["name"],
+                                                                       step["name"])))
+    items = W.load(team)
+    audit(layout, team_name, "work_formula", author,
+          {"template": compiled["name"], "work": [i.id for i in created]})
+    payload = {"team": team_name, "template": compiled["name"],
+               "work": [_row(i, items, doc) for i in created], "gates": gates}
+    text = "{} instantiated {} work item(s) from {}: {}".format(
+        compiled["name"], len(created), compiled["name"], ", ".join(i.id for i in created))
+    return emit(args, payload, text)
+
+
 def _list(args: argparse.Namespace) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False)
-    items = W.load(team)
+    if getattr(args, "all_repos", False):
+        import herdr_team.tier4 as T4
+        work = T4.all_repo_work(team)
+
+        def cross_repo_text() -> str:
+            if not work:
+                return "no work items in any federated repo"
+            return "\n".join(
+                "{:<12} {:<12} {:<18} {}{}".format(
+                    str(r.get("work_id") or r.get("bead_id") or "-"),
+                    str(r.get("status") or "-"), str(r.get("assignee") or "-"),
+                    W.clip(r.get("title") or "", 60),
+                    "  [" + ", ".join(l for l in (r.get("labels") or [])
+                                      if l.startswith("team:")) + "]")
+                for r in work)
+        return emit(args, {"team": team_name, "all_repos": True, "work": work},
+                    cross_repo_text())
+    from herdr_team import work_store as WS
+    store = WS.get_store(team)
+    # P0-1/P1-7: display the authoritative (and, in native mode, overlaid) work
+    # state, not the derived JSON cache that lags status changes.
+    items = WS.load_for_display(team)
     rows = W.sorted_items(items)
+    if getattr(args, "ready", False):
+        # Tier 4d: an open async gate keeps an item out of `ready`, matching
+        # the daemon's nudge filter.
+        try:
+            import herdr_team.tier4 as T4
+            gated = T4.gated_work_ids(team)
+        except Exception:  # noqa: BLE001 - a gate read must not break listing
+            gated = set()
+        rows = [i for i in rows if i.id not in gated]
+    epic_id = W.parse_id(args.epic) if getattr(args, "epic", None) else None
+    show_all = bool(args.all)
+    if epic_id:
+        if epic_id not in items:
+            raise HerdrTeamError("work_not_found", "no work item {}".format(epic_id), EXIT_REFUSED, {"id": epic_id})
+        rows = [i for i in rows if i.epic == epic_id]
+        show_all = True  # an epic view is the whole tree, finished children included
     if args.ready:
         rows = [i for i in rows if W.is_ready(i, items)]
     if args.status:
         wanted = set(s for raw in args.status for s in raw.split(","))
         rows = [i for i in rows if i.status in wanted]
-    elif not args.all and not args.ready:
+    elif not show_all and not args.ready:
         rows = [i for i in rows if i.status not in W.FINAL]
     if args.owner:
         owner = author.name if args.owner == "me" else args.owner
         rows = [i for i in rows if i.owner == owner]
     payload = {"team": team_name, "work": [_row(i, items, doc) for i in rows], "counts": W.counts(items)}
+    if epic_id:
+        payload["epic"] = _epic_payload(W.epic_progress(items, epic_id))
 
     def human() -> str:
+        if epic_id:
+            return _epic_tree(items, epic_id)
         if not rows:
             return "no work items{}; add one with: {} work add \"<title>\" --to <member> --acceptance \"<evidence>\"".format(
-                "" if args.all or not items else " open (--all shows finished ones)", CLI)
+                "" if show_all or not items else " open (--all shows finished ones)", CLI)
         return "\n".join(_line(i, items) for i in rows)
 
     return emit(args, payload, human)
+
+
+def _epic_tree(items: Dict[str, W.Item], epic_id: str) -> str:
+    """The epic's children as a wave-ordered tree, with a progress header."""
+    progress = W.epic_progress(items, epic_id)
+    parent = items.get(epic_id)
+    head = "{} {}  {} children: {} done, {} active, {} ready, {} blocked{}".format(
+        epic_id, W.clip(parent.title if parent else "", 60), progress["total"],
+        progress["done"], progress["active"], progress["ready"], progress["blocked"],
+        "  [COMPLETE]" if progress["complete"] else "")
+    lines = [head]
+    for wave in progress["waves"]:
+        lines.append("  wave {} ({} item(s), {} active): {}".format(
+            wave["wave"], wave["total"], wave["active"], ", ".join(wave["ids"])))
+    for child in progress["children"]:
+        lines.append("  " + _line(child, items))
+    if not progress["children"]:
+        lines.append("  (no children yet; add one with: {} work add \"<title>\" --epic {})".format(CLI, epic_id))
+    return "\n".join(lines)
 
 
 def _show(args: argparse.Namespace) -> int:
@@ -592,7 +846,12 @@ def _show(args: argparse.Namespace) -> int:
                 lines.append("next ({}{}): {}  # {}".format(hint["for"], " " + hint["name"] if hint.get("name") else "", " ".join(hint["argv"]), hint["why"]))
         return "\n".join(lines)
 
-    return emit(args, {"team": team_name, "work": row}, human)
+    from herdr_team import work_store as WS
+    payload = {"team": team_name, "work": row}
+    if WS.native_enabled(team):
+        payload.update({"source": "beads", "beads_native": True,
+                        "cache_fresh": not bool(WS.native_fault(team))})
+    return emit(args, payload, human)
 
 
 def _claim(args: argparse.Namespace) -> int:
@@ -600,8 +859,11 @@ def _claim(args: argparse.Namespace) -> int:
     _require_verified_member(author, "claim")
     items, item = _load_item(team, args.id)
     gen = member_generation(doc, author)
-    _before, after, _event_stored = W.append(team, _event(author, doc, W.OP_CLAIM, item.id, gen=gen, force=bool(args.force)))
+    _before, after, _event_stored = _native_append(team, author, doc, _event(author, doc, W.OP_CLAIM, item.id, gen=gen, force=bool(args.force)), before=items)
     item = after[item.id]
+    # Tier 1: mirror to beads
+    from herdr_team import work_store as WS
+    WS.mirror_claim(team, item, author.name)
     attempt = item.attempt
     audit(layout, team_name, "work_claim", author, {"id": item.id, "attempt": attempt.n if attempt else None, "gen": gen})
     _set_task(team, author.name, "{}: {}".format(item.id, item.title))
@@ -619,14 +881,17 @@ def _assign(args: argparse.Namespace) -> int:
     _require_manage(layout, team_name, author, item, doc, "assign")
     owner = _owner_name(doc, team_name, author, args.member)
     previous = item.owner
-    _before, after, _ev = W.append(team, _event(author, doc, W.OP_ASSIGN, item.id, owner=owner))
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_ASSIGN, item.id, owner=owner), before=items)
     item = after[item.id]
     # A seat never reviews its own work: handing the item to its reviewer would
     # leave the work with nobody who may close it.
     review_by = _reviewable(doc, item.review_by, owner)
     if review_by != list(item.review_by):
-        _before, after, _ev = W.append(team, _event(author, doc, W.OP_UPDATE, item.id, review_by=review_by))
+        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, review_by=review_by), before=items)
         item = after[item.id]
+    # Tier 1: mirror assignee change to beads
+    from herdr_team import work_store as WS
+    WS.mirror_assign(team, item, owner)
     audit(layout, team_name, "work_assign", author, {"id": item.id, "owner": owner, "previous": previous, "review_by": review_by})
     seq = _post(layout, team, doc, author, [owner], "request", "{} for you: {}.{} Brief: {} work show {}".format(
         item.id, item.title, " Done when: {}.".format(W.clip(item.brief["acceptance"], 200)) if item.brief.get("acceptance") else "", CLI, item.id), {"id": item.id, "op": "assign"})
@@ -644,7 +909,7 @@ def _block(args: argparse.Namespace) -> int:
     reason = _clean(args.reason, W.MAX_FIELD_CHARS, "reason")
     if not reason:
         raise UsageError("say what blocks it")
-    _before, after, _ev = W.append(team, _event(author, doc, W.OP_BLOCK, item.id, reason=reason))
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_BLOCK, item.id, reason=reason), before=items)
     item = after[item.id]
     audit(layout, team_name, "work_block", author, {"id": item.id})
     seq = _post(layout, team, doc, author, [item.requester, _manager(doc)], "blocked", "{} blocked: {}".format(item.id, reason), {"id": item.id, "op": "block"})
@@ -658,7 +923,7 @@ def _unblock(args: argparse.Namespace) -> int:
         _require_verified_member(author, "unblock")
     else:
         _require_manage(layout, team_name, author, item, doc, "unblock")
-    _before, after, _ev = W.append(team, _event(author, doc, W.OP_UNBLOCK, item.id))
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UNBLOCK, item.id), before=items)
     item = after[item.id]
     seq = _post(layout, team, doc, author, [item.owner, item.requester, _manager(doc)], "note", "{} unblocked".format(item.id), {"id": item.id, "op": "unblock"})
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq}, "{} unblocked".format(item.id))
@@ -674,8 +939,20 @@ def _done(args: argparse.Namespace) -> int:
     deliverables = [_clean(d, 500, "deliverable") for d in W.clean_list(args.deliverable, "deliverables")]
     evidence = [_clean(e, 500, "evidence") for e in W.clean_list(args.evidence, "evidence entries")]
     gen = member_generation(doc, author)
-    before, after, _ev = W.append(team, _event(author, doc, W.OP_SETTLE, item.id, gen=gen, outcome=args.outcome, summary=summary, deliverables=deliverables, evidence=evidence))
+    # CC-01 comment grammar: ATTEMPT #<n> is the attempt number, and claimed
+    # must carry when that attempt was claimed (W-48, 2026-11-25). Both were
+    # previously missing, so beads-only reconstruction lost the attempt.
+    attempt = item.attempt
+    settle_fields = dict(gen=gen, outcome=args.outcome, summary=summary,
+                         deliverables=deliverables, evidence=evidence)
+    if attempt is not None:
+        settle_fields["n"] = attempt.n
+        settle_fields["claimed_at"] = attempt.claimed_at
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_SETTLE, item.id, **settle_fields), before=items)
     item = after[item.id]
+    # Tier 1: mirror to beads
+    from herdr_team import work_store as WS
+    WS.mirror_done(team, item, args.outcome, summary, " ".join(deliverables + evidence), owner=author.name)
     attempt = item.attempts[-1] if item.attempts else None
     audit(layout, team_name, "work_settle", author, {"id": item.id, "attempt": attempt.n if attempt else None, "outcome": args.outcome, "gen": gen})
     refs = [d for d in deliverables if not d.startswith(("http://", "https://"))]
@@ -721,7 +998,7 @@ def _review(args: argparse.Namespace) -> int:
     note = _clean(args.changes if args.changes else args.note, W.MAX_FIELD_CHARS, "note") or None
     if verdict == "changes" and not note:
         raise UsageError("--changes needs to say what to fix")
-    before, after, _ev = W.append(team, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note))
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note), before=items)
     item = after[item.id]
     audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict})
     if verdict == "approved":
@@ -814,7 +1091,7 @@ def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: st
     verdict, note = _synthesize_adversarial_verdict(review_context, args.approve, args.changes if hasattr(args, 'changes') else None, args.note if hasattr(args, 'note') else None)
     
     # Record the review
-    before, after, _ev = W.append(team, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note))
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note))
     item = after[item.id]
     audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict, "adversarial": True, "panel": panel_members, "chair": chair})
     
@@ -863,8 +1140,16 @@ def _decide(args: argparse.Namespace, op: str) -> int:
     if op == W.OP_REOPEN and not text:
         raise UsageError("a reopen carries a reason: the defect that reopens it", {"action": "reopen", "id": item.id})
     fields = {"reason": text} if op in (W.OP_REOPEN, W.OP_CANCEL) else {"note": text}
-    before, after, _ev = W.append(team, _event(author, doc, op, item.id, **fields))
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, op, item.id, **fields), before=items)
     item = after[item.id]
+    # Tier 1: mirror to beads
+    from herdr_team import work_store as WS
+    if op == W.OP_REOPEN:
+        WS.mirror_reopen(team, item, fields.get("reason", ""), owner=author.name)
+    elif op == W.OP_CANCEL:
+        WS.mirror_cancel(team, item, owner=author.name)
+    elif op == W.OP_CLOSE:
+        WS.mirror_done(team, item, "succeeded", fields.get("note", ""), "", owner=author.name)
     audit(layout, team_name, "work_" + op, author, {"id": item.id})
     if op == W.OP_REOPEN:
         seq = _post(layout, team, doc, author, [item.owner], "request", "{} reopened{}. Claim it again: {} work claim {}".format(item.id, ": " + text if text else "", CLI, item.id), {"id": item.id, "op": op})
@@ -902,8 +1187,10 @@ def _rule(args: argparse.Namespace) -> int:
     if not summary:
         raise UsageError("--summary is required: what the ruling decides, and on what evidence")
     evidence = [_clean(e, 500, "evidence entries") for e in W.clean_list(args.evidence, "evidence entries")]
-    before, after, _ev = W.append(team, _event(author, doc, W.OP_RULE, item.id, outcome=outcome, status=status, summary=summary, evidence=evidence))
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_RULE, item.id, outcome=outcome, status=status, summary=summary, evidence=evidence), before=items)
     item = after[item.id]
+    from herdr_team import work_store as WS
+    WS.mirror_rule(team, item, outcome, status, summary, evidence, owner=author.name)
     audit(layout, team_name, "work_rule", author, {"id": item.id, "outcome": outcome, "status": status})
     # One board record, written through the store, carrying the ruling and
     # the item it rules on. The recipients are the people the ruling moves:
@@ -937,8 +1224,14 @@ def _update(args: argparse.Namespace) -> int:
         fields["review_by"] = _validate_reviewers(doc, team_name, [r for r in args.review_by if r.strip()])
     if not fields:
         raise UsageError("nothing to change: give --title, a brief field, --deps or --review-by")
-    _before, after, _ev = W.append(team, _event(author, doc, W.OP_UPDATE, item.id, **fields))
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, **fields), before=items)
     item = after[item.id]
+    if "deps" in fields:
+        from herdr_team import work_store as WS
+        # Native mode already applied deps inside native_write (CC-01 ordering);
+        # other modes mirror them here. Failure raises so the CLI cannot
+        # report success on an unwired graph.
+        WS.mirror_deps(team, item.id, [str(d) for d in item.deps])
     audit(layout, team_name, "work_update", author, {"id": item.id, "fields": sorted(fields)})
     seq = _post(layout, team, doc, author, [item.owner], "note", "{} was updated ({}): {} work show {}".format(item.id, ", ".join(sorted(fields)), CLI, item.id), {"id": item.id, "op": "update"})
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq}, "{} updated".format(item.id))
@@ -947,10 +1240,23 @@ def _update(args: argparse.Namespace) -> int:
 def _next(args: argparse.Namespace) -> int:
     """The actionable hints for the caller: what to run next, per item."""
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False)
-    items = W.load(team)
+    # P1-7: use the same authoritative store as `work list`; W.load() here read
+    # the derived cache and told agents stale statuses in beads mode.
+    from herdr_team import work_store as WS
+    items = WS.load_for_display(team)
     manager = _manager(doc)
+    # P2-15: apply the same epic-container and gate filters as `work list --ready`
+    # and the daemon, so hints never name work the daemon deliberately ignores.
+    try:
+        import herdr_team.tier4 as _t4
+        gated = _t4.gated_work_ids(team)
+    except Exception:  # noqa: BLE001 - a gate read must not hide all hints
+        gated = set()
+    epic_ids = {i.epic for i in items.values() if getattr(i, "epic", None)}
     rows: List[Dict[str, Any]] = []
     for item in W.sorted_items(items):
+        if item.id in gated or item.id in epic_ids:
+            continue
         for hint in W.hints(item, items, _members(doc), manager):
             if hint["for"] == "nobody":
                 continue
@@ -998,6 +1304,13 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("cancel", "cancel an item (requester, manager or operator)"),
         ("update", "change an item's title, brief, dependencies or reviewers"),
         ("next", "what you should run next, one command per item (--all for everyone's)"),
+        ("backend", "show or set the work backend (json or beads:tier1..4, beads:tier4:parallel)"),
+        ("verify", "verify beads vs JSON consistency (beads:tier4:parallel only)"),
+        ("merge-slot", "status: show merge-slot availability; release: release merge-slot; acquire: acquire merge-slot (git team)"),
+        ("epic", "status [W-N]: epic tree and wave progress; close-eligible: close epics whose children are all done"),
+        ("swarm", "create W-N: create a swarm over an epic; status W-N: wave progress; validate W-N: check the dependency DAG"),
+        ("gate", "add W-N: add an async gate; list [W-N]: open gates; check: evaluate gates; resolve <id>: clear a gate"),
+        ("sync", "sync work items with beads: --push (herdr->beads), --pull (beads->herdr), --full (both), --resolve <W-ID>"),
     ]
     parsers: Dict[str, argparse.ArgumentParser] = {}
     for name, help_text in specs:
@@ -1005,15 +1318,22 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         add_global_arguments(p, nested=True)
         parsers[name] = p
     p = parsers["add"]
-    p.add_argument("title")
+    p.add_argument("title", nargs="?", help="the title; omit when using --template")
     p.add_argument("--to", metavar="MEMBER", help="the owner (a member name, or me); omit to leave it open")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="items that must be done first")
+    p.add_argument("--epic", metavar="W-N", help="the epic this item is a child of (Tier 4b)")
+    p.add_argument("--run", metavar="SLUG", help="run label, mirrored to beads as run:<SLUG>")
+    p.add_argument("--template", metavar="NAME", help="instantiate a formula instead of a single item (Tier 4c)")
+    p.add_argument("--var", dest="template_vars", action="append", metavar="KEY=VALUE",
+                   help="a formula variable (repeatable; used with --template)")
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="who must approve before it counts as done (repeatable)")
     p.add_argument("--quick", action="store_true", help="a small item: no brief fields expected")
     _brief_arguments(p)
     p = parsers["list"]
     p.add_argument("--status", action="append", metavar="STATUS[,STATUS]", help="only these statuses: " + ", ".join(W.STATUSES))
     p.add_argument("--owner", metavar="MEMBER|me")
+    p.add_argument("--epic", metavar="W-N", help="only the children of this epic, as a tree (Tier 4b)")
+    p.add_argument("--all-repos", action="store_true", help="include work from federated repos (Tier 4e)")
     p.add_argument("--all", action="store_true", help="include done and cancelled items")
     p.add_argument("--ready", action="store_true", help=argparse.SUPPRESS)
     parsers["ready"].set_defaults(ready=True, status=None, owner=None, all=False)
@@ -1045,13 +1365,844 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="replace the reviewers")
     _brief_arguments(p)
     parsers["next"].add_argument("--all", action="store_true", help="every actionable item, not only yours")
+    p = parsers["backend"]
+    p.add_argument("mode", nargs="?", help="backend mode to set: json, beads:tier1, beads:tier2, beads:tier3, beads:tier4, beads:tier4:parallel")
+    p.add_argument("--global", dest="global_default", action="store_true", help="set the global default instead of this team's")
+    p.add_argument("--beads-native", dest="beads_native", action="store_true", default=None,
+                   help="enable beads-native mode (requires beads:tier4:parallel)")
+    p.add_argument("--no-beads-native", dest="beads_native", action="store_false",
+                   help="disable beads-native mode")
+    p.add_argument("--assigner", choices=("manager", "supervisor", "both"),
+                   help="who assigns ready items: the manager seat (default), the supervisor "
+                        "(mutes the daemon's unassigned-list manager nudge), or both "
+                        "(manager first; the supervisor is the fallback after --fallback-after seconds)")
+    p.add_argument("--fallback-after", dest="fallback_after", type=int, metavar="SECONDS",
+                   help="with --assigner both: how long the manager gets before the supervisor "
+                        "may assign (default 300; range 1-3600)")
+    p = parsers["verify"]
+    p.add_argument("--verbose", "-v", action="store_true", help="show all divergences")
+    p.add_argument("--status", action="store_true", help="show verification state only")
+    p = parsers["merge-slot"]
+    p.add_argument("action", nargs="?", choices=("status", "acquire", "release"), help="action: status (default), acquire, release")
+    p.add_argument("--holder", help="holder name (for acquire/release)")
+    p.add_argument("--wait", action="store_true", help="wait if slot is held (acquire)")
+    p = parsers["epic"]
+    p.add_argument("action", nargs="?", help="action: status (default), close-eligible; or the epic W-ID")
+    p.add_argument("id", nargs="?", metavar="W-N", help="the epic (omit to list every epic)")
+    p.add_argument("--dry-run", action="store_true", help="preview close-eligible without closing")
+    p = parsers["swarm"]
+    p.add_argument("action", nargs="?", help="action: status (default), create, validate; or the epic W-ID")
+    p.add_argument("id", nargs="?", metavar="W-N", help="the epic work item")
+    p.add_argument("--coordinator", help="coordinator address for the swarm molecule (create)")
+    p.add_argument("--verbose", action="store_true", help="include the detailed issue graph (validate)")
+    p = parsers["gate"]
+    p.add_argument("action", nargs="?", help="action: list (default), add, check, resolve; or a W-ID")
+    p.add_argument("id", nargs="?", help="the W-ID (add/list) or gate id (resolve)")
+    p.add_argument("--type", dest="gate_type", help="ci, approval, time, custom, or a native bd gate type")
+    p.add_argument("--condition", help="the condition the gate waits for")
+    p.add_argument("--reason", help="why the gate exists (or why it was resolved)")
+    p.add_argument("--timeout", help="timeout for a time gate (e.g. 2h)")
+    p.add_argument("--await-id", dest="await_id", help="external condition id (run id, PR number)")
+    p = parsers["sync"]
+    p.add_argument("--push", action="store_true", help="push herdr work items to beads (create/update)")
+    p.add_argument("--pull", action="store_true", help="pull bead status changes into herdr")
+    p.add_argument("--full", action="store_true", help="both push and pull (default if no flags)")
+    p.add_argument("--resolve", metavar="W-ID", help="manually resolve a conflict for a specific work item")
+    p.add_argument("--dry-run", action="store_true", help="show what would be done without making changes")
+    p.add_argument("--rebuild-cache", action="store_true", help="rebuild work.jsonl from beads (requires beads_native mode)")
+
+
+def _resolve_sync_conflict(args: argparse.Namespace, layout: Any, team: Any,
+                           team_name: str, author: Any, doc: Dict[str, Any],
+                           store: Any, work_id: str) -> int:
+    """Resolve one work item whose cache state disagrees with authoritative beads."""
+    import json
+    from herdr_team import work_store as WS
+
+    wid = W.parse_id(work_id)
+    items = W.load(team)
+    item = items.get(wid)
+    if item is None:
+        raise HerdrTeamError("work_not_found", "no work item {}".format(wid),
+                             EXIT_REFUSED, {"id": wid})
+    bead_id = (store._resolve_bead_id(team, item)
+               if isinstance(store, WS.BeadsWorkStore) else None)
+    if not bead_id:
+        return emit(args, {"team": team_name, "resolved": wid, "success": False},
+                    "{} has no bead to resolve against".format(wid))
+    rc, out, err = WS._run_bd(["show", bead_id, "--json"], db_path=WS.get_db_path(team))
+    if rc != 0 or not out:
+        return emit(args, {"team": team_name, "resolved": wid, "success": False},
+                    "cannot read bead {}: {}".format(bead_id, err or out))
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        data = {}
+    bead = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+    bead_status = bead.get("status", "")
+
+    if bead_status == "closed" and item.status == W.STATUS_CANCELLED:
+        # beads has no distinct cancelled state: a closed bead is the cache's
+        # cancelled item already, so there is nothing to apply.
+        return emit(args, {"team": team_name, "resolved": wid, "success": True,
+                           "already_aligned": True, "bead_id": bead_id,
+                           "bead_status": bead_status},
+                    "{} is already aligned (beads closed = herdr cancelled)".format(wid))
+    if bead_status == "closed":
+        op = W.OP_RULE
+        params = {
+            "outcome": "accepted", "status": W.STATUS_DONE,
+            "summary": "manual sync resolution: authoritative bead {} is closed".format(bead_id),
+            "evidence": ["bd show {}".format(bead_id)],
+        }
+    elif bead_status == "in_progress":
+        # The authoritative attempt carries its own fencing generation. Using
+        # the resolving agent's generation produced a claim the real owner
+        # could never settle, so prefer the native reconstruction's attempt.
+        gen = member_generation(doc, author)
+        claim_at = ""
+        try:
+            native = WS.BeadsWorkStore().load_item_native(team, wid)
+            if native is not None and native.attempts:
+                gen = int(native.attempts[-1].gen) or gen
+                claim_at = str(native.attempts[-1].claimed_at or "")
+        except Exception:  # noqa: BLE001 - fall back to the caller's generation
+            pass
+        params = {"gen": gen}
+        if claim_at:
+            params["at"] = claim_at
+        op = W.OP_CLAIM
+    elif bead_status == "open":
+        op, params = W.OP_REOPEN, {"reason": "manual sync resolution: authoritative bead {} is open".format(bead_id)}
+    elif bead_status == "blocked":
+        op, params = W.OP_BLOCK, {"reason": "manual sync resolution: authoritative bead {} is blocked".format(bead_id)}
+    else:
+        return emit(args, {"team": team_name, "resolved": wid, "success": False,
+                           "bead_status": bead_status},
+                    "no resolution rule for bead status {!r}".format(bead_status))
+
+    if getattr(args, "dry_run", False):
+        return emit(args, {"team": team_name, "resolved": wid, "would_apply": op,
+                           "bead_status": bead_status, "dry_run": True},
+                    "DRY RUN: would resolve {} with {} (bead {})".format(wid, op, bead_status))
+    try:
+        _before, after, event = _native_append(team, author, doc, _event(author, doc, op, wid, **params))
+    except HerdrTeamError as exc:
+        return emit(args, {"team": team_name, "resolved": wid, "success": False,
+                           "code": exc.code, "message": exc.message},
+                    "could not resolve {}: {}".format(wid, exc.message))
+    WS.mirror_rule(team, after[wid], "accepted", W.STATUS_DONE, params.get("summary", ""),
+                   params.get("evidence", []), owner=author.name) \
+        if op == W.OP_RULE else None
+    audit(layout, team_name, "work_sync_resolve", author,
+          {"id": wid, "op": op, "bead_id": bead_id})
+    return emit(args, {"team": team_name, "resolved": wid, "success": True,
+                       "op": op, "bead_id": bead_id, "bead_status": bead_status},
+                "{} conflict resolved with {} (bead {})".format(wid, op, bead_id))
+
+
+def _sync(args: argparse.Namespace) -> int:
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    from herdr_team import work_store as WS
+    mode = WS.get_mode(team)
+    if mode == WS.MODE_JSON:
+        return emit(args, {"team": team_name, "mode": mode}, "work backend is json; sync only available in beads mode")
+    store = WS.get_store(team)
+    if not store.available(team):
+        return emit(args, {"team": team_name, "mode": mode}, "beads unavailable; cannot sync")
+
+    if getattr(args, "rebuild_cache", False):
+        if not WS.native_enabled(team):
+            raise UsageError("--rebuild-cache requires beads_native mode")
+        rebuilt = WS.rebuild_cache(team)
+        return emit(args, {"team": team_name, "rebuild_cache": rebuilt},
+                    "rebuilt cache: {} items, {} events".format(rebuilt["rebuilt"], rebuilt["events"]))
+
+    push = args.push or args.full or (not args.pull and not args.push and not args.full)
+    pull = args.pull or args.full or (not args.pull and not args.push and not args.full)
+
+    if args.resolve:
+        return _resolve_sync_conflict(args, layout, team, team_name, author, doc,
+                                      store, args.resolve)
+
+    items = W.load(team)
+    results = {"pushed": [], "pulled": [], "conflicts": []}
+    dry = bool(getattr(args, "dry_run", False))
+
+    if push:
+        # Push herdr items to beads - only items with bead_id or in active states
+        # A legacy row can lose its bead_id while beads still holds the bead.
+        # Resolve the whole team once and reuse it, so a non-final item is never
+        # mirrored a second time (2026-12-05: 6 of 7 bead-less active items
+        # already had a bead). Final rows stay untouched: they are the pull
+        # path's, and re-closing their beads on every sync is pure churn.
+        # Lazy: a team whose rows all carry a bead_id pays nothing, so the
+        # common path stays as cheap as it was before the guard existed.
+        wid_to_bead = None
+        for item in items.values():
+            bead_id = getattr(item, "bead_id", None)
+            if not bead_id and item.status not in W.FINAL:
+                if wid_to_bead is None:
+                    wid_to_bead = store.beads_by_work_id(team)
+                bead_id = wid_to_bead.get(item.id) or store._resolve_bead_id(team, item)
+            if bead_id:
+                # Update existing bead for active items
+                if not dry:
+                    if item.status in (W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW):
+                        if item.attempts:
+                            WS.mirror_claim(team, item, item.attempts[-1].owner)
+                        results["pushed"].append(item.id)
+                    elif item.status == W.STATUS_DONE and item.attempts:
+                        attempt = item.attempts[-1]
+                        WS.mirror_done(team, item, attempt.outcome, attempt.summary or "", " ".join(attempt.deliverables + attempt.evidence))
+                        results["pushed"].append(item.id)
+                    elif item.status == W.STATUS_CANCELLED:
+                        WS.mirror_cancel(team, item)
+                        results["pushed"].append(item.id)
+                    elif item.status == W.STATUS_BLOCKED:
+                        # Could add block mirror if implemented
+                        pass
+            else:
+                # Create new bead for items not in final state
+                if item.status not in W.FINAL:
+                    if dry:
+                        results["pushed"].append(item.id)
+                        continue
+                    bead_id = WS.mirror_add(team, item)
+                    if bead_id:
+                        # Store bead_id on item
+                        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, bead_id=bead_id))
+                        results["pushed"].append(item.id)
+
+    def _bead_status_to_op(bead_status: str, item: W.Item) -> tuple[str, dict]:
+        """Map bead status to herdr operation and params."""
+        if bead_status == "open":
+            if item.status == W.STATUS_DONE or item.status == W.STATUS_CANCELLED:
+                return W.OP_REOPEN, {"reason": "pulled from beads: reopened externally"}
+            return None, {}
+        elif bead_status == "in_progress":
+            if item.status == W.STATUS_OPEN:
+                # Need to claim - requires owner
+                owner = item.owner or (item.attempts[-1].owner if item.attempts else None)
+                if owner:
+                    return W.OP_CLAIM, {"gen": member_generation(doc, author), "force": False}
+            elif item.status == W.STATUS_DONE or item.status == W.STATUS_CANCELLED:
+                # Reopen then claim
+                return W.OP_REOPEN, {"reason": "pulled from beads: reopened from " + item.status}
+            elif item.status == W.STATUS_ASSIGNED:
+                return W.OP_CLAIM, {"gen": member_generation(doc, author), "force": False}
+            return None, {}
+        elif bead_status == "closed":
+            if item.status in (W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, W.STATUS_ASSIGNED):
+                # Settle as succeeded - need outcome/summary from bead
+                return W.OP_SETTLE, {"outcome": "succeeded", "summary": "pulled from beads: closed externally", "deliverables": [], "evidence": ["pulled from beads"]}
+            return None, {}
+        elif bead_status == "blocked":
+            if item.status in (W.STATUS_OPEN, W.STATUS_IN_PROGRESS, W.STATUS_ASSIGNED):
+                return W.OP_BLOCK, {"reason": "pulled from beads: blocked externally"}
+            return None, {}
+        return None, {}
+
+    if pull:
+        # Pull bead status to herdr. `sync_pull` already batched its comparison
+        # into one list; this reads the same statuses once more (instead of a
+        # `bd show` per changed item) and hoists W.load out of the loop.
+        changed = store.sync_pull(team)
+        if changed:
+            import json
+            statuses = {} if dry else (store.bead_statuses(team) or {})
+            items = W.load(team)
+            db_path = WS.get_db_path(team)
+            for item_id in changed:
+                item = items.get(item_id)
+                if item is None:
+                    continue
+                bead_id = getattr(item, "bead_id", None)
+                if not bead_id:
+                    continue
+                if dry:
+                    results["pulled"].append(item_id)
+                    continue
+                bead_status = statuses.get(str(bead_id), "")
+                if not bead_status:
+                    rc, out, err = WS._run_bd(["show", bead_id, "--json"], db_path=db_path)
+                    if rc != 0 or not out:
+                        continue
+                    try:
+                        bead_data = json.loads(out)
+                        bead = bead_data[0] if isinstance(bead_data, list) and bead_data else bead_data
+                        bead_status = bead.get("status", "")
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                op, params = _bead_status_to_op(bead_status, item)
+                if op is None:
+                    continue
+                # Apply the operation; a single item's refusal must not abort
+                # the whole cache refresh (beads remains authoritative).
+                try:
+                    if op == W.OP_CLAIM:
+                        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, op, item.id, **params))
+                    elif op == W.OP_SETTLE:
+                        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, op, item.id, gen=member_generation(doc, author), **params))
+                    elif op == W.OP_REOPEN:
+                        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, op, item.id, **params))
+                    elif op == W.OP_BLOCK:
+                        _before, after, _ev = _native_append(team, author, doc, _event(author, doc, op, item.id, **params))
+                    else:
+                        continue
+                    results["pulled"].append(item_id)
+                except HerdrTeamError as exc:
+                    results["conflicts"].append({"id": item_id, "code": exc.code,
+                                                 "message": exc.message})
+
+    if args.dry_run:
+        text = "DRY RUN: would push {} items, pull {} items".format(len(results["pushed"]), len(results["pulled"]))
+    else:
+        text = "sync complete: pushed {} items, pulled {} items".format(len(results["pushed"]), len(results["pulled"]))
+
+    return emit(args, {"team": team_name, "results": results}, text)
+
+
+def _backend(args: argparse.Namespace) -> int:
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=bool(getattr(args, "mode", None)))
+    from herdr_team import work_store as WS
+    native_flag = getattr(args, "beads_native", None)
+    assigner_flag = getattr(args, "assigner", None)
+    fallback_flag = getattr(args, "fallback_after", None)
+    if assigner_flag is not None or fallback_flag is not None:
+        # Ownership rule 7 (supervisor design): one assigner per team, or a
+        # manager-first pair under "both". The daemon reads config.work.assigner
+        # in _nudge_manager_for_team; this is the only supported way to set it,
+        # so the JSON shape stays consistent with the other team-config writes.
+        if not author.is_member and not _can_manage(author, None, doc):
+            _require_manage(layout, team_name, author, None, doc, "assigner")
+        from herdr_team import store as _assigner_store
+        with _assigner_store.team_lock(team):
+            fresh = _assigner_store.read_json(team.team_json, default=None)
+            if not isinstance(fresh, dict) or not fresh:
+                raise HerdrTeamError("team_not_found", "team {!r} not found".format(team_name), EXIT_REFUSED)
+            config = fresh.get("config") if isinstance(fresh.get("config"), dict) else {}
+            work = config.get("work") if isinstance(config.get("work"), dict) else {}
+            if assigner_flag is not None:
+                work["assigner"] = assigner_flag
+            if fallback_flag is not None:
+                if int(fallback_flag) < 1 or int(fallback_flag) > 3600:
+                    raise UsageError("--fallback-after must be between 1 and 3600 seconds")
+                work["fallback_after"] = int(fallback_flag)
+            effective = work.get("assigner") or "manager"
+            if fallback_flag is not None and effective != "both":
+                raise UsageError("--fallback-after only applies when the assigner is both")
+            if effective != "both":
+                # A stale grace window would confuse `work backend` display and
+                # any future reader; the manager/supervisor modes do not use it.
+                work.pop("fallback_after", None)
+            config["work"] = work
+            fresh["config"] = config
+            fresh["revision"] = int(fresh.get("revision", 0) or 0) + 1
+            _assigner_store.write_json(team.team_json, fresh)
+        audit(layout, team_name, "work_assigner_set", author,
+              {"assigner": work.get("assigner"), "fallback_after": work.get("fallback_after")})
+        text = "work assigner for {} set to {}".format(team_name, work.get("assigner") or "manager")
+        if effective == "both":
+            text += " (manager first; supervisor fallback after {}s)".format(
+                work.get("fallback_after") or 300)
+        return emit(args, {"team": team_name, "assigner": effective,
+                           "fallback_after": work.get("fallback_after"), "changed": True}, text)
+    if native_flag is not None:
+        if native_flag and WS.get_mode(team) != WS.MODE_BEADS_TIER4_PARALLEL:
+            raise UsageError("--beads-native requires work_backend beads:tier4:parallel")
+        if not author.is_member and not _can_manage(author, None, doc):
+            _require_manage(layout, team_name, author, None, doc, "beads_native")
+        from herdr_team import store as _native_store
+        with _native_store.team_lock(team):
+            fresh = _native_store.read_json(team.team_json, default=None)
+            if not isinstance(fresh, dict) or not fresh:
+                raise HerdrTeamError("team_not_found", "team {!r} not found".format(team_name), EXIT_REFUSED)
+            config = fresh.get("config") if isinstance(fresh.get("config"), dict) else {}
+            config["beads_native"] = bool(native_flag)
+            fresh["config"] = config
+            fresh["revision"] = int(fresh.get("revision", 0) or 0) + 1
+            _native_store.write_json(team.team_json, fresh)
+        audit(layout, team_name, "beads_native_set", author, {"enabled": bool(native_flag)})
+        return emit(args, {"team": team_name, "beads_native": bool(native_flag),
+                           "work_backend": WS.get_mode(team), "changed": True},
+                    "beads-native {} for {}".format("enabled" if native_flag else "disabled", team_name))
+    if not getattr(args, "mode", None):
+        mode = WS.get_mode(team)
+        if WS.is_beads_mode(mode):
+            # Probe the real backend, not whichever store `get_store` happened
+            # to return: the cache fallback must never read as "beads available".
+            probe = WS.BeadsWorkStore(tier=WS.beads_tier(mode))
+            beads_ok = probe.available(team)
+        else:
+            beads_ok = False
+        store = WS.get_store(team)
+        fallback = WS.is_beads_mode(mode) and isinstance(store, WS.JsonWorkStore)
+        avail = " (beads available)" if beads_ok else (" (beads UNAVAILABLE - using json fallback)" if WS.is_beads_mode(mode) else "")
+        text = "work backend for {}: {}{}".format(team_name, mode, avail)
+        if fallback:
+            text += "  [store fell back to json]"
+        config = doc.get("config") if isinstance(doc.get("config"), dict) else {}
+        work = config.get("work") if isinstance(config.get("work"), dict) else {}
+        assigner = work.get("assigner") if work.get("assigner") in ("manager", "supervisor", "both") else "manager"
+        payload = {"team": team_name, "work_backend": mode, "beads_native": WS.native_enabled(team),
+                   "assigner": assigner}
+        if assigner == "both":
+            payload["fallback_after"] = work.get("fallback_after") or 300
+            text += "  [assigner: manager first, supervisor fallback after {}s]".format(payload["fallback_after"])
+        elif assigner == "supervisor":
+            text += "  [assigner: supervisor]"
+        return emit(args, payload, text)
+    mode = args.mode.strip().lower()
+    if mode not in WS.VALID_MODES:
+        raise UsageError("invalid backend mode {!r}; valid: {}".format(mode, ", ".join(sorted(WS.VALID_MODES))))
+    if not author.is_member and not _can_manage(author, None, doc):
+        _require_manage(layout, team_name, author, None, doc, "backend")
+    from herdr_team import store as _store
+    with _store.team_lock(team):
+        fresh = _store.read_json(team.team_json, default=None)
+        if not isinstance(fresh, dict) or not fresh:
+            raise HerdrTeamError("team_not_found", "team {!r} not found".format(team_name), EXIT_REFUSED)
+        config = fresh.get("config") if isinstance(fresh.get("config"), dict) else {}
+        if not isinstance(config, dict):
+            config = {}
+        if not isinstance(config.get("work"), dict):
+            config["work"] = {}
+        config["work_backend"] = mode
+        fresh["config"] = config
+        fresh["revision"] = int(fresh.get("revision", 0) or 0) + 1
+        _store.write_json(team.team_json, fresh)
+    audit(layout, team_name, "work_backend_set", author, {"mode": mode})
+    return emit(args, {"team": team_name, "work_backend": mode, "changed": True,
+                       "beads_native": WS.native_enabled(team)},
+                "work backend for {} set to {}".format(team_name, mode))
+
+
+def _verify(args: argparse.Namespace) -> int:
+    """Verify beads vs JSON consistency (Tier 4 Parallel Mode only)."""
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=False)
+    from herdr_team import work_store as WS
+
+    mode = WS.get_mode(team)
+
+    # If --status, just show existing state
+    if getattr(args, "status", False):
+        store = WS.get_store(team)
+        if isinstance(store, WS.Tier4ParallelWorkStore):
+            state = store.get_verify_state(team)
+            return emit(args, {"team": team_name, "state": state},
+                        "Verification state for {}: divergent={}, critical={}, warning={}".format(
+                            team_name, state.get("divergent", 0), state.get("critical", 0), state.get("warning", 0)))
+        else:
+            return emit(args, {"team": team_name, "error": "Not in beads:tier4:parallel mode"},
+                        "Not in beads:tier4:parallel mode; verification not available")
+
+    # Verify
+    if mode != WS.MODE_BEADS_TIER4_PARALLEL:
+        return emit(args, {"team": team_name, "mode": mode},
+                    "Verification only available in beads:tier4:parallel mode (current: {})".format(mode))
+
+    store = WS.get_store(team)
+    if not isinstance(store, WS.Tier4ParallelWorkStore):
+        # A transient ping failure can produce a fallback store even though the
+        # configured mode is parallel. The mode is authoritative for verify:
+        # use a real parallel store and let it report genuine beads errors.
+        store = WS.Tier4ParallelWorkStore()
+
+    result = store.verify(team, verbose=getattr(args, "verbose", False))
+
+    # Format output
+    details = ""
+    if args.verbose or result["critical"] > 0 or result["divergences"]:
+        details = "\n".join([
+            "  {}: {} vs {} (severity: {})".format(
+                d.get("w_id", "?"),
+                d.get("beads_status", d.get("beads_assignee", "?")),
+                d.get("json_status", d.get("json_assignee", "MISSING")),
+                d.get("severity", "?")
+            )
+            for d in result["divergences"][:20]
+        ])
+        if details:
+            details = "\n" + details
+
+    residue = result.get("residue") or {}
+    residue_note = ""
+    if args.verbose or residue.get("issues"):
+        residue_note = "\n  residue: {} issue(s) — gates={}, tracker={}, unlabelled={}, probes={}".format(
+            residue.get("issues", 0), len(residue.get("open_gates") or []),
+            len(residue.get("stale_tracker_maps") or []),
+            len(residue.get("unlabelled_work_beads") or []),
+            len(residue.get("open_probe_beads") or []))
+
+    text = (
+        "Verification for {}: total={}, divergent={}, critical={}, warning={}".format(
+            team_name, result["total"], result["divergent"], result["critical"], result["warning"]) +
+        details if result["divergences"] else
+        "Verification for {}: total={}, divergent={}, critical={}, warning={} — clean!".format(
+            team_name, result["total"], result["divergent"], result["critical"], result["warning"])
+    ) + residue_note
+
+    return emit(args, {
+        "team": team_name,
+        "total": result["total"],
+        "divergent": result["divergent"],
+        "critical": result["critical"],
+        "warning": result["warning"],
+        # A machine consumer reads --json, not the text line: dropping the
+        # detail unless --verbose made divergent=3 arrive with divergences=[]
+        # (a reporting gap git-plan flagged). Always carry a bounded list and
+        # say when it was cut.
+        "divergences": result["divergences"][:10],
+        "divergences_truncated": len(result["divergences"]) > 10,
+        "residue": residue,
+        "beads_native": result.get("beads_native", False),
+        "cache_fresh": result.get("cache_fresh", True),
+        "stale_items": result.get("stale_items", []),
+        # Spec §6.3 / CC-01: surface the native fault text in work verify output
+        # (leader LEADER-1, 2026-11-25). Without this the CLI showed errors=[]
+        # even when a fault was recorded.
+        "errors": result.get("errors", []),
+    }, text)
+
+
+_merge_slot_handlers = {
+    "status": "show_status",
+    "acquire": "acquire",
+    "release": "release",
+}
+
+
+def _merge_slot(args: argparse.Namespace) -> int:
+    """Tier 4a — Show/acquire/release merge slot."""
+    from herdr_team import work_store as WS
+    from herdr_team import paths as _paths
+    
+    action = getattr(args, "action", None) or "status"
+    
+    # Show status
+    if action == "status" or not action:
+        layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=False)
+        mode = WS.get_mode(team)
+        if mode == WS.MODE_JSON:
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot only available in beads mode (current: json)")
+        store = WS.get_store(team)
+        if not isinstance(store, WS.BeadsWorkStore):
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot not available (not in beads mode)")
+        status = store.merge_slot_status(team)
+        if status.get("initialized") is False:
+            text = "Merge slot: NOT INITIALIZED (create with: bd merge-slot create)"
+        elif status["available"]:
+            text = "Merge slot: AVAILABLE (can acquire)"
+        else:
+            holder = status.get("holder")
+            text = ("Merge slot: HELD by {}".format(holder) if holder
+                    else "Merge slot: HELD (holder unknown)")
+        return emit(args, {"team": team_name, **status}, text)
+    
+    # Acquire
+    if action == "acquire":
+        layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+        holder = args.holder or author.name
+        mode = WS.get_mode(team)
+        if mode == WS.MODE_JSON:
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot only available in beads mode (current: json)")
+        store = WS.get_store(team)
+        if not isinstance(store, WS.BeadsWorkStore):
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot not available (not in beads mode)")
+        result = store.merge_slot_acquire(team, holder, wait=getattr(args, "wait", False))
+        if result["success"]:
+            return emit(args, {"team": team_name, "holder": holder, "success": True},
+                        f"Merge slot acquired by {holder}")
+        else:
+            return emit(args, {"team": team_name, "holder": holder, "success": False, "error": result["error"]},
+                        f"Merge slot acquisition failed: {result['error']}")
+    
+    # Release
+    if action == "release":
+        layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+        holder = args.holder or author.name
+        mode = WS.get_mode(team)
+        if mode == WS.MODE_JSON:
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot only available in beads mode (current: json)")
+        store = WS.get_store(team)
+        if not isinstance(store, WS.BeadsWorkStore):
+            return emit(args, {"team": team_name, "mode": mode},
+                        "Merge-slot not available (not in beads mode)")
+        result = store.merge_slot_release(team, holder)
+        if result["success"]:
+            return emit(args, {"team": team_name, "holder": holder, "success": True},
+                        f"Merge slot released by {holder}")
+        else:
+            return emit(args, {"team": team_name, "holder": holder, "success": False, "error": result["error"]},
+                        f"Merge slot release failed: {result['error']}")
+    
+    # Unknown action
+    return emit(args, {"team": "?", "error": f"Unknown action: {action}"},
+                f"Unknown merge-slot action: {action}")
+
+
+# --------------------------------------------------------------------------
+# Tier 4b — epics and swarms
+
+
+def _epic_progress_for(team: Any, store: Any, epic_id: str) -> Dict[str, Any]:
+    """Epic progress: beads truth when it is available, the local log otherwise."""
+    from herdr_team import work_store as WS
+    if isinstance(store, WS.BeadsWorkStore) and store.available(team):
+        return store.epic_status(team, epic_id)
+    return W.epic_progress(W.load(team), epic_id)
+
+
+def _epic_payload(progress: Dict[str, Any]) -> Dict[str, Any]:
+    """Progress as JSON-safe rows (local children are Items, beads children are dicts)."""
+    out = {k: v for k, v in progress.items() if k != "children"}
+    children = []
+    for child in progress.get("children") or []:
+        children.append(child if isinstance(child, dict) else child.to_json())
+    out["children"] = children
+    return out
+
+
+def _render_epic(epic_id: str, progress: Dict[str, Any], items: Optional[Dict[str, W.Item]] = None) -> str:
+    """One epic as a progress header, its waves, then its children."""
+    head = "{}: {} child(ren): {} done, {} active, {} ready, {} blocked{}".format(
+        epic_id, progress.get("total") or 0, progress.get("done") or 0,
+        progress.get("active") or 0, progress.get("ready") or 0,
+        progress.get("blocked") or 0,
+        "  [COMPLETE]" if progress.get("complete") else "")
+    lines = [head]
+    for wave in progress.get("waves") or []:
+        lines.append("  wave {} ({} item(s), {} active): {}".format(
+            wave.get("wave"), wave.get("total"), wave.get("active"),
+            ", ".join(str(i) for i in (wave.get("ids") or []))))
+    for child in progress.get("children") or []:
+        if isinstance(child, dict):
+            lines.append("  {:<10} {:<12} {:<18} {}{}".format(
+                str(child.get("work_id") or child.get("id") or "-"),
+                str(child.get("status") or "-"),
+                str(child.get("assignee") or "-"),
+                W.clip(child.get("title") or "", 60),
+                "  (ready)" if child.get("ready") else ""))
+        else:
+            lines.append("  " + _line(child, items or {}))
+    if not progress.get("children"):
+        lines.append("  (no children yet; add one with: {} work add \"<title>\" --epic {})".format(CLI, epic_id))
+    return "\n".join(lines)
+
+
+def _epic(args: argparse.Namespace) -> int:
+    """Tier 4b — epic status, epic tree, and close-eligible sweeps."""
+    from herdr_team import work_store as WS
+
+    action = getattr(args, "action", None) or "status"
+    if action not in ("status", "close-eligible"):
+        # ``work epic W-100`` is the short form of ``work epic status W-100``.
+        if not getattr(args, "id", None):
+            args.id = action
+        action = "status"
+
+    if action == "close-eligible":
+        layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+        mode = WS.get_mode(team)
+        if mode == WS.MODE_JSON:
+            return emit(args, {"team": team_name, "mode": mode},
+                        "epic close-eligible only available in beads mode (current: json)")
+        store = WS.get_store(team)
+        if not isinstance(store, WS.BeadsWorkStore):
+            return emit(args, {"team": team_name, "mode": mode},
+                        "epic close-eligible not available (not in beads mode)")
+        result = store.epic_close_eligible(team, dry_run=bool(getattr(args, "dry_run", False)))
+        eligible = result.get("eligible") or []
+        if not eligible:
+            text = "No epic is ready to close: every child must be closed first."
+        else:
+            verb = "would close" if result.get("dry_run") else "closed"
+            text = "{} epic(s) {}: {}".format(
+                len(eligible), verb,
+                ", ".join(str(e.get("work_id") or e.get("bead_id")) for e in eligible))
+        return emit(args, {"team": team_name, **result}, text)
+
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False)
+    mode = WS.get_mode(team)
+    store = WS.get_store(team)
+    epic_id = W.parse_id(args.id) if getattr(args, "id", None) else None
+
+    if epic_id:
+        progress = _epic_progress_for(team, store, epic_id)
+        if progress.get("error"):
+            return emit(args, {"team": team_name, "mode": mode, "epic": epic_id,
+                               **_epic_payload(progress)},
+                        "{}: {}".format(epic_id, progress["error"]))
+        return emit(args, {"team": team_name, "mode": mode, **_epic_payload(progress)},
+                    _render_epic(epic_id, progress))
+
+    # No id: every epic this team knows, from the local log and from beads.
+    items = W.load(team)
+    epic_ids: List[str] = []
+    for item in W.sorted_items(items):
+        if item.epic and item.epic not in epic_ids:
+            epic_ids.append(item.epic)
+    if isinstance(store, WS.BeadsWorkStore) and store.available(team):
+        for row in store.epic_list(team):
+            wid = row.get("work_id") or row.get("bead_id")
+            if wid and wid not in epic_ids:
+                epic_ids.append(str(wid))
+    rows = []
+    for wid in epic_ids:
+        progress = _epic_progress_for(team, store, wid)
+        rows.append({
+            "epic": wid,
+            "total": progress.get("total") or 0,
+            "done": progress.get("done") or 0,
+            "active": progress.get("active") or 0,
+            "ready": progress.get("ready") or 0,
+            "blocked": progress.get("blocked") or 0,
+            "complete": bool(progress.get("complete")),
+        })
+    if not rows:
+        text = "No epics yet. Start one with: {} work add \"<epic title>\" --acceptance \"<evidence>\"".format(CLI)
+    else:
+        text = "\n".join(
+            "{:<8} {:>3} child(ren): {:>3} done, {:>3} active, {:>3} ready, {:>3} blocked{}".format(
+                r["epic"], r["total"], r["done"], r["active"], r["ready"], r["blocked"],
+                "  [COMPLETE]" if r["complete"] else "")
+            for r in rows)
+    return emit(args, {"team": team_name, "mode": mode, "epics": rows}, text)
+
+
+def _render_swarm_status(epic_id: str, data: Any) -> str:
+    if not isinstance(data, dict):
+        return "{}: swarm status: {}".format(epic_id, data)
+    lines = ["{}: swarm status".format(epic_id)]
+    found = False
+    for key in ("completed", "active", "ready", "blocked"):
+        val = data.get(key)
+        if isinstance(val, list):
+            found = True
+            names = ", ".join(str(x.get("id") if isinstance(x, dict) else x) for x in val)
+            lines.append("  {}: {}{}".format(key, len(val), " (" + names + ")" if names else ""))
+    if not found:
+        return "{}: {}".format(epic_id, data)
+    return "\n".join(lines)
+
+
+def _swarm(args: argparse.Namespace) -> int:
+    """Tier 4b — create, inspect and validate a swarm over an epic."""
+    from herdr_team import work_store as WS
+
+    action = getattr(args, "action", None) or "status"
+    if action not in ("create", "status", "validate"):
+        # ``work swarm W-100`` is the short form of ``work swarm status W-100``.
+        if not getattr(args, "id", None):
+            args.id = action
+        action = "status"
+    layout, _api, author, team_name, team, doc = _open_team(
+        args, require_server=False, write=(action == "create"))
+    mode = WS.get_mode(team)
+    if mode == WS.MODE_JSON:
+        return emit(args, {"team": team_name, "mode": mode},
+                    "swarm only available in beads mode (current: json)")
+    store = WS.get_store(team)
+    if not isinstance(store, WS.BeadsWorkStore):
+        return emit(args, {"team": team_name, "mode": mode},
+                    "swarm not available (not in beads mode)")
+    epic_id = W.parse_id(args.id)
+
+    if action == "create":
+        result = store.swarm_create(team, epic_id, coordinator=getattr(args, "coordinator", None))
+        if result.get("success"):
+            return emit(args, {"team": team_name, **result},
+                        "Swarm created for {} (bead {})".format(epic_id, result.get("bead_id")))
+        return emit(args, {"team": team_name, **result},
+                    "Swarm create failed for {}: {}".format(epic_id, result.get("error")))
+
+    if action == "validate":
+        result = store.swarm_validate(team, epic_id, verbose=bool(getattr(args, "verbose", False)))
+        return emit(args, {"team": team_name, **result},
+                    result.get("raw_output") or result.get("error") or "swarm validate produced no output")
+
+    result = store.swarm_status(team, epic_id)
+    if not result.get("available"):
+        return emit(args, {"team": team_name, **result},
+                    "Swarm status unavailable for {}: {}".format(epic_id, result.get("error")))
+    if result.get("parsed") is not None:
+        text = _render_swarm_status(epic_id, result["parsed"])
+    else:
+        text = result.get("raw_output") or "swarm status produced no output"
+    return emit(args, {"team": team_name, **result}, text)
+
+
+def _work_gate(args: argparse.Namespace) -> int:
+    """Tier 4d — add, list, check and resolve async gates."""
+    import herdr_team.tier4 as T4
+
+    action = getattr(args, "action", None) or "list"
+    if action not in ("add", "list", "check", "resolve"):
+        if not getattr(args, "id", None):
+            args.id = action
+        action = "list"
+    layout, _api, author, team_name, team, doc = _open_team(
+        args, require_server=False, write=(action in ("add", "resolve")))
+
+    if action == "check":
+        result = T4.gate_check(team, getattr(args, "gate_type", None))
+        return emit(args, {"team": team_name, **result},
+                    result.get("raw_output") or "no gates to check")
+
+    if action == "add":
+        work_id = W.parse_id(args.id or "")
+        result = T4.gate_add(
+            team, work_id, getattr(args, "gate_type", None) or "approval",
+            condition=getattr(args, "condition", None),
+            reason=getattr(args, "reason", None),
+            timeout=getattr(args, "timeout", None),
+            await_id=getattr(args, "await_id", None),
+        )
+        text = ("Gate added to {}: type={}{}".format(
+            work_id, result.get("native_type"), result.get("raw_output") or "")
+            if result.get("success") else
+            "Gate add failed for {}: {}".format(work_id, result.get("error")))
+        return emit(args, {"team": team_name, **result}, text)
+
+    if action == "resolve":
+        result = T4.gate_resolve(team, str(args.id), getattr(args, "reason", None))
+        text = ("Gate {} resolved".format(args.id) if result.get("success") else
+                "Gate resolve failed: {}".format(result.get("error")))
+        return emit(args, {"team": team_name, **result}, text)
+
+    work_id = W.parse_id(args.id) if getattr(args, "id", None) else None
+    result = T4.gate_list(team, work_id)
+    gates = result.get("gates") or []
+    if not gates:
+        text = "no open gates{}".format(" for {}".format(work_id) if work_id else "")
+    else:
+        lines = []
+        for gate in gates:
+            if isinstance(gate, dict):
+                lines.append("- {}: {} blocks {}{}".format(
+                    str(gate.get("id") or "?"),
+                    str(gate.get("await_type") or gate.get("issue_type") or gate.get("gate_type") or "gate"),
+                    str(T4.gate_blocked_bead(gate) or "?"),
+                    " ({})".format(gate.get("reason")) if gate.get("reason") else ""))
+            else:
+                lines.append("- {}".format(gate))
+        text = "\n".join(lines)
+    return emit(args, {"team": team_name, **result}, text)
+
 
 
 _ACTIONS = {
     "add": _add, "list": _list, "ready": _list, "show": _show, "claim": _claim, "assign": _assign,
     "block": _block, "unblock": _unblock, "done": _done, "review": _review, "rule": _rule,
     "reopen": lambda a: _decide(a, W.OP_REOPEN), "close": lambda a: _decide(a, W.OP_CLOSE), "cancel": lambda a: _decide(a, W.OP_CANCEL),
-    "update": _update, "next": _next,
+    "update": _update, "next": _next, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
+    "epic": _epic, "swarm": _swarm, "gate": _work_gate,
 }
 
 
@@ -1062,6 +2213,164 @@ def _run_work(args: argparse.Namespace) -> int:
     return _ACTIONS[action](args)
 
 
+# --------------------------------------------------------------------------
+# Tier 4 top-level commands: formula (4c), federation (4e), tracker (4f)
+
+
+def _add_formula_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="formula_action", metavar="<action>")
+    for name, help_text in (
+        ("list", "list formulas visible to this team"),
+        ("show", "show a formula definition"),
+        ("compile", "resolve a formula's variables without creating work"),
+    ):
+        p = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        add_global_arguments(p, nested=True)
+        if name in ("show", "compile"):
+            p.add_argument("name")
+        if name == "compile":
+            p.add_argument("--var", action="append", dest="template_vars", metavar="KEY=VALUE",
+                           help="variable value (repeatable)")
+
+
+def _run_formula(args: argparse.Namespace) -> int:
+    import herdr_team.tier4 as T4
+
+    _layout, _api, _author, team_name, team, _doc = _open_team(args, require_server=False)
+    action = getattr(args, "formula_action", None) or "list"
+    if action == "show":
+        found = T4.show_formula(team, args.name)
+        if not found:
+            return emit(args, {"team": team_name, "name": args.name},
+                        "no formula named {}".format(args.name))
+        return emit(args, {"team": team_name, **found},
+                    "{}: {}\n  {}".format(found["name"], found["formula"].get("description", ""),
+                                         found["path"]))
+    if action == "compile":
+        variables = {}
+        for raw in (getattr(args, "template_vars", None) or []):
+            key, sep, value = str(raw).partition("=")
+            if sep:
+                variables[key.strip()] = value.strip()
+        compiled = T4.compile_formula(team, args.name, variables)
+        if not compiled:
+            return emit(args, {"team": team_name, "name": args.name},
+                        "no formula named {}".format(args.name))
+        return emit(args, {"team": team_name, **compiled},
+                    "{}: {} step(s): {}".format(compiled["name"], len(compiled["steps"]),
+                                                ", ".join(s["name"] for s in compiled["steps"])))
+    formulas = T4.list_formulas(team)
+    text = ("\n".join("{:<24} {:<3} step(s)  {}".format(f["name"], f["steps"], f["path"])
+                      for f in formulas) if formulas else "no formulas found")
+    return emit(args, {"team": team_name, "formulas": formulas}, text)
+
+
+def _add_federation_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="federation_action", metavar="<action>")
+    specs = (
+        ("status", "show federation sync status"),
+        ("peers", "list configured federation peers"),
+        ("add", "add a repo or Dolt peer"),
+        ("remove", "remove a peer"),
+        ("sync", "sync with a peer (or all peers)"),
+    )
+    for name, help_text in specs:
+        p = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        add_global_arguments(p, nested=True)
+        if name in ("add", "remove", "sync"):
+            p.add_argument("target", help="repo URL (add) or peer name (remove/sync)")
+        if name == "add":
+            p.add_argument("--user", help="SQL user for the peer")
+            p.add_argument("--password", help="SQL password for the peer")
+
+
+def _run_federation(args: argparse.Namespace) -> int:
+    import herdr_team.tier4 as T4
+
+    _layout, _api, _author, team_name, team, _doc = _open_team(
+        args, require_server=False, write=getattr(args, "federation_action", None) in ("add", "remove", "sync"))
+    action = getattr(args, "federation_action", None) or "status"
+    if action == "add":
+        result = T4.repo_add(team, args.target) if "://" in args.target or "/" in args.target \
+            else T4.federation_add(team, args.target, args.target)
+        return emit(args, {"team": team_name, **result},
+                    ("Peer added: {}".format(result.get("name")) if result.get("success")
+                     else "Peer add failed: {}".format(result.get("error"))))
+    if action == "remove":
+        result = T4.federation_remove(team, args.target)
+        return emit(args, {"team": team_name, **result},
+                    ("Peer removed: {}".format(args.target) if result.get("success")
+                     else "Peer remove failed: {}".format(result.get("error"))))
+    if action == "sync":
+        result = T4.federation_sync(team, args.target)
+        return emit(args, {"team": team_name, **result},
+                    result.get("raw_output") or ("Federation synced" if result.get("success")
+                                                 else "Federation sync failed: {}".format(result.get("error"))))
+    if action == "peers":
+        peers = T4.federation_peers(team)
+        text = ("\n".join(str(p.get("name") or p.get("raw") or p) for p in peers)
+                if peers else "no federation peers configured")
+        return emit(args, {"team": team_name, "peers": peers}, text)
+    result = T4.federation_status(team)
+    text = result.get("raw_output") or ("federation status unavailable: {}".format(result.get("error"))
+                                        if result.get("error") else "federation status: ok")
+    return emit(args, {"team": team_name, **result}, text)
+
+
+def _add_tracker_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="tracker_action", metavar="<action>")
+    for name, help_text in (
+        ("status", "show tracker sync state"),
+        ("sync", "sync a provider: github, jira or linear"),
+        ("map", "map a work item to an external issue URL"),
+    ):
+        p = sub.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        add_global_arguments(p, nested=True)
+        if name == "sync":
+            p.add_argument("provider")
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--pull-only", action="store_true")
+            p.add_argument("--push-only", action="store_true")
+        if name == "map":
+            p.add_argument("work_id", metavar="W-N")
+            p.add_argument("issue_url")
+            p.add_argument("--provider", help="github, jira, linear or custom")
+
+
+def _run_tracker(args: argparse.Namespace) -> int:
+    import herdr_team.tier4 as T4
+
+    _layout, _api, _author, team_name, team, _doc = _open_team(
+        args, require_server=False,
+        write=getattr(args, "tracker_action", None) in ("sync", "map"))
+    action = getattr(args, "tracker_action", None) or "status"
+    if action == "map":
+        result = T4.tracker_map(team, W.parse_id(args.work_id), args.issue_url,
+                                getattr(args, "provider", None))
+        return emit(args, {"team": team_name, **result},
+                    ("Mapped {} to {}".format(result.get("work_id"), result.get("url"))
+                     if result.get("success") else "Mapping failed"))
+    if action == "sync":
+        result = T4.tracker_sync(
+            team, args.provider, dry_run=bool(getattr(args, "dry_run", False)),
+            push=not getattr(args, "pull_only", False),
+            pull=not getattr(args, "push_only", False))
+        text = ("{} sync: {} bead(s) created, {} issue(s) created, {} error(s)".format(
+            args.provider, len(result.get("created_beads") or []),
+            len(result.get("created_issues") or []), len(result.get("errors") or []))
+            if result.get("success") else "{} sync failed: {}".format(args.provider, result.get("error")))
+        return emit(args, {"team": team_name, **result}, text)
+    result = T4.tracker_status(team)
+    configured = [k for k, v in (result.get("config") or {}).items() if v]
+    return emit(args, {"team": team_name, **result},
+                "tracker: {} configured provider(s) ({}), {} mapped item(s), {} stale".format(
+                    len(configured), ", ".join(configured) or "none",
+                    result.get("mapped") or 0, result.get("stale_count") or 0))
+
+
 COMMANDS: List[Command] = [
     Command("work", "tracked work items: briefs, owners, dependencies, attempts, reviews", _add_work_arguments, _run_work),
+    Command("formula", "reusable work formulas (Tier 4c)", _add_formula_arguments, _run_formula),
+    Command("federation", "cross-repo federation (Tier 4e)", _add_federation_arguments, _run_federation),
+    Command("tracker", "external tracker sync (Tier 4f)", _add_tracker_arguments, _run_tracker),
 ]

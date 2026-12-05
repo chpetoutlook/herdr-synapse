@@ -13,7 +13,7 @@ import unittest
 
 from herdr_team import cmd_board, hooks, paths, store
 from herdr_team.cli import main as cli_main
-from support import FAKE_MEMBERS, FakeApi, FakeError, TempState, fake_agent, identity_tokens, wait_until
+from support import FAKE_MEMBERS, FakeApi, FakeError, TempState, fake_agent, fake_pane, identity_tokens, wait_until
 
 
 def event_env(ts, event="pane.agent_detected", pane_id="w2:p1", **extra):
@@ -170,13 +170,40 @@ class ReconcileDetectedTests(unittest.TestCase):
         self.assertEqual(out["changes"], [])
         self.assertEqual(store.read_json(self.ts.team.team_json)["revision"], revision)
 
-    def test_lost_name_is_reapplied(self):
+    def test_a_lost_name_is_not_pushed_back_onto_the_agent(self):
+        """SYNAPSE-ISSUE-20261204-04: the operator's name is never overwritten by the roster's."""
+        self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", None)})
+        code, out = run_event(self.ts, self.api)
+        self.assertEqual(self.calls("agent.rename"), [])
+        self.assertEqual(member(self.ts, "alpha-reviewer")["status"], "active")
+
+    def test_an_unnamed_agent_adopts_the_name_the_operator_reads(self):
+        self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", None)})
+        self.api.set_response("pane.get", lambda params: {"type": "pane_info", "pane": fake_pane("w2:p1", "term_r1", "codex", None, terminal_title_stripped="Git-Plan")})
+        code, out = run_event(self.ts, self.api)
+        self.assertEqual(self.calls("agent.rename"), [])
+        m = member(self.ts, "git-plan")
+        self.assertEqual(m["previous_names"][0]["name"], "alpha-reviewer")
+
+    def test_an_illegal_pane_title_adopts_nothing(self):
+        self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", None)})
+        self.api.set_response("pane.get", lambda params: {"type": "pane_info", "pane": fake_pane("w2:p1", "term_r1", "codex", None, terminal_title_stripped="Claude Code - my project")})
+        code, out = run_event(self.ts, self.api)
+        self.assertEqual(self.calls("agent.rename"), [])
+        self.assertEqual(member(self.ts, "alpha-reviewer")["status"], "active")
+
+    def test_an_explicit_opt_in_still_names_a_first_time_agent(self):
+        doc = store.read_json(self.ts.team.team_json)
+        doc.setdefault("config", {})["agent_names"] = True
+        store.write_json(self.ts.team.team_json, doc)
         self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", None)})
         code, out = run_event(self.ts, self.api)
         self.assertEqual(self.calls("agent.rename"), [{"target": "w2:p1", "name": "alpha-reviewer"}])
-        self.assertEqual(member(self.ts, "alpha-reviewer")["status"], "active")
 
     def test_name_taken_marks_conflict(self):
+        doc = store.read_json(self.ts.team.team_json)
+        doc.setdefault("config", {})["agent_names"] = True
+        store.write_json(self.ts.team.team_json, doc)
         self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", None)})
         self.api.set_error("agent.rename", "agent_name_taken", "name alpha-reviewer is taken")
         code, out = run_event(self.ts, self.api)
@@ -198,7 +225,8 @@ class ReconcileDetectedTests(unittest.TestCase):
         code, out = run_event(self.ts, self.api)
         m = member(self.ts, "alpha-reviewer")
         self.assertEqual((m["terminal_id"], m["status"], m["generation"]), ("term_new", "active", 2))
-        self.assertEqual(self.calls("agent.rename"), [{"target": "w2:p1", "name": "alpha-reviewer"}])
+        # The pane reports no agent name; the roster's name is never written back.
+        self.assertEqual(self.calls("agent.rename"), [])
         self.assertTrue(self.ts.session.pane_record("term_new").is_file())
 
     def test_different_kind_on_the_terminal_is_kind_changed(self):

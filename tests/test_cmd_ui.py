@@ -102,6 +102,52 @@ class OpenPaneResultShapeTests(unittest.TestCase):
         self.assertEqual((seen[2]["placement"], seen[2]["target_pane_id"]), ("split", "w1:p2"))
 
 
+class LabelConsolePaneTests(unittest.TestCase):
+    """``label_console_pane`` writes a pane label, so ``config.pane_labels`` governs it.
+
+    It was the one label writer that never consulted the switch (live
+    2026-12-04), which is why an operator who turned labels off could still see a
+    console pane renamed on open.
+    """
+
+    def test_a_wanted_label_is_written(self):
+        api = FakeApi()
+        cmd_ui.label_console_pane(api, "w1:p9", "alpha")
+        self.assertEqual([p for m, p in api.calls if m == "pane.rename"],
+                         [{"pane_id": "w1:p9", "label": "Team console: alpha"}])
+
+    def test_the_opt_out_sends_nothing(self):
+        api = FakeApi()
+        cmd_ui.label_console_pane(api, "w1:p9", "alpha", when=False)
+        self.assertEqual([p for m, p in api.calls if m == "pane.rename"], [])
+
+    def test_a_missing_team_or_pane_sends_nothing(self):
+        api = FakeApi()
+        cmd_ui.label_console_pane(api, None, "alpha")
+        cmd_ui.label_console_pane(api, "w1:p9", None)
+        self.assertEqual([p for m, p in api.calls if m == "pane.rename"], [])
+
+    def test_the_team_setting_is_read_from_the_roster(self):
+        """``_team_pane_labels`` is the bridge from the team document to the switch."""
+        from herdr_team import roster
+
+        with TempState() as ts:
+            for value, expected in ((None, True), (False, False), (True, True)):
+                def mutate(d, value=value):
+                    if value is None:
+                        d.config.pop("pane_labels", None)
+                    else:
+                        d.config["pane_labels"] = value
+
+                roster.update_team(ts.team, mutate)
+                self.assertEqual(cmd_ui._team_pane_labels(ts.session, "alpha"), expected, value)
+
+    def test_an_unknown_team_reads_as_on(self):
+        with TempState() as ts:
+            self.assertTrue(cmd_ui._team_pane_labels(ts.session, "nope"))
+            self.assertFalse(cmd_ui._team_pane_labels(ts.session, None))
+
+
 class UiCommandTests(unittest.TestCase):
     def test_ui_console_json_carries_the_nested_pane_id(self):
         with TempState() as ts:

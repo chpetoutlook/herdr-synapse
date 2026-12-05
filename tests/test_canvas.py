@@ -1118,7 +1118,9 @@ class SketchHelper(CanvasRig):
 
     def test_sketch_is_standalone(self):
         source = Path(S.__file__).read_text()
-        self.assertNotIn("herdr_team", source.split('"""', 2)[2], "sketch.py imports nothing from herdr_team")
+        body = source.split('"""', 2)[2]
+        self.assertNotRegex(body, r"(?m)^\s*(?:from|import)\s+herdr_team",
+                            "sketch.py imports nothing from herdr_team")
 
 
 if __name__ == "__main__":

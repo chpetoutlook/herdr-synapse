@@ -116,6 +116,63 @@ class CommandTests(unittest.TestCase):
         self.assertIn("board_purged", [e["event"] for e in read_audit(self.ts.layout, "alpha")])
 
 
+class ManagerAuthorityTests(unittest.TestCase):
+    """``wipe`` admits the team manager, and only for the archiving form.
+
+    Operator sign-off 2026-12-04 (Open Question 7). The bounded shape matters
+    more than the grant: ``charter.require_human`` is shared with charter /
+    rules / instructions writes, so it is NOT widened -- a manager must not be
+    able to rewrite the rules that govern it.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        post(self.ts, MEMBER, "hello")
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == MEMBER:
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+
+    def wipe(self, *argv, env=None):
+        return json_out(run_cli(["--json", "--team", "alpha", "wipe"] + list(argv),
+                                env if env is not None else env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1"), live_api()))
+
+    def test_the_manager_may_wipe_without_purging(self):
+        code, payload, err = self.wipe("--yes", "--reason", "quarterly cleanup")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((payload["wiped"], payload["records"]), (True, 1))
+        self.assertFalse(payload["purge"])
+        self.assertIsNotNone(payload["archived_to"], "the archive form is reversible")
+        from herdr_team.identity import read_audit
+
+        self.assertIn("manager_action", [e["event"] for e in read_audit(self.ts.layout, "alpha")],
+                      "a manager wipe is distinguishable from the operator's own")
+
+    def test_the_manager_may_not_purge(self):
+        code, _payload, err = self.wipe("--yes", "--purge")
+        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+        self.assertIn("wipe --purge", err["message"])
+        self.assertEqual(len(store.BoardStore(self.ts.team).read()), 1, "nothing was destroyed")
+
+    def test_the_manager_still_may_not_write_the_charter(self):
+        """The gap this deliberately does NOT close: charter writes stay gated."""
+        code, _payload, err = json_out(run_cli(
+            ["--json", "charter", "set", "mine now"],
+            env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1"), live_api()))
+        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+
+    def test_a_non_manager_member_still_cannot_wipe(self):
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == MEMBER:
+                m["manager"] = False
+        store.write_json(self.ts.team.team_json, doc)
+        code, _payload, err = self.wipe("--yes")
+        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+
+
 class DaemonTests(unittest.TestCase):
     def test_the_note_drops_what_pointed_at_the_old_board(self):
         ts = TempState()

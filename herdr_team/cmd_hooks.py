@@ -390,6 +390,9 @@ def _resolve_hook_member(layout: paths.Layout, env: Dict[str, str], pane_id: str
                 "role": member.get("role"),
                 "kind": member.get("kind"),
                 "verified": True,
+                "briefed_at": member.get("briefed_at"),
+                "generation": member.get("generation"),
+                "session": member.get("session"),
             }
     found = _member_from_teams(session, terminal_id, current_pane)
     if found is not None:
@@ -402,6 +405,9 @@ def _resolve_hook_member(layout: paths.Layout, env: Dict[str, str], pane_id: str
             "role": member.get("role"),
             "kind": member.get("kind"),
             "verified": bool(terminal_id) and member.get("terminal_id") == terminal_id,
+            "briefed_at": member.get("briefed_at"),
+            "generation": member.get("generation"),
+            "session": member.get("session"),
         }
     env_team = env.get("HERDR_TEAM")
     env_member = env.get("HERDR_TEAM_MEMBER")
@@ -510,9 +516,11 @@ def record_member_session(team: paths.TeamPaths, name: str, live_session: Dict[s
         member.session = live_session
         if _roster.session_key(previous[0]) is not None:
             member.generation = int(member.generation) + 1
-            member.briefed_at = None
+            # briefed_at is NOT reset - briefing happens only once. The daemon's
+            # explicit briefing job (enqueued below) carries the restart; the
+            # field is returned unchanged so callers see the real state.
             fields["generation"] = member.generation
-            fields["briefed_at"] = None
+            fields["briefed_at"] = member.briefed_at
 
     _roster.update_team(team, mutate)
     if not fields:
@@ -933,7 +941,20 @@ def run_hook_input(args: argparse.Namespace) -> int:
             else:
                 if changed:
                     _hooks_log(layout, "session-start {} {}: {}".format(team_name, name, json.dumps(changed, ensure_ascii=False)))
-        text = brief_context(team, team_name, member)
+        # Only inject the full briefing once; after that, skip it.
+        if member.get("briefed_at"):
+            text = ""
+        else:
+            text = brief_context(team, team_name, member)
+            # Mark as briefed so it doesn't repeat
+            try:
+                def _mark_briefed(d):
+                    for m in _roster.members_of(d):
+                        if m.get("name") == name:
+                            m["briefed_at"] = _roster.now_iso()
+                _roster.update_team(team, _mark_briefed)
+            except Exception:
+                pass
         result["handled"] = True
         result["context"] = text
         _hooks_log(layout, "session-start {} {} source={}".format(team_name, name, payload.get("source")))

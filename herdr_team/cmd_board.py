@@ -90,7 +90,7 @@ SHOW_CAT_CAP_BYTES = 64 * 1024
 ATTACH_CAP_BYTES = 16 * 1024 * 1024
 TAIL_SCAN_BYTES = 64 * 1024
 HEARTBEAT_S = float(getattr(_daemon, "HEARTBEAT_S", 30.0))
-STALE_BEAT_S = HEARTBEAT_S * 2
+STALE_BEAT_S = HEARTBEAT_S * 10  # 300s (5 min) to tolerate slow manager_nudge_tick ticks
 NAME_HISTORY_TTL_S = float(getattr(_roster, "NAME_HISTORY_TTL_S", 600.0))
 TASK_MAX_AGE_S = 30 * 60
 SAFE_BASENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -253,6 +253,16 @@ def find_member(doc: Dict[str, Any], name: str, allow_retired: bool = True) -> O
 
 
 def role_holders(doc: Dict[str, Any], role: str) -> List[Dict[str, Any]]:
+    """Return members holding a specific role.
+
+    Special roles:
+    - "manager": the member with manager=true (boolean field, not role)
+    - "lead": the member with role="lead"
+    """
+    if role == "manager":
+        return [m for m in agent_members(doc) if m.get("manager")]
+    if role == "lead":
+        return [m for m in agent_members(doc) if m.get("role") == "lead"]
     return [m for m in agent_members(doc) if m.get("role") == role]
 
 
@@ -1123,9 +1133,11 @@ def resolve_recipients(doc: Dict[str, Any], to_args: Optional[List[str]], author
         if entry == "all":
             target = ["all"]
         elif entry in (AUTHOR_HUMAN, "operator"):
-            # Auto-forward to superuser: always include superuser agents when human/operator is targeted
-            superuser_agents = _superuser_agents(doc)
-            target = [AUTHOR_HUMAN] + [sa for sa in superuser_agents if sa not in out]
+            # Auto-forward to team lead: forward human/operator targeted posts to the
+            # team lead (role "lead") of the sender's team, so the lead receives and
+            # can act on operator-directed messages.
+            lead_agents = role_holders(doc, "lead")
+            target = [AUTHOR_HUMAN] + [str(la.get("name")) for la in lead_agents if la.get("name") and str(la.get("name")) not in out]
             if author.is_member and kind in ("question", "request", "blocked"):
                 # A member's request for a review or for work is forwarded to the
                 # seats that can give it, so the operator is never the queue.
@@ -2245,8 +2257,73 @@ def _add_wipe_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reason", metavar="TEXT", help="why, for the board note")
 
 
+def _wipe_authority(layout: Any, team_name: str, author: Author, doc: Dict[str, Any], purge: bool, action: str) -> None:
+    """Who may empty a board: the operator's authority, or the team's manager.
+
+    ``charter.require_human`` is deliberately NOT widened here. It also gates
+    charter, rules and instructions writes, which reach an agent that carries
+    authority -- a different risk class from reclaiming disk on a board the
+    manager already owns the growth of. Widening it to admit managers would
+    hand them the ability to rewrite the rules they are governed by, which is
+    the exact drift this gate exists to prevent (2026-12-04, operator sign-off
+    on Open Question 7).
+
+    So the manager is admitted here, at this one verb, and only for the
+    non-destructive form:
+
+    * ``wipe`` (no ``--purge``) moves every post to ``archive/`` and is
+      reversible -- ``board --since 1`` still reads them. The manager may run it.
+    * ``wipe --purge`` deletes the archive and the payloads. Nothing gets it
+      back, so it stays with the operator, a delegate, or a superuser.
+
+    A manager wipe is audited as ``manager_action`` so the trail distinguishes
+    it from the operator's own.
+    """
+    if purge:
+        # Name the purge form in the refusal, so a manager who is allowed to
+        # archive does not read "wipe is human only" and conclude the sweep
+        # tool is broken. The gate itself is unchanged.
+        _charter.require_human(layout, team_name, author, action + " --purge")
+        return
+
+    if author.trusted_human:
+        return
+    if getattr(author, "operator", False):
+        _identity.audit(layout, team_name, "operator_action", author,
+                        {"action": action, "resolved": author.name, "via": author.via})
+        return
+    if getattr(author, "superuser", False):
+        _identity.audit(layout, team_name, "superuser_action", author,
+                        {"action": action, "resolved": author.name, "via": author.via})
+        return
+
+    manager = None
+    for member in agent_members(doc):
+        if member.get("manager"):
+            manager = str(member.get("name"))
+            break
+
+    if manager and author.is_member and author.verified and author.name == manager:
+        _identity.audit(layout, team_name, "manager_action", author,
+                        {"action": action, "resolved": author.name, "via": author.via})
+        return
+
+    _identity.audit(layout, team_name, "author_mismatch", author,
+                    {"action": action, "resolved": author.name, "via": author.via})
+    raise HerdrTeamError(
+        "author_mismatch",
+        "{} is for the operator, a delegate, a superuser or the team manager "
+        "(--purge is operator only)".format(action),
+        EXIT_REFUSED,
+        {"action": action, "author": author.name, "via": author.via, "pane_id": author.pane_id},
+    )
+
+
 def _run_wipe(args: argparse.Namespace) -> int:
-    """Empty a team's board. Human only, asks first, archives unless told to purge.
+    """Empty a team's board. Asks first, archives unless told to purge.
+
+    Authority: the operator's (human, delegate, superuser) for both forms;
+    the team's manager for the archiving form only. See ``_wipe_authority``.
 
     Every post moves to ``archive/`` and the fresh board opens with a
     ``board_cleared`` note, so a member's next read says why the board is
@@ -2254,7 +2331,7 @@ def _run_wipe(args: argparse.Namespace) -> int:
     the payloads as well; that is the one thing here nobody can get back.
     """
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
-    _charter.require_human(layout, team_name, author, "wipe")
+    _wipe_authority(layout, team_name, author, doc, bool(args.purge), "wipe")
     check_write_session(args, layout, team_name)
     if not args.yes and not _confirm_wipe(args, team_name, bool(args.purge)):
         return emit(args, {"team": team_name, "wiped": False}, "not wiped")
@@ -2412,7 +2489,7 @@ COMMANDS: List[Command] = [
     Command("task", "set your current task headline", _text_only, _run_task),
     Command("export", "save the whole board to a file (md, json, jsonl, text)", _add_export_arguments, _run_export),
     Command("ack", "acknowledge the briefing and charter, move your cursor past what you have read", _no_arguments, _run_ack),
-    Command("wipe", "empty the board: every post moves to the archive (--purge deletes it all); operator only, asks first", _add_wipe_arguments, _run_wipe),
+    Command("wipe", "empty the board: every post moves to the archive (--purge deletes it all, operator only); operator or team manager, asks first", _add_wipe_arguments, _run_wipe),
     Command("compact", "ask the notifier to compact a member's context (operator, or --self)", _add_control_arguments, _run_compact),
     Command("clear", "ask the notifier to clear a member's context (operator only)", _add_control_arguments, _run_clear),
     Command("say", "type one line into a member, or every member with --force (human only, from the team console)", _add_say_arguments, _run_say),

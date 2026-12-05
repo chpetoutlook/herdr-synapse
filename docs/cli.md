@@ -955,6 +955,29 @@ prompt-submit context.
 Set `config.artifacts = {"watch": false}` in `team.json` to turn the watcher
 off for one team.
 
+### Names belong to the operator
+
+Two per-team switches govern whether Synapse may write a name at all. Both are
+in `team.json` under `config`.
+
+| Setting | Default | Off means |
+| --- | --- | --- |
+| `config.pane_labels` | `true` | no `pane.rename` for this team — panes keep the operator's labels |
+| `config.agent_names` | `false` | no `agent.rename` from any reconcile or hook path |
+
+`agent_names` is off by default because Herdr drops `agent.name` to `null` for
+every agent on restart, so "the pane has no name" is normal and never evidence
+that the roster is right. The roster **adopts** the name the operator is
+reading (`agent.name`, then `terminal_title_stripped`, then the pane `label`,
+then `terminal_title`), and adopts nothing when the value is not a legal member
+name or another live member already holds it. The reconcile loop therefore never
+overwrites an operator's name; see
+`issues/agent-rename/README.md` (SYNAPSE-ISSUE-20261204-04).
+
+Only three explicit operator commands may still name an agent: `join` of a
+freshly spawned unnamed agent, `rename`, and `bind` of an agent that has never
+carried a name.
+
 ## 6. Self and roster views
 
 ### `orient [--member <name>]`

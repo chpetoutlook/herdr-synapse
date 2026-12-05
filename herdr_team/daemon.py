@@ -63,6 +63,7 @@ from herdr_team import operator as _operator
 from herdr_team import usage as _usage
 from herdr_team import workdir as _workdir
 from herdr_team.api import HerdrApi, IDENTITY_ENV_VARS, PROMPT_TIMEOUT_S, read_text, scrub_env
+from herdr_team import api as _api
 from herdr_team.errors import EXIT_DAEMON_DOWN, EXIT_OK, EXIT_REFUSED, EXIT_UNREACHABLE, HerdrTeamError, LockTimeout
 from herdr_team.ledger import (
     RESULT_DRY,
@@ -102,7 +103,7 @@ LEADER_PENDING_INTERVAL_TICKS = 180
 #: open asks. A sweep is a look at the whole board, not a per-minute event.
 MANAGER_SWEEP_INTERVAL_TICKS = 300
 #: How often the seats that are sitting idle are told to drive their own work.
-IDLE_AGENT_INTERVAL_TICKS = 300
+IDLE_AGENT_INTERVAL_TICKS = 60
 #: How long an idle seat's request to the manager counts as "already asked".
 #: Long enough that the manager has had a real chance to answer, short enough
 #: that a seat whose request was ignored gets asked again.
@@ -116,6 +117,10 @@ IDLE_NUDGE_AFTER_S = 300.0
 #: nothing still gets asked again.
 #: Reduced from 900s (15 min) to 120s (2 min) to ensure urgent items get re-nudged promptly.
 MANAGER_NUDGE_REWAKE_S = 120.0
+#: How long an item awaiting review (in_progress/assigned with review_by) stays quiet before
+#: triggering an adversarial collaborative dialogue to unblock it. Uses the same threshold as
+#: QUIET_AFTER_S (5 minutes) from work.py.
+ADVERSARIAL_DIALOGUE_AFTER_S = 300.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 RECONNECT_GIVE_UP_S = 60.0
 #: ``plugin.list`` poll interval. PK-08 needs a disabled plugin to clear its tokens and view and
@@ -125,6 +130,10 @@ REGISTRY_POLL_S = 10.0
 #: private TUI client socket. ``HERDR_SOCKET_PATH`` is pinned instead, so nothing else selects a server.
 DAEMON_DROPPED_ENV_VARS = tuple(IDENTITY_ENV_VARS) + ("HERDR_SESSION", "HERDR_CLIENT_SOCKET_PATH")
 GRACE_WINDOW_S = 30.0
+#: How long ``_apply_name`` waits before re-sending the same name to the same pane. A pane Herdr
+#: lists with no name is re-applied on every tick until the rename lands; this bounds how often the
+#: agent visibly renames itself in its own harness (live 2026-12-04: "still getting these renames").
+NAME_REAPPLY_COOLDOWN_S = 300.0
 #: After a (re)connect the daemon re-runs ``cmd_ui.reconcile_console`` this many seconds later, and again while a
 #: labelled ``Team console`` pane stays unresolved (foreground unknown or a launch in its grace), bounded (RT-05).
 CONSOLE_RECONCILE_DELAY_S = 3.0
@@ -149,6 +158,27 @@ CONTEXT_POLL_S = 15.0
 #: an ordinary answer here, not an error: back off and try again.
 ASK_POLL_S = 5.0
 ASK_POPUP_RETRY_S = 30.0
+#: How long a question from the team lead to the operator may go unanswered
+#: before the daemon escalates via direct prompt. The lead is the one who
+#: routes work and needs decisions to unblock the team; 10 min default.
+LEAD_QUESTION_ESCALATE_S = 600.0
+#: How often to look for a lead question that has aged past the threshold.
+#: The scan reads up to ``LEAD_ESCALATE_LOOKBACK`` board records per team, so
+#: it must not ride the ~2 s tick: every tick meant 2000 records x 4 teams
+#: several times a second and 8 CPU-hours in one day (live 2026-12-05). The
+#: threshold is 10 min, so a 30 s look still escalates within half a minute of
+#: becoming due.
+LEAD_ESCALATE_POLL_S = 30.0
+#: Board lookback for that scan. Sized to catch a question older than the
+#: standard asks window (400) but bounded, because the whole window is read
+#: and re-walked on every poll.
+LEAD_ESCALATE_LOOKBACK = 2000
+#: How long before the SAME unanswered question is escalated again. The scan
+#: re-walks the window every poll, so without this an operator who did not
+#: answer got the same toast every 30 s (120 times an hour) for as long as the
+#: question stayed open. One toast per half hour is enough to be noticed
+#: without becoming noise; a new question still escalates on the next poll.
+LEAD_ESCALATE_REPEAT_S = 1800.0
 #: The ``team_context`` sidebar token fades if the notifier stops reading, the
 #: same health signal ``team_task`` uses.
 CONTEXT_TTL_MS = 120000
@@ -239,6 +269,8 @@ SYSTEM_EVENT_DELIVERY: Dict[str, Dict[str, Any]] = {
     "work_changes": {"wake": "named"},  # a reviewer asked for changes: the owner must act
     "work_blocked": {"wake": "named"},  # an item is blocked: the owner must unblock or get a ruling
     "work_quiet": {"wake": "named"},  # an item has been quiet >5 min: the owner must post progress
+    "work_awaiting_review_stalled": {"wake": "named"},  # an awaiting-review item stalled >5 min: trigger adversarial dialogue
+    "work_decide": {"wake": "named"},  # a blocked item is the manager's/lead's to rule, reassign or cancel: never the operator's
     "manager_nudge": {"wake": "named"},  # the manager's queue needs judgement: only the manager can assign
     "leader_pending": {"wake": "named"},  # the lead's pending list: items that cannot move on their own
     "manager_sweep": {"wake": "named"},  # the manager's look at the whole team
@@ -1165,6 +1197,49 @@ def _artifacts_watch_enabled(doc: Dict[str, Any]) -> bool:
     return artifacts.get("watch") is not False
 
 
+DEFAULT_WORK_FALLBACK_AFTER_S = 300
+MIN_WORK_FALLBACK_AFTER_S = 1
+MAX_WORK_FALLBACK_AFTER_S = 3600
+
+
+def _work_config(team: Any) -> Dict[str, Any]:
+    doc = getattr(team, "roster", None)
+    if not isinstance(doc, dict):
+        return {}
+    config = doc.get("config") if isinstance(doc.get("config"), dict) else None
+    work = config.get("work") if isinstance(config, dict) else None
+    return work if isinstance(work, dict) else {}
+
+
+def _work_assigner(team: Any) -> str:
+    """``config.work.assigner``: ``"manager"`` (default), ``"supervisor"`` or ``"both"``.
+
+    Ownership rule 7 of the supervisor design: with ``"supervisor"`` the daemon
+    stops telling the manager about ready-but-unassigned items; the supervisor's
+    ``work assign`` replaces it. ``"both"`` keeps the manager's nudge (the
+    manager assigns first) and lets the supervisor step in only as a fallback
+    after ``config.work.fallback_after`` seconds -- see
+    ``_nudge_manager_for_team`` and ``_work_fallback_after``. Unset, empty or
+    unknown values keep today's behaviour (the manager).
+    """
+    value = _work_config(team).get("assigner")
+    return value if value in ("manager", "supervisor", "both") else "manager"
+
+
+def _work_fallback_after(team: Any) -> int:
+    """``config.work.fallback_after`` seconds the manager gets under ``"both"``.
+
+    Clamped to a sane window so a typo cannot hand out work instantly or wait
+    for a day. Only meaningful when ``_work_assigner`` returns ``"both"``.
+    """
+    value = _work_config(team).get("fallback_after")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_WORK_FALLBACK_AFTER_S
+    return max(MIN_WORK_FALLBACK_AFTER_S, min(MAX_WORK_FALLBACK_AFTER_S, seconds))
+
+
 def _load_roster_doc(team: TeamPaths) -> Optional[Dict[str, Any]]:
     doc = store.read_json(team.team_json, default=None)
     if not isinstance(doc, dict) or not isinstance(doc.get("members"), list):
@@ -1606,6 +1681,15 @@ class MemberRuntime:
     #: different session is a different history, so it is a new baseline rather
     #: than a fall in the old one.
     context_session: Optional[Any] = None
+    #: ``(pane_id, label)`` last written by ``_apply_label``. A reconcile that
+    #: converges over several ticks re-reaches that call with an unchanged
+    #: label; comparing here is what keeps the operator's title bar still.
+    label_applied: Optional[Tuple[str, str]] = None
+    #: ``(pane_id, name, monotonic_seconds)`` of the last ``agent.rename``
+    #: re-application. A pane Herdr reports with no name reaches ``_apply_name``
+    #: on every tick until the rename lands; without this the daemon renames the
+    #: same agent every few seconds, which is visible in the harness itself.
+    name_applied: Optional[Tuple[str, str, float]] = None
 
 
 @dataclass
@@ -1647,6 +1731,12 @@ class TeamState:
     watermark: int = 0
     pending: Dict[str, Pending] = field(default_factory=dict)
     runtime: Dict[str, MemberRuntime] = field(default_factory=dict)
+    #: Last duplicate-name set announced (``_note_duplicate_names``), so a roster
+    #: that needs a human is said once per set instead of once per reconcile.
+    duplicate_names: Optional[str] = None
+    #: Last live rename refused because another member holds the name
+    #: (``_refuse_adopted_name``); ``"<old>->"<new>"``, said once per pair.
+    rename_refused: Optional[str] = None
     human_queue: List[Dict[str, Any]] = field(default_factory=list)
     retracted: Set[int] = field(default_factory=set)
     open_intents: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -1693,6 +1783,11 @@ class TeamState:
     foreign_announced: Set[str] = field(default_factory=set)
     #: The last reason the canvas mirror was not written, so a permanent one is said once and not every tick.
     canvas_mirror_announced: Optional[str] = None
+    #: The ``reason`` the last skipped canvas snapshot logged (``snapshot_canvas``).
+    #: The snapshot is retried every ``CANVAS_SNAPSHOT_MIN_INTERVAL_S`` and the
+    #: reason is steady while nothing is drawn on, so an unguarded line is 4
+    #: teams x 6/min = ~34,000 lines a day of one sentence (live 2026-12-05).
+    canvas_skip_logged: Optional[str] = None
     #: The ``board.md`` refusal last announced (a file without the marker at the view's name), so it is said once.
     board_view_announced: Optional[str] = None
     #: Member documents for names this team does not use, already reported once each.
@@ -1751,6 +1846,24 @@ class TeamState:
     def rt(self, name: str) -> MemberRuntime:
         return self.runtime.setdefault(name, MemberRuntime())
 
+    @property
+    def pane_labels(self) -> bool:
+        """May this team's panes carry a Synapse label? ``config.pane_labels``, on unless false."""
+        config = self.roster.get("config")
+        if isinstance(config, dict) and config.get("pane_labels") is False:
+            return False
+        return True
+
+    @property
+    def agent_names(self) -> bool:
+        """May the reconcile rewrite an agent's own name? ``config.agent_names``, off unless true.
+
+        Off is the default and the safe answer: the agent's name is the
+        operator's, and the reconcile only adopts it. See ``Team.agent_names``.
+        """
+        config = self.roster.get("config")
+        return bool(isinstance(config, dict) and config.get("agent_names") is True)
+
 
 @dataclass
 class Notification:
@@ -1795,6 +1908,16 @@ class Daemon:
         self.ticks_since_manager_assign = 0
         self.leader_pending_interval_ticks = LEADER_PENDING_INTERVAL_TICKS
         self.ticks_since_leader_pending = 0
+        #: When the lead-question escalation scan last ran. It reads a large
+        #: board window per team, so it runs on its own slow cadence rather
+        #: than with every tick (``LEAD_ESCALATE_POLL_S``).
+        self.lead_escalate_ms: Optional[float] = None
+        #: Team name -> {question seq: daemon-clock milliseconds of the last
+        #: toast}. Monotonic, like every other interval in the loop: a wall
+        #: clock jump must not replay (or mute) an escalation. Keeps the scan
+        #: from re-toasting the same unanswered question on every walk
+        #: (``LEAD_ESCALATE_REPEAT_S``); pruned to the questions still open.
+        self.lead_escalated: Dict[str, Dict[int, float]] = {}
         self.manager_sweep_interval_ticks = MANAGER_SWEEP_INTERVAL_TICKS
         self.ticks_since_manager_sweep = 0
         self.idle_agent_interval_ticks = IDLE_AGENT_INTERVAL_TICKS
@@ -1807,6 +1930,9 @@ class Daemon:
         #: Per-team fingerprint of the queue the last manager nudge reported, so a steady
         #: queue does not append a board record every minute.
         self.manager_nudge_state: Dict[str, Dict[str, Any]] = {}
+        #: Last direct-nudge send per ``team|target|event`` (wall seconds), so the direct voice
+        #: repeats at most once per ``MANAGER_NUDGE_REWAKE_S`` for the same owner and event.
+        self.direct_nudge_state: Dict[str, float] = {}
         #: Track when each agent became idle: {team_name: {agent_name: timestamp_ms}}
         #: Used to enforce IDLE_NUDGE_AFTER_S before nudging truly idle agents.
         self.idle_since: Dict[str, Dict[str, float]] = {}
@@ -2354,7 +2480,7 @@ class Daemon:
         from herdr_team import work as _work
 
         manager = team.manager_name()
-        items = _work.load(team.paths)
+        items = self._load_work(team)
         if not items:
             return
         to_claim: Dict[str, List[Any]] = {}
@@ -2381,7 +2507,7 @@ class Daemon:
                             to_review.setdefault(holder, []).append(item)
                         continue
                     to_review.setdefault(name, []).append(item)
-        now = self.now_ms()
+        now = time.time()
         if owners:
             # An owner told to claim and did not is woken first: the manager cannot adjudicate
             # a claim it has not been told about.
@@ -2422,10 +2548,12 @@ class Daemon:
                         "Act on the feedback and settle with `herdr-synapse --team {} work done <W-ID>`. "
                         "If you cannot, block it with the reason. If all else fails, get the lead to reassign."
                         .format(len(ids), ", ".join(ids), team.name))
-                self._emit_manager_nudge(team, owner, "work_changes", text,
-                                         {"work": {"ids": ids, "op": "changes"}}, now)
-                # Send direct message via herdr agent prompt and confirm receipt
-                self._send_direct_nudge(team, owner, ids, "work_changes", "Act on the feedback and settle with `work done`. If you cannot, block it. If all else fails, get the lead to reassign.")
+                nudge_seq = self._emit_manager_nudge(team, owner, "work_changes", text,
+                                               {"work": {"ids": ids, "op": "changes"}}, now)
+                # The direct voice speaks only when no fresh board record went out this tick:
+                # a fresh record becomes a gated pending nudge on the next tail tick.
+                if nudge_seq is None:
+                    self._send_direct_nudge(team, owner, ids, "work_changes", "Act on the feedback and settle with `work done`. If you cannot, block it. If all else fails, get the lead to reassign.")
 
             # Direct nudges for BLOCKED: the owner needs to unblock or get a ruling
             to_unblock: Dict[str, List[Any]] = {}
@@ -2441,9 +2569,35 @@ class Daemon:
                         "Clear the block with `herdr-synapse --team {} work unblock {}`, "
                         "or get a ruling FROM THE LEAD. If all else fails, get the lead to reassign."
                         .format(len(ids), ", ".join(ids), team.name, example))
-                self._emit_manager_nudge(team, owner, "work_blocked", text,
-                                         {"work": {"ids": ids, "op": "unblock"}}, now)
-                self._send_direct_nudge(team, owner, ids, "work_blocked", "Clear the block with `work unblock`, or get a ruling FROM THE LEAD. If all else fails, get the lead to reassign.")
+                nudge_seq = self._emit_manager_nudge(team, owner, "work_blocked", text,
+                                               {"work": {"ids": ids, "op": "unblock"}}, now)
+                if nudge_seq is None:
+                    self._send_direct_nudge(team, owner, ids, "work_blocked", "Clear the block with `work unblock`, or get a ruling FROM THE LEAD. If all else fails, get the lead to reassign.")
+
+            # A block is a decision, not a waiting room. The owner can clear a
+            # block it controls, but a reason outside its authority -- an
+            # external gate, a missing input, "the operator has not answered" --
+            # is the manager's to rule on. Without this lane the item only told
+            # its owner to wait, and the owner told the human (W-423 "blocked on
+            # external T024 gate", 2026-12-05). The lead takes it when the
+            # manager owns the item, because a seat never rules its own work.
+            to_decide: Dict[str, List[Any]] = {}
+            for item in _work.sorted_items(items):
+                if item.status != _work.STATUS_BLOCKED:
+                    continue
+                holder = manager if (manager and manager != item.owner) else self._leader_name(team)
+                if holder and holder != item.owner:
+                    to_decide.setdefault(str(holder), []).append(item)
+            for holder, pending in sorted(to_decide.items()):
+                ids = [i.id for i in pending]
+                example = ids[0]
+                text = ("MANAGER NUDGE: {} item(s) are blocked on a decision that is not the owner's to make: {}. "
+                        "Rule, reassign or cancel each one with `herdr-synapse --team {} work rule {} ...`, "
+                        "`herdr-synapse --team {} work assign {} <member>`, or `herdr-synapse --team {} work cancel {} \"why\"`. "
+                        "Nothing here waits on the operator. The reason is in `herdr-synapse --team {} work show {}`."
+                        .format(len(ids), ", ".join(ids), team.name, example, team.name, example, team.name, example, team.name, example))
+                self._emit_manager_nudge(team, holder, "work_decide", text,
+                                         {"work": {"ids": ids, "op": "decide"}}, now)
 
             # Direct nudges for quiet IN_PROGRESS: owner has been quiet > 5 min
             to_quiet: Dict[str, List[Any]] = {}
@@ -2462,15 +2616,58 @@ class Daemon:
                 # Always a real id, never the literal placeholder.
                 example = ids[0]
                 text = ("WORK NUDGE (FROM THE LEAD): {} item(s) have been quiet for >5 minutes under you: {}. "
-                        "Post a one-line progress note on the board. If something blocks you, say what it is: "
-                        "clear it with `herdr-synapse --team {} work unblock {}`, or get a ruling from the lead. "
+                        "If the work is finished, settle it now with "
+                        "`herdr-synapse --team {} work done {} --outcome succeeded --summary \"what you did\"` "
+                        "(add --deliverables/--evidence). Otherwise post a one-line progress note. "
+                        "If something blocks you, say what it is: clear it with "
+                        "`herdr-synapse --team {} work unblock {}`, or get a ruling from the lead. "
                         "If you cannot continue, ask the lead to reassign it."
-                        .format(len(ids), ", ".join(ids), team.name, example))
-                self._emit_manager_nudge(team, owner, "work_quiet", text,
-                                         {"work": {"ids": ids, "op": "quiet"}}, now)
-                self._send_direct_nudge(team, owner, ids, "work_quiet", "Post a one-line progress note. If something blocks you, say what it is, clear it with `work unblock`, or get a ruling from the lead. If you cannot continue, ask the lead to reassign it.")
+                        .format(len(ids), ", ".join(ids), team.name, example, team.name, example))
+                nudge_seq = self._emit_manager_nudge(team, owner, "work_quiet", text,
+                                               {"work": {"ids": ids, "op": "quiet"}}, now)
+                if nudge_seq is None:
+                    self._send_direct_nudge(team, owner, ids, "work_quiet", "If the work is finished, settle it now with `work done <W-ID> --outcome succeeded --summary ...`; otherwise post a one-line progress note. If something blocks you, say what it is, clear it with `work unblock`, or get a ruling from the lead. If you cannot continue, ask the lead to reassign it.")
+
+            # Adversarial dialogue trigger for items awaiting review >5 min
+            # Items awaiting review include:
+            # - in_progress/assigned with review_by (owner says done, waiting for reviewer)
+            # - in_review with review_by (submitted for review, waiting for reviewer)
+            to_awaiting_review: Dict[str, List[Any]] = {}
+            for item in _work.sorted_items(items):
+                # Only a SETTLED item awaits review. An in_progress item with a
+                # named reviewer has not been submitted yet -- the owner still
+                # has to `work done` it. Including in_progress/assigned here
+                # told the owner it was "awaiting review" instead of telling it
+                # to settle, which is exactly the W-425 stall (2026-12-05).
+                if item.review_by and item.status == _work.STATUS_IN_REVIEW:
+                    # Check if item has been quiet > threshold
+                    last_update = _work.store_parse_iso(item.updated_at)
+                    if last_update is not None and now - last_update > ADVERSARIAL_DIALOGUE_AFTER_S:
+                        for reviewer in item.review_by:
+                            if str(reviewer) != "human" and item.owner:
+                                key = "{}|{}".format(str(item.owner), str(reviewer))
+                                to_awaiting_review.setdefault(key, []).append(item)
+
+            for key, pending in sorted(to_awaiting_review.items()):
+                # key format: "owner|reviewer"
+                parts = key.split("|", 1)
+                if len(parts) == 2:
+                    owner, reviewer = parts[0], parts[1]
+                    ids = [i.id for i in pending]
+                    # Trigger adversarial dialogue for each item
+                    for item in pending:
+                        self._trigger_adversarial_dialogue(team, item, reviewer, owner, now)
 
         if not assign:
+            return
+        # Ownership rule 7: with ``work.assigner = "supervisor"`` the supervisor
+        # is the only assigner, and this unassigned-list nudge would give the
+        # manager a second voice and a race with the supervisor's `work assign`.
+        # Under ``"both"`` the manager assigns first and the supervisor is the
+        # fallback, so the manager's nudge stays. The owner, reviewer, changes,
+        # quiet and orphan lanes stay in every mode: they carry no assignment
+        # decision.
+        if _work_assigner(team) == "supervisor":
             return
         if not manager or not unassigned:
             return
@@ -2493,6 +2690,29 @@ class Daemon:
                 return str(name) if isinstance(name, str) else None
         return team.manager_name()
 
+    def _plan_name(self, team: TeamState) -> Optional[str]:
+        """The member with the plan role, when there is one."""
+        for m in team.members():
+            if m.get("role") == "plan" and m.get("kind") != "human" and m.get("status") != "left":
+                name = m.get("name")
+                return str(name) if isinstance(name, str) else None
+        return None
+
+    def _questioner_names(self, team: TeamState) -> List[str]:
+        """Names of members who typically post questions to the operator (lead, plan, pm)."""
+        names = []
+        lead = self._leader_name(team)
+        if lead:
+            names.append(lead)
+        plan = self._plan_name(team)
+        if plan and plan not in names:
+            names.append(plan)
+        # Also include manager if different from lead
+        manager = team.manager_name()
+        if manager and manager not in names:
+            names.append(manager)
+        return names
+
     def _load_work(self, team: TeamState) -> Dict[str, Any]:
         """Work items from the authoritative store (beads in beads mode).
 
@@ -2510,8 +2730,9 @@ class Daemon:
                     # P0-1: native review/change state lives in `bd state` +
                     # comments, not in the fast bead projection. Without the
                     # overlay, in_review looks in_progress and no review nudge
-                    # is ever generated. The helper caches for 5 s because four
-                    # generators read in one tick.
+                    # is ever generated. The helper caches for 120 s (2 min) to
+                    # cover all nudge intervals (60s, 300s) so the beads query
+                    # runs once per manager cycle instead of every call.
                     loaded = _ws.load_beads_for_nudges(team)
                     if loaded:
                         self._log_work_source(team, mode, "beads-native" if _ws.native_enabled(team) else "beads", len(loaded))
@@ -3031,8 +3252,11 @@ class Daemon:
                 "following. Do not reply to this message.\n".format(team.name)
                 + "\n".join(lines[:6]))
         try:
-            result = subprocess.run(["herdr", "agent", "prompt", name, text[:1800]],
-                                    capture_output=True, text=True, timeout=15)
+            # The resolved binary, never a bare name: a packaged install has no
+            # ``herdr`` on PATH (packaging invariant, tests/test_integration.py).
+            argv = [_api.herdr_bin(self.env), "agent", "prompt", name, text[:1800]]
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=15,
+                                    env=_api.child_env(self.env))
             ok = result.returncode == 0
         except Exception as err:  # noqa: BLE001
             self.log("{}: direct prompt for {} failed: {}".format(team.name, name, err))
@@ -3099,13 +3323,13 @@ class Daemon:
                 if reviewer != "human":
                     return str(reviewer)
             return str(manager or "human")
-        # Item has reviewers assigned but hasn't formally entered review state yet.
-        # This covers the case where work is done and awaiting review (synapse_review:none).
-        if item.review_by and item.status in (_work.STATUS_IN_PROGRESS, _work.STATUS_ASSIGNED):
-            for reviewer in item.review_by:
-                if reviewer != "human":
-                    return str(reviewer)
-            return str(manager or "human")
+        # An in_progress/assigned item with a named reviewer is NOT waiting on
+        # that reviewer yet: the owner has not settled it, so it is still the
+        # owner's to finish. Treating it as "waits on the reviewer" told the
+        # owner to ping the reviewer instead of settling, and W-425 sat
+        # in_progress for hours while its owner posted progress notes
+        # (2026-12-05). The owner is the actor here; only a settled item
+        # (in_review) waits on a reviewer.
         if item.status == _work.STATUS_ASSIGNED and item.attempt is None:
             return str(manager or "human")
         return None
@@ -3153,7 +3377,7 @@ class Daemon:
         manager = team.manager_name()
         if not manager:
             return
-        items = _work.load(team.paths)
+        items = self._load_work(team)
         if not items:
             return
         now = self.now_ms()
@@ -3270,7 +3494,7 @@ class Daemon:
         lead = self._leader_name(team)
         if not lead:
             return
-        items = _work.load(team.paths)
+        items = self._load_work(team)
         if not items:
             return
         unowned: List[Any] = []
@@ -3315,7 +3539,7 @@ class Daemon:
         lead = self._leader_name(team)
         if not lead:
             return
-        items = _work.load(team.paths)
+        items = self._load_work(team)
         if not items:
             return
         now = self.now_ms()
@@ -3360,8 +3584,12 @@ class Daemon:
 
     def _emit_manager_nudge(self, team: TeamState, target: str, event: str, text: str,
                             extra: Dict[str, Any], now: float,
-                            signature: Optional[Sequence[str]] = None) -> None:
+                            signature: Optional[Sequence[str]] = None) -> Optional[int]:
         """Append one board record for ``target``, but only when it would say something new.
+
+        Returns the board seq of the record written, or ``None`` when nothing was written
+        (no such member, deduped, unread, or refused). A caller that also has a direct
+        voice uses ``None`` to know the gated board path is not carrying a fresh record.
 
         Three rules keep the board readable. A record is written when the target has work it
         was NOT told about (the set grew), or when its last word is older than the re-wake
@@ -3379,7 +3607,7 @@ class Daemon:
         """
         member = team.member(target)
         if member is None or not member.get("terminal_id"):
-            return
+            return None
         work_extra = extra.get("work") or {}
         ids = [str(i) for i in (work_extra.get("ids") or [])]
         # Keyed by operation too: a member with both a claim and a review waiting has two
@@ -3398,7 +3626,7 @@ class Daemon:
         # seat that holds nothing) has no set to grow, so the mark is what says the
         # words were already said.
         if seen.get("at_ms") and not grew and not changed and not stale:
-            return
+            return None
         # A target that has not read its last nudge needs no second copy: the same words
         # again say nothing new, and the daemon's own nudge ladder keeps re-prompting the
         # record it already has (so nothing is lost by not adding another one).
@@ -3417,43 +3645,142 @@ class Daemon:
             # so we CAN send a new one. cursor < last_seq means target has NOT read it,
             # so don't send duplicate unless content changed (grew or changed).
             if cursor < int(last_seq) and not (grew or changed):
-                return
+                return None
         seq = self._append_system(team, event, text, to=[target], extra=extra)
         if seq is None:
             # The record was refused: leave the target unmarked so the next tick retries it.
-            return
+            return None
         state[key] = {"ids": ids, "at_ms": now, "seq": seq,
                       "signature": list(signature) if signature is not None else None}
         self._save_manager_nudge_state(team)
         self.log("{}: nudged {} for {} ({} items)".format(team.name, target, event, len(ids)))
+        return seq
 
+
+    def _direct_nudge_hold(self, team: TeamState, target: str, event: str,
+                           now_s: float) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """``(reason, member, fresh)``: why a direct nudge to ``target`` must not be typed now.
+
+        ``reason`` is ``None`` when every gate passes. The gates are the ones a human
+        ``say`` passes plus the idle-stability hold of the pending path: a direct prompt
+        is typed only into an idle, unfocused, stable pane that nothing else is typing
+        into, so it can never land mid-turn or on top of a draft or a dialog.
+        """
+        member = team.member(target)
+        if member is None or member.get("kind") == "human":
+            return "not an agent member", None, None
+        pane_id = member.get("pane_id")
+        if not isinstance(pane_id, str) or not member.get("terminal_id"):
+            return "no pane or terminal on the roster", member, None
+        kind = str(member.get("kind") or "")
+        if not (bool(member.get("verified_kind")) or self._kind_trusted(kind)):
+            return "kind {} is not trusted".format(kind), member, None
+        if target in team.pending:
+            return "a gated nudge is already pending", member, None
+        if muted_until(read_mute(team.paths), target, now_s) is not None:
+            return "muted", member, None
+        rt = team.rt(target)
+        if rt.in_flight or target in team.say_inflight:
+            return "a line is already in flight", member, None
+        key = "{}|{}|{}".format(team.name, target, event)
+        last = self.direct_nudge_state.get(key)
+        if last is not None and now_s - last < MANAGER_NUDGE_REWAKE_S:
+            return "sent {:.0f} s ago".format(now_s - last), member, None
+        if self.atomic_idle_prompt is False:
+            return "agent.prompt_if_idle is unavailable", member, None
+        fresh = self.fresh_agent(pane_id)
+        if fresh is None:
+            self.reconcile_due = True
+            return "agent.get found no agent at {}".format(pane_id), member, None
+        if not self._same_occupant(member, fresh):
+            self.reconcile_due = True
+            return "wrong occupant", member, fresh
+        if not self._assert_roster_terminal(team, member, fresh):
+            return "not the roster terminal", member, fresh
+        status = str(fresh.get("agent_status") or "unknown")
+        if status not in gate.IDLE_STATUSES:
+            return "agent status {}".format(status), member, fresh
+        if bool(fresh.get("launch_pending")):
+            return "launch pending", member, fresh
+        if bool(fresh.get("focused")):
+            return "pane focused", member, fresh
+        stable = self.stability.get(str(fresh.get("terminal_id")))
+        idle_since = stable.idle_since_ms if stable is not None else None
+        hold_ms = team.gate_config.done_hold_ms
+        if idle_since is None or self.now_ms() - idle_since < hold_ms:
+            idle_for = 0.0 if idle_since is None else self.now_ms() - idle_since
+            return "idle {:.0f}/{} ms".format(idle_for, hold_ms), member, fresh
+        return None, member, fresh
 
     def _send_direct_nudge(self, team: TeamState, target: str, ids: List[Any],
-                            event: str, message: str) -> None:
-        """Send a direct message via herdr agent prompt and confirm receipt.
+                           event: str, message: str) -> Optional[str]:
+        """Type a short work reminder straight into ``target``'s pane, through the gate.
 
-        This sends a direct prompt to the agent and waits for confirmation.
-        Uses the agent.prompt JSON-RPC method (not the CLI which doesn't exist).
+        Called only when the board path wrote no fresh record this tick (deduped or
+        unread), so the direct voice is the reminder for work the owner already has.
+        It passes the same gates as a human ``say`` plus the done-hold (``_direct_nudge_hold``)
+        and is typed with ``agent.prompt_if_idle``, which Herdr refuses atomically if the pane
+        left idle between the check and the keystrokes. Every send is in the ledger as
+        ``delivery: direct_nudge`` (not a nudge round trip).
+
+        Returns the hold reason when nothing was typed, ``None`` when the line was sent.
+        Never raises: a failed reminder must not stop the manager sweep.
         """
+        now_s = time.time()
         try:
-            from herdr_team.api import HerdrApi
-            api = HerdrApi(self.layout.socket)
-
-            prompt = ("{}\n\nItem(s): {}\n\nPlease acknowledge with: herdr-synapse ack"
-                      .format(message, ", ".join(str(i) for i in ids)))
-
-            # Use the JSON-RPC method directly (agent.prompt) instead of CLI
-            # The CLI command "agent prompt" does not exist; daemon uses api.request("agent.prompt", ...)
-            result = api.request("agent.prompt", {"target": target, "text": prompt}, timeout=30.0)
-
-            if result is not None:
-                self.log("{}: direct nudge sent to {} for {} ({} items)".format(
-                    team.name, target, "work", len(ids)))
-            else:
-                self.log("{}: direct nudge failed for {}: no response".format(team.name, target))
-
-        except Exception as err:  # noqa: BLE001 - best effort, don't block the nudge
+            reason, member, fresh = self._direct_nudge_hold(team, target, event, now_s)
+        except Exception as err:  # noqa: BLE001 - a gate error holds, never sends
+            reason, member, fresh = "gate error: {}".format(err), None, None
+        if reason is not None:
+            self.log("{}: direct nudge to {} for {} skipped: {}".format(team.name, target, event, reason))
+            return reason
+        assert member is not None and fresh is not None
+        pane_id = str(member.get("pane_id"))
+        terminal_id = str(fresh.get("terminal_id") or "")
+        kind = str(member.get("kind") or "")
+        gate_seq = int(fresh.get("state_change_seq") or 0)
+        rt = team.rt(target)
+        text = "{}\n\nItem(s): {}".format(message, ", ".join(str(i) for i in ids))
+        attempt_id = "direct-{}-{}".format(target, int(now_s * 1000))
+        attempt = Attempt(
+            id=attempt_id, member=target, kind=kind, seqs=[],
+            hook_authority=bool(fresh.get("screen_detection_skipped")), weak_idle=False, focused=False,
+            prompt_line_empty=True, gate_ms=0.0, queue_ms=0.0, attempts=1,
+            extra={"delivery": "direct_nudge", "event": event, "ids": [str(i) for i in ids],
+                   "pane_id": pane_id, "terminal_id": terminal_id, "status_before": str(fresh.get("agent_status") or "")},
+        )
+        self.direct_nudge_state["{}|{}|{}".format(team.name, target, event)] = now_s
+        try:
+            team.ledger.record_intent(attempt)
+            if self.dry_nudge:
+                team.ledger.record_result(attempt_id, RESULT_DRY, {"text": text})
+                self.log("{}: DRY direct nudge to {} for {} ({} items)".format(team.name, target, event, len(ids)))
+                return None
+            t0 = time.monotonic()
+            try:
+                self.api.request(
+                    "agent.prompt_if_idle",
+                    {"target": pane_id, "text": text,
+                     "expected_terminal_id": terminal_id, "expected_state_change_seq": gate_seq},
+                    timeout=SAY_PROMPT_TIMEOUT_S,
+                )
+            except HerdrTeamError as err:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                _result, why, detail, ledger_result = self._classify_say_error(rt, err, self.now_ms(), guarded=True, member=target)
+                team.ledger.record_result(attempt_id, ledger_result, {"elapsed_ms": elapsed_ms, "code": err.code, "message": err.message})
+                self.log("{}: direct nudge to {} for {} refused: {} ({})".format(team.name, target, event, why, detail))
+                return why
+            self.atomic_idle_prompt = True
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            team.ledger.record_result(attempt_id, RESULT_LANDED_WORKING, {"elapsed_ms": elapsed_ms, "confirmed": False})
+            now_ms = self.now_ms()
+            rt.last_nudge_ms = now_ms
+            self.global_last_nudge_ms = now_ms
+            self.log("{}: direct nudge sent to {} for {} ({} items) in {:.0f} ms".format(team.name, target, event, len(ids), elapsed_ms))
+            return None
+        except Exception as err:  # noqa: BLE001 - best effort, never block the sweep
             self.log("{}: direct nudge error for {}: {}".format(team.name, target, err))
+            return "error: {}".format(err)
 
 
     def _load_manager_nudge_state(self, team: TeamState) -> None:
@@ -3480,6 +3807,71 @@ class Daemon:
             store.write_json(team.paths.manager_nudge_state, {"v": 1, "targets": state})
         except (HerdrTeamError, OSError, ValueError) as err:
             self.log("{}: manager nudge state not saved: {}".format(team.name, err))
+
+    def _trigger_adversarial_dialogue(self, team: TeamState, item: Any, reviewer: str, owner: str, now: float) -> None:
+        """Trigger an adversarial collaborative dialogue for a stuck review.
+
+        Invoked when an item has been awaiting review (in_progress/assigned with review_by)
+        for longer than ADVERSARIAL_DIALOGUE_AFTER_S (5 minutes). The dialogue includes the
+        owner (proposer), reviewer (challenger), and manager (process owner) to reach a
+        disposition that unblocks the review.
+        """
+        from herdr_team import work as _work
+
+        manager = team.manager_name()
+        lead = self._leader_name(team)
+        process_owner = manager if manager and manager != owner else lead
+
+        if not process_owner:
+            self.log("{}: cannot trigger adversarial dialogue for {}: no process owner".format(team.name, item.id))
+            return
+
+        # Build the participant list: owner, reviewer, process_owner (deduplicated)
+        participants = []
+        seen = set()
+        for p in (owner, reviewer, process_owner):
+            if p and p not in seen and p != "human":
+                participants.append(p)
+                seen.add(p)
+
+        if len(participants) < 2:
+            self.log("{}: cannot trigger adversarial dialogue for {}: need at least 2 participants, got {}".format(
+                team.name, item.id, participants))
+            return
+
+        # Evidence locator: the work item itself
+        evidence_locator = "work:{}:{}".format(team.name, item.id)
+
+        # Build the intake payload for the adversarial-collaborative-dialogue process
+        intake = {
+            "target": item.id,
+            "revision": str(item.updated_at or item.created_at),
+            "mode": "targeted",
+            "scope": "verification",
+            "participants": ",".join(participants),
+            "evidence": evidence_locator,
+            "budget": "disposition",
+            "question": "Item {} has been awaiting review by {} for >5 minutes. Owner {} asserts work is complete. Reviewer must approve, request changes, or escalate.".format(
+                item.id, reviewer, owner),
+        }
+
+        # The dialogue runs as a slash command inside the participants' agent seats.
+        # The plugin ships no ``process`` runner, so this hands each participant the
+        # exact invocation rather than spawning a subprocess that would only exit with
+        # an argparse usage error. ``_emit_manager_nudge`` keeps the record unique per
+        # item, so a stuck review does not re-post this on every tick.
+        invocation = (
+            "/process:adversarial-collaborative-dialogue"
+            " --target {target} --revision {revision} --mode {mode} --scope {scope}"
+            " --participants {participants} --evidence {evidence} --budget {budget}"
+        ).format(**intake)
+        text = ("ADVERSARIAL DIALOGUE: item {} has been awaiting {}'s review for more than {} minutes. "
+                "Run this with the other participants to reach a disposition:\n{}\n"
+                "Post the FINAL_DISPOSITION on the board when it converges."
+                .format(item.id, reviewer, int(ADVERSARIAL_DIALOGUE_AFTER_S // 60), invocation))
+        for p in participants:
+            self._emit_manager_nudge(team, p, "work_awaiting_review_stalled", text,
+                                     {"work": {"ids": [item.id], "op": "adversarial_dialogue"}}, now)
 
     def tick(self) -> None:
         now = self.now_ms()
@@ -3512,6 +3904,7 @@ class Daemon:
         self._phase("watch", lambda: self.refresh_watch(now))
         self._phase("canvas_notices", lambda: self.flush_canvas_notices(now))
         self._phase("asks", lambda: self.raise_asks(now))
+        self._phase("lead_escalate", lambda: self._escalate_unanswered_lead_questions(now))
         self._phase("sweep_unread", lambda: self.sweep_all_unread(now))
         self._phase("link_receipts", lambda: self.poll_link_receipts(now))
         self._phase("link_outbox", lambda: self.flush_link_outbox(now))
@@ -3809,7 +4202,11 @@ class Daemon:
 
             _document_sync.mark_reported(self.layout.team(team.name), reported)
         if result.get("reason"):
-            self.log("{}: canvas snapshot skipped: {}".format(team.name, result["reason"]))
+            # Once per distinct reason, not every retry: the reason is steady
+            # while nothing is drawn on, so the line repeated 4 teams x 6/min.
+            if team.canvas_skip_logged != result["reason"]:
+                team.canvas_skip_logged = result["reason"]
+                self.log("{}: canvas snapshot skipped: {}".format(team.name, result["reason"]))
             self._announce_canvas_mirror(team, result["reason"])
             if not result.get("held_only"):
                 return
@@ -3817,6 +4214,7 @@ class Daemon:
             # ``project render`` looks again; rebuilding the scene every ten seconds would only find it held again.
         else:
             team.canvas_mirror_announced = None
+            team.canvas_skip_logged = None
         if len(reported) == len(inherited):
             team.canvas_snapshot_version = version
         for message in result.get("errors") or []:
@@ -4382,9 +4780,25 @@ class Daemon:
                 continue
 
     def _rehydration_members(self, team: TeamState) -> Tuple[List[roster.Member], Dict[str, Dict[str, Any]]]:
-        """Roster members as ``roster.Member`` (label derived for pre-label rosters) plus the raw dicts by name."""
+        """Roster members as ``roster.Member`` (label derived for pre-label rosters) plus the raw dicts by name.
+
+        ``by_name`` is the *update source*: ``_rebind_update`` computes a
+        ``terminal_id``/``session``/``name`` change from the dict it finds here,
+        and ``_apply_changes`` writes that change to the member
+        ``TeamState.member`` returns -- which is the first match. Keying this
+        dict last-wins therefore aimed an update derived from a stale duplicate
+        at a different record, and the stale one never converged: the reconcile
+        re-derived the same ``terminal_id`` update every tick and re-ran
+        ``pane.rename`` with it for hours (live 2026-12-04, two members named
+        ``director-plan``). First-wins here makes source and target the same
+        record. A duplicate that already exists is also said out loud once, with
+        the command that fixes it; the reconcile does not invent a repair for a
+        roster the operator may be reading.
+        """
         members: List[roster.Member] = []
         by_name: Dict[str, Dict[str, Any]] = {}
+        raw_by_name: Dict[str, Dict[str, Any]] = {}
+        duplicates: Dict[str, List[Dict[str, Any]]] = {}
         for raw in team.members():
             from herdr_team import swap
             if swap.active(raw):
@@ -4397,11 +4811,60 @@ class Daemon:
             except HerdrTeamError as err:
                 self.log("{}: member {!r} skipped during rehydration: {}".format(team.name, name, err.code))
                 continue
+            raw_by_name.setdefault(name, raw)
+            if name in by_name:
+                # Only the first member of a duplicated name is reconciled. The
+                # rest are left out of ``members`` too, not just ``by_name``:
+                # ``rehydrate_match`` emits changes keyed by *name*, so a stale
+                # duplicate still in ``members`` produced its own ``missing``/
+                # rebound change, and ``_apply_available_changes`` applied it to
+                # the live member carrying the same name -- the roster then
+                # flapped missing/active every tick (live 2026-12-04, generation
+                # 19/20 within a minute). A name that two members share has no
+                # identity answer here; the operator resolves it once.
+                duplicates.setdefault(name, [raw_by_name[name]]).append(raw)
+                continue
             if member.label is None and member.role:
-                member.label = roster.label_for(team.name, member.role)
+                member.label = roster.label_for_member(team.name, member.role, member.name, members)
             members.append(member)
             by_name[name] = raw
+        if duplicates:
+            self._note_duplicate_names(team, duplicates)
         return members, by_name
+
+    def _note_duplicate_names(self, team: TeamState, duplicates: Dict[str, List[Dict[str, Any]]]) -> None:
+        """One log line and one toast per duplicate-name set, not one per tick.
+
+        The advice is per *record*, never a ``rename <name> <new>``: ``rename``
+        and ``remove`` resolve a name with ``Team.find``, which returns the first
+        non-left match, so on a duplicate the name-addressed command retires or
+        renames the **live** member. A record that is not live and shares its
+        harness session with the live one is named by ``terminal_id``, which does
+        resolve unambiguously.
+        """
+        names = sorted(set(duplicates))
+        key = ",".join(names)
+        if team.duplicate_names == key:
+            return
+        team.duplicate_names = key
+        advice = []
+        for name in names:
+            rows = duplicates.get(name) or []
+            live = next((r for r in rows if r.get("status") not in ("missing", "unbound")), None)
+            for row in rows:
+                if row is live or live is None:
+                    continue
+                same = roster.same_session_value(live.get("session"), row.get("session"))
+                stale = " (same session as the live member)" if same else ""
+                advice.append("`herdr-synapse remove {} {} --keep-name` retires the non-live {}{}".format(
+                    team.name, row.get("terminal_id"), name, stale))
+        self.log("{}: duplicate member names: {}; the first of each is authoritative; {}".format(
+            team.name, ", ".join(names),
+            "; ".join(advice) if advice else "resolve the duplicate by hand"))
+        self.enqueue_toast(
+            team.name, [], "herdr-synapse {}: duplicate member name".format(team.name),
+            "{} appear more than once; the reconcile cannot converge until each name is unique".format(", ".join(names)),
+            "none", kind="roster")
 
     def _audit_launch_flags(self, team: TeamState, member: Dict[str, Any]) -> None:
         """One notice when an adopted member's command line lacks a flag Synapse would have passed.
@@ -4534,15 +4997,115 @@ class Daemon:
         live_name = match.get("name")
         if not match.get("launch_pending"):
             if live_name is None:
-                self._apply_name(team, member, str(match.get("pane_id")))
+                # The pane reports no agent name. That is not evidence the roster
+                # is right and the pane is wrong -- it is what every pane looks
+                # like for a moment after a Herdr restart. Adopt the name the
+                # operator is reading instead of pushing the roster's back out.
+                self._adopt_pane_name(team, member, update, match)
             elif live_name != name and isinstance(live_name, str):
-                update["name"] = live_name
-                history = list(member.get("previous_names") or [])
-                history.append({"name": name, "retired_at": now_iso()})
-                update["previous_names"] = history
-                self.log("{}: adopting rename {} -> {}".format(team.name, name, live_name))
-                self._append_system(team, "renamed", "{} was renamed to {}".format(name, live_name), ["all"])
+                # A rename by hand is adopted -- but only onto a name no other
+                # live member holds. ``Roster._adopt_rename_locked`` has always
+                # refused that; this path did not, and adopted ``director-plan``
+                # onto a second member of the same team (live 2026-12-04), which
+                # makes ``by_name`` and ``TeamState.member`` resolve to different
+                # records and leaves the reconcile unable to converge.
+                owner = roster.name_owner(team.members(), live_name, exclude=member)
+                if owner is not None:
+                    self._refuse_adopted_name(team, member, live_name, owner)
+                else:
+                    update["name"] = live_name
+                    history = list(member.get("previous_names") or [])
+                    history.append({"name": name, "retired_at": now_iso()})
+                    update["previous_names"] = history
+                    self.log("{}: adopting rename {} -> {}".format(team.name, name, live_name))
+                    self._append_system(team, "renamed", "{} was renamed to {}".format(name, live_name), ["all"])
         return update
+
+    def _adopt_pane_name(self, team: TeamState, member: Dict[str, Any], update: Dict[str, Any], match: Dict[str, Any]) -> None:
+        """A live agent with no name of its own: take the operator's, never push the roster's.
+
+        ``config.agent_names: true`` is the one case where the roster is allowed
+        to name the agent, and even then it is a *first* naming -- an agent that
+        has never carried a name -- not a repeat over an operator's choice.
+
+        The pane name comes from ``pane.list`` (``terminal_title_stripped`` and
+        the operator's ``label``), because ``agent.list`` is exactly the source
+        that lost the name. A name that is not legal, or that another live member
+        already holds, is not adopted: the member keeps the name it has and
+        nothing is written outward.
+        """
+        name = str(member.get("name"))
+        pane = self._fetch_panes().get(str(match.get("terminal_id"))) or {}
+        adopt = roster.adoptable_name(match, pane)
+        if adopt is None:
+            if team.agent_names:
+                self._apply_name(team, member, str(match.get("pane_id")))
+            return
+        if adopt == name:
+            return
+        owner = roster.name_owner(team.members(), adopt, exclude=member)
+        if owner is not None:
+            # Once per pair. Without this the tick rewrote the same refusal every
+            # four seconds for as long as the collision stood (live 2026-12-05,
+            # ``git``: ~13 lines a minute), drowning the log that explains it.
+            key = "adopt:{}->{}".format(name, adopt)
+            if team.rename_refused != key:
+                team.rename_refused = key
+                self.log("{}: not adopting pane name {} -> {}; {} already holds that name{}".format(
+                    team.name, name, adopt, owner.get("name"), self._owner_note(team.name, member, owner)))
+            return
+        update["name"] = adopt
+        history = list(member.get("previous_names") or [])
+        history.append({"name": name, "retired_at": now_iso()})
+        update["previous_names"] = history
+        self.log("{}: adopted pane name {} -> {} (agent reported no name)".format(team.name, name, adopt))
+        self._append_system(team, "renamed", "{} was renamed to {}".format(name, adopt), ["all"])
+
+    def _owner_note(self, team_name: str, member: Dict[str, Any], owner: Dict[str, Any]) -> str:
+        """Why the name is taken, when the holder is not live: what the operator can do.
+
+        A ``missing`` twin that still records the *same harness session* as the
+        live member is the stale copy left behind by a rename (live 2026-12-05:
+        ``git`` keeps ``git-plan`` ``missing`` on ``wA:p61`` while ``git-helper1``
+        runs the same session there). It will never come back on its own, so
+        refusing forever would strand the live member on the roster's old name.
+
+        The record is named by ``terminal_id``, never by name: ``remove`` and
+        ``rename`` resolve a name with ``Team.find``, which returns the first
+        non-left match -- on a duplicated name that is the *live* member, so a
+        name-addressed command would retire the wrong one. ``--keep-name`` is
+        part of the advice because the stale twin still records the live pane,
+        and without it the removal would clear the name off that pane.
+        """
+        holder = str(owner.get("name"))
+        if owner.get("status") not in ("missing", "unbound"):
+            return ""
+        same = roster.same_session_value(member.get("session"), owner.get("session"))
+        stale = " (the same session this member runs; a stale copy left by a rename)" if same else ""
+        return "; {} is {} on {}{} -- `herdr-synapse remove {} {} --keep-name` retires that record by terminal id".format(
+            holder, owner.get("status"), owner.get("pane_id") or "no pane", stale,
+            team_name, owner.get("terminal_id"))
+
+    def _refuse_adopted_name(self, team: TeamState, member: Dict[str, Any], live_name: str, owner: Dict[str, Any]) -> None:
+        """Say, once per pair, that a live rename was not adopted because the name is taken.
+
+        The name is left alone rather than forced: the member keeps the roster
+        name it already had, and the pane keeps the name the operator typed, so
+        nothing is silently overwritten while the collision stands.
+        """
+        name = str(member.get("name"))
+        # The same key as ``_adopt_pane_name``: one pair, one line, whichever
+        # path noticed the collision first.
+        key = "adopt:{}->{}".format(name, live_name)
+        if team.rename_refused == key:
+            return
+        team.rename_refused = key
+        self.log("{}: not adopting rename {} -> {}; {} already holds that name{}".format(
+            team.name, name, live_name, owner.get("name"), self._owner_note(team.name, member, owner)))
+        self.enqueue_toast(
+            team.name, [], "herdr-synapse {}: rename refused".format(team.name),
+            "{} cannot become {}: another member already has that name".format(name, live_name),
+            "none", kind="roster")
 
     def _missing_update(self, team: TeamState, name: str, member: Optional[Dict[str, Any]], in_grace: bool, changes: List[Tuple[str, Dict[str, Any]]]) -> None:
         """No live row for the member: ``missing`` after the grace window, tokens cleared (plan 5.3)."""
@@ -4614,6 +5177,7 @@ class Daemon:
                     and current is not None and current.get("briefed_at")):
                 update["briefed_at"] = current.get("briefed_at")
                 update["briefing_seq"] = current.get("briefing_seq")
+                update["briefing_generation"] = int(update.get("generation") or current.get("generation") or 1)
 
         def mutate(doc: Dict[str, Any]) -> None:
             accepted = []
@@ -4721,11 +5285,34 @@ class Daemon:
         return None
 
     def _apply_name(self, team: TeamState, member: Dict[str, Any], pane_id: str) -> None:
+        """Name an agent Herdr reports as unnamed -- only when the team allows it.
+
+        Gated on ``config.agent_names`` (off by default). This is a *first*
+        naming of a fresh agent, never a correction of one the operator already
+        named: the reconcile reaches it only from ``_adopt_pane_name`` when the
+        team opted in and there was no pane name to adopt. When the setting is
+        off, nothing is sent at all, which is what stops the post-restart burst
+        (live 2026-12-04: 30 ``agent.rename`` within 2 s of ``app.startup``,
+        every one of them overwriting a name the operator had chosen).
+
+        The cool-off still applies to the opted-in case: a pane Herdr keeps
+        reporting unnamed must not make the agent visibly rename itself every
+        few seconds.
+        """
+        if not team.agent_names:
+            return
         name = str(member.get("name"))
+        now_s = self.clock()
+        rt = team.rt(name)
+        last = rt.name_applied
+        if last is not None and last[0] == pane_id and last[1] == name and now_s - last[2] < NAME_REAPPLY_COOLDOWN_S:
+            return
         try:
             self.api.request("agent.rename", {"target": pane_id, "name": name}, timeout=5.0)
+            rt.name_applied = (pane_id, name, now_s)
             self.log("{}: re-applied name {} on {}".format(team.name, name, pane_id))
         except HerdrTeamError as err:
+            rt.name_applied = (pane_id, name, now_s)
             if err.code == "agent_name_taken":
                 self.log("{}: name {} taken during re-application; name_conflict".format(team.name, name))
                 self._apply_changes(team, [(name, {"status": "name_conflict"})])
@@ -4740,20 +5327,41 @@ class Daemon:
         them for any non-terminal match), so no extra ``pane.list`` is spent;
         ``roster.clear_stale_label`` is the same rule for the CLI's ``bind``.
         """
-        label = member.get("label") or roster.label_for(team.name, str(member.get("role")))
+        label = member.get("label") or roster.label_for(team.name, str(member.get("role")), str(member.get("name") or ""), shared=False)
+        if not team.pane_labels:
+            return
         for pane in self._fetch_panes().values():
             if pane.get("pane_id") == old_pane:
                 if pane.get("label") == label and not pane.get("agent"):
                     self.log("{}: clearing stale label {} on {} (member {} rebound elsewhere)".format(team.name, label, old_pane, member.get("name")))
-                    roster.label_pane(self.api, old_pane, None)
+                    roster.label_pane(self.api, old_pane, None, when=team.pane_labels)
                 return
 
     def _apply_label(self, team: TeamState, member: Dict[str, Any], pane_id: str) -> None:
+        """Put the member's team label on its pane, at most once per distinct label.
+
+        The caller reaches here whenever a member's ids or status changed, which
+        after a restart is every tick for a member still converging. Writing the
+        same label again is invisible on the roster and very visible in the
+        operator's title bars, so a label already applied to this member on this
+        pane is not sent a second time (live 2026-12-04: one member re-sent its
+        label every four seconds for hours).
+
+        ``config.pane_labels: false`` keeps the panes exactly as the operator
+        named them: Synapse sends no ``pane.rename`` for this team at all.
+        """
+        if not team.pane_labels:
+            return
         label = member.get("label") or "team:{}/{}".format(team.name, member.get("role"))
+        rt = team.rt(str(member.get("name")))
+        if rt.label_applied == (pane_id, label):
+            return
         try:
             self.api.request("pane.rename", {"pane_id": pane_id, "label": label}, timeout=5.0)
         except HerdrTeamError as err:
             self.log("{}: pane.rename {} failed: {}".format(team.name, pane_id, err.code))
+            return
+        rt.label_applied = (pane_id, label)
 
     # -- tokens ------------------------------------------------------------------------
 
@@ -5339,6 +5947,174 @@ class Daemon:
             return
         self.ask_next_ms = now + ASK_POPUP_RETRY_S * 1000.0
         self.log("{}: opened the asks popup".format(team.name))
+
+    def _escalate_unanswered_lead_questions(self, now: float) -> None:
+        """Escalate unanswered questions from the team lead/plan to the operator via direct prompt.
+
+        The lead and plan roles (git-pm, git-plan for git team) post questions to the operator
+        to unblock work. If these go unanswered for LEAD_QUESTION_ESCALATE_S, send a direct
+        prompt to the operator as a fallback when the asks popup isn't sufficient.
+
+        Scans the board directly with a larger lookback (``LEAD_ESCALATE_LOOKBACK``)
+        to catch older unanswered questions that the standard asks.pending()
+        (LOOKBACK=400) would miss.
+
+        Runs on ``LEAD_ESCALATE_POLL_S``, not every tick. The scan walks the
+        whole lookback window per team, so riding the ~2 s tick read 2000
+        records x 4 teams several times a second and cost 8 CPU-hours in a day
+        (live 2026-12-05). The threshold is 10 minutes; a 30 s look still
+        escalates within half a minute of a question becoming due.
+
+        Quiet by default: a scan that finds nothing says nothing. Set
+        ``HERDR_TEAM_LEAD_ESCALATE_DEBUG=1`` to get the per-team walk in the
+        log, which is what the old unconditional lines were for.
+        """
+        if self.lead_escalate_ms is not None and now - self.lead_escalate_ms < LEAD_ESCALATE_POLL_S * 1000.0:
+            return
+        self.lead_escalate_ms = now
+        debug = self.env.get("HERDR_TEAM_LEAD_ESCALATE_DEBUG") == "1"
+        from herdr_team import asks as _asks
+        from herdr_team import store as _store
+
+        # Ask kinds that constitute "questions needing operator answer"
+        ASK_KINDS = {"question", "blocked", "request"}
+
+        for team in list(self.teams.values()):
+            questioners = self._questioner_names(team)
+            if not questioners:
+                if debug:
+                    self.log("lead_escalate: team {} has no questioners".format(team.name))
+                continue
+            if debug:
+                self.log("lead_escalate: team {} questioners: {}".format(team.name, ", ".join(questioners)))
+            # Scan board directly with larger lookback to catch older questions
+            try:
+                board_store = _store.BoardStore(team.paths)
+                records = board_store.read(last=LEAD_ESCALATE_LOOKBACK, include_retracted=False)
+            except Exception as err:
+                self.log("{}: lead escalate board read failed: {}".format(team.name, err))
+                continue
+
+            if debug:
+                self.log("lead_escalate: team {} scanned {} records".format(team.name, len(records)))
+
+            # Build set of answered seqs (same logic as asks.pending)
+            dismissed = _asks.dismissed(team.paths) if hasattr(_asks, 'dismissed') else set()
+            skip: set = {int(s) for s in (dismissed or []) if isinstance(s, int) and not isinstance(s, bool)}
+            session = team.session_paths if hasattr(team, 'session_paths') else None
+            answered_count = 0
+            for record in records:
+                seq = _asks.answered_by(record, session=session, team=team.name)
+                if seq is not None:
+                    skip.add(seq)
+                    answered_count += 1
+                retracts = record.get("retracts")
+                if isinstance(retracts, int) and not isinstance(retracts, bool):
+                    skip.add(retracts)
+            if debug:
+                self.log("lead_escalate: team {} skip set size {} (answered={})".format(team.name, len(skip), answered_count))
+
+            # Find unanswered questions from questioners
+            unanswered = []
+            questions_found = 0
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                if record.get("kind") not in ASK_KINDS:
+                    continue
+                if record.get("seq") in skip:
+                    continue
+                # Check if it's from a questioner to human (operator)
+                author = str(record.get("from") or "")
+                to = record.get("to") or []
+                if author not in questioners:
+                    continue
+                if "human" not in [str(x) for x in to]:
+                    continue
+                questions_found += 1
+                # Check age
+                ts = record.get("ts")
+                if not ts:
+                    continue
+                try:
+                    asked_at = _parse_iso(ts)
+                    if asked_at is None:
+                        continue
+                    # Use epoch time (time.time()) for comparison, not monotonic now_ms()
+                    now_s = time.time()
+                    age_s = now_s - asked_at
+                    if debug:
+                        self.log("lead_escalate: team {} question seq={} asked_at={} now_s={} age_s={} threshold={}".format(
+                            team.name, record.get("seq"), asked_at, now_s, age_s, LEAD_QUESTION_ESCALATE_S))
+                    if age_s >= LEAD_QUESTION_ESCALATE_S:
+                        unanswered.append((record, age_s))
+                except Exception:
+                    continue
+
+            if debug:
+                self.log("lead_escalate: team {} questions found={}, unanswered_old_enough={}".format(
+                    team.name, questions_found, len(unanswered)))
+
+            if not unanswered:
+                self.lead_escalated.pop(team.name, None)
+                continue
+
+            # Do not repeat a toast for a question that is still open. The scan
+            # re-walks the whole window on every poll, so without this an
+            # operator who did not answer got the IDENTICAL toast every 30 s
+            # (live shape: 120 toasts an hour, all for one question). A
+            # question is toasted once, then at most once per
+            # ``LEAD_ESCALATE_REPEAT_S``; a newly aged question still goes out
+            # on the next poll.
+            #
+            # Bookkeeping rides the daemon's monotonic clock, not ``time.time()``
+            # - the same clock every other interval in the loop uses. Wall time
+            # is still what ages a question (its ``ts`` is wall time), but a
+            # wall-clock step must not replay or mute a reminder.
+            now_ms = self.now_ms()
+            posted = self.lead_escalated.setdefault(team.name, {})
+            open_seqs = {int(record["seq"]) for record, _age in unanswered
+                         if isinstance(record.get("seq"), int)}
+            for seq in [s for s in posted if s not in open_seqs]:
+                posted.pop(seq, None)  # answered or dismissed: forget it
+            repeat_ms = LEAD_ESCALATE_REPEAT_S * 1000.0
+            due = [(record, age_s) for record, age_s in unanswered
+                   if now_ms - posted.get(int(record.get("seq")), float("-inf")) >= repeat_ms]
+            if not due:
+                if debug:
+                    self.log("lead_escalate: team {} {} waiting, none due to re-toast".format(
+                        team.name, len(unanswered)))
+                continue
+
+            # Send toast notification to operator (fallback when asks popup isn't sufficient)
+            lines = []
+            for record, age_s in due:
+                seq = record.get("seq")
+                text = record.get("text") or ""
+                preview = text[:120].replace("\n", " ")
+                lines.append("#{}: {} (unanswered {:.0f}m)".format(seq, preview, age_s / 60.0))
+            questioners_str = ", ".join(questioners)
+            title = "{} questions unanswered >{} min".format(len(due), int(LEAD_QUESTION_ESCALATE_S / 60.0))
+            body = ("{} to operator:\n{}\nReply: `herdr-synapse --team {} ask reply <SEQ> <answer>`"
+                    .format(questioners_str, "\n".join(lines), team.name))
+            try:
+                result = self.api.request("notification.show", {
+                    "title": title,
+                    "body": body,
+                    "sound": "request",
+                }, timeout=5.0)
+                ok = result.get("shown", False) if isinstance(result, dict) else False
+                if ok:
+                    # Stamp only a toast that was actually shown, so a disabled
+                    # notifier keeps retrying instead of silently swallowing
+                    # the escalation.
+                    for record, _age in due:
+                        seq = record.get("seq")
+                        if isinstance(seq, int):
+                            posted[seq] = now_ms
+                self.log("{}: lead question escalate toast ({})".format(team.name, "shown" if ok else "failed"))
+            except Exception as err:
+                self.log("{}: lead question escalate toast failed: {}".format(team.name, err))
 
     def poll_all_context(self, now: float) -> None:
         for team in list(self.teams.values()):
@@ -6568,7 +7344,7 @@ class Daemon:
             if member.get("kind") == "human" or not member.get("terminal_id"):
                 self.log("{}: brief job for {} refused: not an agent member with a terminal".format(team.name, member_name))
                 return
-            self._enqueue_briefing(team, member, now)
+            self._enqueue_briefing(team, member, now, force=bool(job.get("force")))
         elif kind == "toast":
             # The CLI never calls notification.show; it asks the daemon (create --new failures, plan 12).
             title = str(job.get("title") or "herdr-synapse {}".format(team.name))
@@ -6644,8 +7420,37 @@ class Daemon:
         kept = [text for text in lines if text != line]
         return kept + [line] if self._canvas_on(team) else kept
 
-    def _enqueue_briefing(self, team: TeamState, member: Dict[str, Any], now: float) -> None:
+    def _enqueue_briefing(self, team: TeamState, member: Dict[str, Any], now: float, force: bool = False) -> None:
         name = str(member["name"])
+        existing = team.pending.get(name)
+        if not roster.briefings_enabled(member):
+            # This member does not take briefings (``herdr-synapse briefings <name> --off``).
+            # A briefing already pending for it is dropped too, so the switch takes effect at
+            # once instead of after the next re-brief. Nudges and posts are untouched.
+            if existing is not None and existing.kind == "brief":
+                del team.pending[name]
+                self.log("{}: pending briefing for {} dropped (briefings are off for it)".format(team.name, name))
+            else:
+                self.log("{}: briefings are off for {}; no briefing sent".format(team.name, name))
+            return
+        generation = int(member.get("generation") or 1)
+        if not force:
+            # Exactly-once per generation. A restart storm, a hook and a reconcile, or two
+            # queued brief jobs all converge here; only the first one may set a briefing.
+            if existing is not None and existing.kind == "brief":
+                # Exactly-once is about *sending*, not about the recorded text. A
+                # briefing queued before the canvas switch was turned on still has
+                # to read as the team is now, both in what will be typed and in the
+                # ``brief --format context`` file: refresh the queued lines and
+                # send nothing extra (live 2026-12-04, the canvas line was missing
+                # from every re-triggered briefing).
+                existing.lines = self._canvas_briefing(team, list(existing.lines or []))
+                self._write_briefing(team, name, existing.lines)
+                self.log("{}: briefing for {} already pending; duplicate trigger dropped".format(team.name, name))
+                return
+            if member.get("briefed_at") is not None and int(member.get("briefing_generation") or 0) == generation:
+                self.log("{}: {} already briefed in generation {}; duplicate trigger dropped".format(team.name, name, generation))
+                return
         charter = team.roster.get("charter") if isinstance(team.roster.get("charter"), dict) else None
         headline = None
         if charter and isinstance(charter.get("text"), str):
@@ -6674,6 +7479,10 @@ class Daemon:
             pending.urgent = existing.urgent
             pending.authors = set(existing.authors)
         team.pending[name] = pending
+        self._write_briefing(team, name, lines)
+
+    def _write_briefing(self, team: TeamState, name: str, lines: List[str]) -> None:
+        """The member's ``brief --format context`` file: the same lines the daemon will type."""
         try:
             store.atomic_write(team.paths.briefing(name), ("\n".join(lines) + "\n").encode("utf-8"), fsync=False)
         except HerdrTeamError:
@@ -6708,6 +7517,12 @@ class Daemon:
                     team.runtime.pop(name, None)
                     self.log("{}: {} left the team; dropping its pending work".format(team.name, name))
                     self.who_dirty = True
+                    continue
+                if pending.kind == "brief" and not roster.briefings_enabled(member):
+                    # The switch was flipped while this briefing was waiting: it is dropped here
+                    # so the daemon never types it into the member's pane.
+                    del team.pending[name]
+                    self.log("{}: pending briefing for {} dropped (briefings are off for it)".format(team.name, name))
                     continue
                 try:
                     self._evaluate_member(team, member, pending, now)
@@ -7393,7 +8208,8 @@ class Daemon:
                     pending.brief_cursor_updated = store.Cursors(team.paths).get(name).get("updated")
                 except HerdrTeamError:
                     pending.brief_cursor_updated = None
-                self._apply_changes(team, [(name, {"briefed_at": now_iso(), "briefing_seq": rt.brief_seq})])
+                self._apply_changes(team, [(name, {"briefed_at": now_iso(), "briefing_seq": rt.brief_seq,
+                                                    "briefing_generation": int(member.get("generation") or 1)})])
                 self.log("{}: briefing landed for {}".format(team.name, name))
             elif pending.kind == "probe":
                 self._record_probe(team, member, pending, result, details, now)

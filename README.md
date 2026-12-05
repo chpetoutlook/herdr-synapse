@@ -1873,7 +1873,7 @@ empty; the pane is not the one you are looking at; and rate limits allow it.
 The result is one line in the agent's input box:
 
 ```
-[herdr-team nudge] 1 new board post for red-dev-claude-dev (seq 131). Run: herdr-synapse board --new [n17]
+[herdr-team nudge] 1 new board post for red-dev-claude-dev (seq 131). Do not reply; run: herdr-synapse board --new [n17]
 ```
 
 The agent runs that command, reads the posts under a header that marks them

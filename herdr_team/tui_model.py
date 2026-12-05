@@ -619,6 +619,8 @@ def roster_line(
         fields.append("{}{}".format("!" if ascii_only else "⚡", member["interrupt"]))
     if member_muted(member, mutes, now):
         fields.append("muted")
+    if member.get("briefings_enabled") is False and member.get("kind") != "human":
+        fields.append("no briefings")
     if roster_status in ("missing", "left", "unbound", "kind_changed", "name_conflict", "failed", "starting"):
         age = age_label(member.get("last_seen_at"), now)
         if roster_status in ("missing", "left") and age:

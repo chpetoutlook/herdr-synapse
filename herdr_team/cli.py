@@ -78,6 +78,7 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "herdr_team.cmd_whiteboard",
     "herdr_team.cmd_canvas",
     "herdr_team.cmd_watch",
+    "herdr_team.cmd_kb",
 )
 
 

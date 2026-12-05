@@ -74,6 +74,26 @@ class Notifier(unittest.TestCase):
         self.d.scan_teams(force=True)
         self.assertNotIn(CANVAS_LINE, self.d._canvas_briefing(team, lines + [CANVAS_LINE]))
 
+    def test_a_requeued_briefing_refreshes_the_lines_it_already_holds(self):
+        """Exactly-once is about sending: a dropped re-trigger still follows the switch.
+
+        Live 2026-12-03: the guard returned before the lines were rebuilt, so a
+        briefing queued before the canvas came on kept the canvas line out of
+        both what was typed and ``brief --format context`` -- for the whole
+        generation.
+        """
+        team = self.d.teams["alpha"]
+        lines = self.brief()
+        self.assertNotIn(CANVAS_LINE, lines)
+        features.set_layer(self.ts.session, True, "human", "cli")
+        features.set_team(self.ts.team, enabled=True, by="human", via="cli")
+        self.d.scan_teams(force=True)
+        again = self.brief()  # the guard drops the send, but the text must move
+        self.assertEqual(again[-1], CANVAS_LINE)
+        self.assertEqual(self.d.teams["alpha"].pending["alpha-reviewer"].lines[-1], CANVAS_LINE)
+        on_disk = (self.ts.team.briefing("alpha-reviewer")).read_text(encoding="utf-8")
+        self.assertIn(CANVAS_LINE, on_disk)
+
     def pending_after(self, seq):
         self.clock.advance(1)
         self.d.tick()

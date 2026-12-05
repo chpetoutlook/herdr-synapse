@@ -22,9 +22,10 @@ class ReferenceDocsTests(unittest.TestCase):
 
     def test_every_cli_command_appears_once(self):
         commands = load_commands()
-        # 99 = 98 upstream + ``superuser`` (W-16 designated superuser pane/session).
-        self.assertEqual(len(commands), 99)
-        self.assertEqual(len([command for command in commands if not command.hidden]), 88)
+        # 114 = 99 upstream + ``briefings``/``formula``/``federation``/``tracker``
+        # (Tier 4 work) + the eleven ``kb-*`` commands of the team knowledge base.
+        self.assertEqual(len(commands), 114)
+        self.assertEqual(len([command for command in commands if not command.hidden]), 103)
         self.assertEqual(len([command for command in commands if command.hidden]), 11)
         section = self._section("cli")
         for command in commands:

@@ -269,6 +269,29 @@ class OperatorCommandTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("member_not_found", err)
 
+    def test_a_stale_grant_can_be_revoked_after_its_member_leaves(self):
+        """The delegation outlives the seat that held it.
+
+        Live 2026-12-05: grants for ``synapse-opencode`` and
+        ``synapse-superuser`` stayed live after those names left the roster,
+        and ``operator revoke`` refused them as unknown members - so the two
+        grants could not be removed at all. A revoke for a name with a grant
+        on record must drop it.
+        """
+        operator.grant(self.state.session, self.state.team_name, "departed-seat", ttl_s=0,
+                       note="left the team")
+        code, payload, err = self.json_cli("operator", "revoke", "departed-seat")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(payload["revoked"])
+        self.assertTrue(payload["stale"])
+        self.assertIsNone(operator.active(self.state.session, self.state.team_name, "departed-seat"))
+
+    def test_revoking_a_name_with_no_grant_still_fails(self):
+        """Laxness about the roster must not turn into laxness about the name."""
+        code, _out, err = self.cli("operator", "revoke", "nobody")
+        self.assertNotEqual(code, 0)
+        self.assertIn("member_not_found", err)
+
     def test_a_delegate_may_hand_its_authority_on_inside_its_own_team(self):
         """The team runs without the operator in the loop.
 

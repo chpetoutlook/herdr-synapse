@@ -135,7 +135,17 @@ class Author:
         whose ancestry was confirmed. A shell that could not be confirmed is
         still *named* human and still posts; it just carries no authority.
         """
-        return self.is_human and human_origin_ok({"via": self.via, "verified": self.verified})
+        if not self.is_human:
+            return False
+        # The origin carries the richer answer when it was resolved (its `via`
+        # decides console/popup/outside, and a CLI shell's `verified` records a
+        # confirmed ancestry). An author built directly -- tests and internal
+        # callers -- has no origin yet; fall back to the identity fields it was
+        # built with, which is exactly what the pre-origin rule tested.
+        origin = dict(self.origin or {})
+        origin.setdefault("via", self.via)
+        origin.setdefault("verified", self.verified)
+        return human_origin_ok(origin)
 
     @property
     def is_system(self) -> bool:
@@ -1023,26 +1033,38 @@ def _designated_pane_confirmed(
     designations: List[Any],
     panes: List[Dict[str, Any]],
     resolved_team: Optional[str],
+    env: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """WHICH pane this process actually runs in, among the designated ones.
 
-    This is FACTOR 3 of the W-16 security model, and the implementation was
-    missing it: the registry says WHICH pane carries superuser authority, and
-    the PROCESS TREE says WHICH pane this process runs in. The grant requires
-    the two to agree.
+    This is FACTOR 3 of the W-16 security model: the registry says WHICH pane
+    carries superuser authority, and something unforgeable-in-practice says
+    WHICH pane this process runs in. The grant requires the two to agree.
 
-    Why the tree and not the env vars: ``HERDR_PANE_ID`` and the harness
-    session id are ENVIRONMENT VARIABLES, so a caller sets them to another
-    pane's values and claims that pane's authority. Measured on the live
-    server (2026-10-30): a member pane in another workspace, with
-    ``HERDR_PANE_ID`` pointed at the designated pane, was granted superuser
-    authority over two teams it was not a member of. The tree is a kernel
-    fact and cannot be forged.
+    Three confirmations are accepted, strongest first:
 
-    The designated pane must also be a real pane on this session (FACTOR 2),
-    and the W-16 base marker - a trusted superuser executable in the
-    caller's own ancestry - is accepted as the same unforgeable fact seen
-    from the other side.
+    * the PROCESS TREE (kernel fact, unix, and Windows for agents whose
+      commands run under their own pane);
+    * the SERVER'S SESSION ATTRIBUTION: the harness session id this process
+      carries, mapped by ``pane.list`` to the pane whose own agent reported
+      that same session id. This is the answer for the shared-server harnesses
+      (opencode on Windows), where the tree is not merely unavailable but
+      wrong: a command from pane A descends from the server and from whichever
+      pane happened to start it, so the tree would refuse every designated
+      opencode seat on every call - including ``superuser revoke``. The claim
+      is still the environment's session id, so this is weaker than the tree
+      and stronger than the bare pane variable; see the note at its use;
+    * the W-16 base marker: a trusted superuser executable in the caller's own
+      ancestry.
+
+    Why not the env pane id alone: ``HERDR_PANE_ID`` is an ENVIRONMENT
+    VARIABLE, so a caller sets it to another pane's value and claims that
+    pane's authority. Measured on the live server (2026-10-30): a member pane
+    in another workspace, with ``HERDR_PANE_ID`` pointed at the designated
+    pane, was granted superuser authority over two teams it was not a member
+    of. Requiring a second, server-side fact is what closes that.
+
+    The designated pane must also be a real pane on this session (FACTOR 2).
 
     Returns ``(pane_id, reason)``: the confirmed pane, or ``(None, reason)``
     saying why the designation could not be honoured.
@@ -1071,6 +1093,28 @@ def _designated_pane_confirmed(
         if confirmed is True:
             return pane_id, None
         reason = why or "the process tree did not place this process in pane {}".format(pane_id)
+    # FACTOR 3b: the server's session attribution, for harnesses whose
+    # commands do NOT descend from their own pane (measured on Windows: the
+    # opencode server is shared, so a command from pane A descends from the
+    # SERVER and from whichever pane happened to start it - the tree is not
+    # merely unavailable there, it is WRONG). ``session_agent_panes`` asks the
+    # server which pane each harness session id belongs to, and
+    # ``pane.list``'s ``agent_session.value`` is reported by the pane's own
+    # agent - the pane's fact, not the caller's. A designated pane that the
+    # server attributes to this process's session id is therefore confirmed.
+    #
+    # Residual risk, stated plainly: the CLAIM is still the harness session id
+    # in the environment, and ``pane list`` shows those ids, so a caller that
+    # sets the right two variables can claim a designated pane. That is weaker
+    # than the tree and stronger than a bar ``HERDR_PANE_ID``; without it, EVERY
+    # designated opencode seat is unusable on Windows (its CLI raises
+    # ``pane_mismatch`` on every call, including ``superuser revoke``).
+    if candidates:
+        session_ids = _compat.session_ids_in_env(env if env is not None else os.environ)
+        attributed = _compat.panes_for_session_ids(panes, session_ids) if session_ids else []
+        for pane_id in candidates:
+            if pane_id in attributed:
+                return pane_id, None
     if table and names and _is_superuser_process(table, names, _superuser_exes_for_team(resolved_team)):
         # The W-16 base marker: the caller's own ancestry carries a trusted
         # superuser executable, which is the same unforgeable fact.
@@ -1120,7 +1164,7 @@ def _designated_superuser_author(
         # the normal tiers (a broken registry grants nothing).
         return None
     panes = _pane_rows(api)
-    confirmed_pane, why = _designated_pane_confirmed(api, designations, panes, resolved_team)
+    confirmed_pane, why = _designated_pane_confirmed(api, designations, panes, resolved_team, env)
     if confirmed_pane is None:
         raise HerdrTeamError(
             "pane_mismatch",

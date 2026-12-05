@@ -935,6 +935,7 @@ class CharterAndBrief(unittest.TestCase):
             job = store.read_json(ts.team.jobs_dir / jobs[0])
             self.assertEqual(job["kind"], "brief")
             self.assertEqual(job["member"], "alpha-worker")
+            self.assertTrue(job["force"], "an explicit brief must bypass the once-per-generation guard")
             self.assertEqual(job["requested_by"]["name"], "human")
             code, out, _ = run_cli(["--team", "alpha", "brief", "alpha-worker", "--format", "context"], ts.env, api)
             self.assertTrue(out.startswith("[herdr-team briefing context for alpha-worker"))

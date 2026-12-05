@@ -1,5 +1,275 @@
 # Changelog
 
+## Unreleased
+
+### Agent Names: Adopted From the Pane, Never Overwritten
+
+#### Changed
+
+- **The roster now adopts the name the operator gave the pane; it no longer
+  names the agent.** A live `agent.name` wins. When Herdr reports none — which
+  it does for every agent after a restart — the pane's
+  `terminal_title_stripped`, then its `label`, then `terminal_title`, is
+  normalised and adopted into the roster. A value that is not a legal member
+  name (prose title, reserved word, harness label) adopts nothing; the roster
+  keeps the name it had.
+- **New `config.agent_names` switch, default `false`.** Off means no reconcile
+  or hook path may call `agent.rename` at all. `config.pane_labels`
+  (default `true`) governs `pane.rename` the same way. Set both to `false` on a
+  team whose pane titles are the operator's.
+
+#### Fixed
+
+- **Synapse no longer restores roster names onto agent panes after a restart.**
+  `_apply_name` ran unconditionally from `_rebind_update` and the hook, so every
+  reconcile re-issued `agent.rename` for any agent whose `agent.name` was
+  `null` — and Herdr nulls that field for all agents on restart. The name the
+  operator reads in Claude Code is now the name the roster records.
+- **An agent rename that collides with a name in use is refused once, not every
+  tick.** A standing collision wrote the same line every ~4.5 s (live
+  `git`: 309 lines). It is now logged once per pair, and the note names the
+  stale record by `terminal_id`.
+- **The duplicate-name notice no longer advises a command that would hit the
+  live member.** It said `fix with: herdr-synapse rename <old> <new>`; `rename`
+  and `remove` resolve a name through `Team.find`, which returns the first
+  non-left match — on a duplicated name that is the *live* member. The notice
+  now addresses the non-live record by `terminal_id` with `--keep-name`, and
+  says "resolve the duplicate by hand" when no record is stale.
+- **The direct-delivery fallback runs the resolved Herdr binary.** It used a
+  bare `"herdr"` with the daemon's inherited environment, which a packaged
+  install cannot execute and which carried pane identity into the child. It now
+  uses `api.herdr_bin` + `api.child_env` (packaging invariant,
+  `tests/test_integration.py`).
+- **A re-triggered briefing refreshes the text it already holds.** The
+  exactly-once guard returned before rebuilding the lines, so a briefing queued
+  before the canvas switch was turned on never gained the canvas line — neither
+  in what was typed nor in `brief --format context`. The guard now drops only
+  the send.
+- **A slow `doctor --json` no longer restarts the daemon.** The watchdog's probe
+  timeout is 120 s and a timeout logs `DEFER` instead of `start --replace`.
+
+#### Tests
+
+- `tests/test_roster.py` `AgentNameAdoptionTests`, `tests/test_daemon.py`
+  `StaleTwinNoteTests` / `DuplicateIdentityTests` / `DirectPromptFallbackTests`,
+  `tests/test_hooks.py` `ReconcileDetectedTests`, `tests/test_cmd_ui.py`
+  `LabelConsolePaneTests`, and
+  `tests/test_canvas_awareness.py::Notifier::test_a_requeued_briefing_refreshes_the_lines_it_already_holds`.
+
+### Daemon: Per-Tick Work, Log Noise, and a Stale Reference
+
+#### Fixed
+
+- **`docs/reference.md` was stale, so `ReferenceDocsTests` failed.** The working
+  tree added commands (`briefings`, `formula`, and others — 88 public commands
+  became 103) without regenerating the block. Regenerated with
+  `python -m herdr_team.reference_docs --write`; `test_reference_docs` passes
+  again. Pre-existing, unrelated to naming.
+- **The lead-question escalation scan no longer runs on every tick.** It walked
+  up to 2000 board records for each of four teams on a ~2 s tick, which cost
+  8 CPU-hours in a day on the live daemon (2026-12-05). It now runs on
+  `LEAD_ESCALATE_POLL_S` (30 s), with its window in `LEAD_ESCALATE_LOOKBACK`,
+  so a question is still escalated within half a minute of passing the
+  10-minute threshold.
+- **That scan is quiet when it finds nothing.** It wrote ~17 unconditional
+  diagnostic lines per tick — `lead_escalate` was 3250 of the daemon log's last
+  4000 lines, and the file had reached 737 KB. The per-team walk is now behind
+  `HERDR_TEAM_LEAD_ESCALATE_DEBUG=1`; a scan that finds nothing logs nothing,
+  and a real escalation still logs.
+- **A canvas that has not been drawn on is no longer announced every 10 s.**
+  `snapshot_canvas` retries on its interval and the skip reason is steady, so
+  the same sentence was logged for all four teams six times a minute — about
+  34,000 lines a day, and 744 occurrences in the live log. The reason is logged
+  once per distinct value (`TeamState.canvas_skip_logged`), and the guard is
+  cleared when a snapshot succeeds.
+- **`herdr_team/check_board.py` was a scratch script inside the package.**
+  It was 37 lines of `sys.path.insert('.')`, top-level `print`s and
+  `inspect.getsource` — left in `herdr_team/` by a debugging session, imported by
+  nothing, and failing the package's own module rule
+  (`test_scaffold.py::StubModuleTests`). Moved out of the package.
+- **`herdr_team/work_store.py` lacked the annotations future import.**
+  A real 2,817-line module used by `cmd_work.py`, `daemon.py` and `tier4.py`, but
+  the package requires `from __future__ import annotations` in every module.
+  Added; CRLF line endings preserved. All 120 modules now compile.
+- **A stale frozen list in `test_review_fixes.py`.** The test pins
+  `NAMED_SYSTEM_EVENTS` so a new system event must be a deliberate edit. Two had
+  been added to the delivery table without updating the literal —
+  `work_awaiting_review_stalled` and `work_decide`. The table was right; the test
+  was stale. Test-only change.
+
+#### Tests
+
+- `tests/test_daemon.py` `LeadEscalateCadenceTests` — the throttle, the resume
+  after the interval, the quiet log, and the debug switch. Verified to fail
+  against the unthrottled code (11 board reads where 1 is expected).
+- `tests/test_daemon.py` `CanvasSkipLogTests` — one line per distinct reason,
+  and the guard cleared on success. Verified to fail against the unguarded code
+  (6 lines where 1 is expected).
+- Full suite, 228 files under Python 3.12: **228 pass**. The only file the
+  per-file runner reports `TIMEOUT` is `test_folder_invariant.py`, a property
+  oracle over 40/30/20 seeds; at full size it passes in 13m13s (389 s + 239 s +
+  131 s in its three oracle tests). Not a defect — the runner's 420 s cap was
+  too small for it.
+
+### Briefings: Set Once Per Member Per Generation
+
+#### Fixed
+
+- **A member now gets exactly one briefing per session generation.** Repeated
+  triggers — a restart storm, the Claude hook and the daemon reconcile racing,
+  or several queued `brief` jobs — all funnel through `_enqueue_briefing`,
+  which drops the duplicate when a briefing is already pending or when
+  `briefed_at` / the new `briefing_generation` field shows this generation
+  already received one. Live evidence: four `brief` jobs in three seconds for
+  `git-pm`, then a second landing right after an acknowledged briefing.
+- **An explicit `herdr-synapse brief <name>` still forces a resend.** The CLI
+  queues the job with `force`, which bypasses the once-per-generation guard.
+- A late OpenCode/Codex session report after a landed bootstrap briefing keeps
+  `briefing_generation` aligned with the reported generation, so the restore
+  path does not look like an unbriefed generation.
+- **`briefings <name> --off` is enforced again in the daemon.** A briefing job
+  for a member that opted out is refused, and a briefing already waiting when
+  the switch is flipped is dropped, so nothing is typed into its pane. The
+  guards existed in backup copies but were missing from the live daemon.
+
+#### Tests
+
+- `tests/test_brief_once.py` covers a four-job storm producing one prompt, a
+  landed briefing blocking another trigger in the same generation, a new
+  generation getting its own briefing, and a forced job resending.
+
+---
+
+### Work Assignment: Manager First, Supervisor as Fallback (`assigner = "both"`)
+
+#### Added
+
+- **`work backend --assigner both`.** The team can now keep both assignment
+  capacities instead of choosing one: the daemon keeps its ready-but-unassigned
+  manager nudge (the manager assigns first) and the supervisor steps in only as
+  a fallback. `--assigner supervisor` keeps the old single-assigner behaviour
+  (the manager nudge is suppressed); `--assigner manager` (default) is the
+  manager alone.
+- **`work backend --fallback-after SECONDS`.** With `both`, the grace window
+  the manager gets before the supervisor may assign. Defaults to 300 s (longer
+  than the daemon's 180 s assign-nudge cadence, or the supervisor would win the
+  race it is meant to lose), clamped to 1-3600 s; it is refused unless the
+  assigner is `both` and is dropped when the team switches back to `manager` or
+  `supervisor`. Exposed on the roster as `config.work.fallback_after`.
+- `work backend` now reports the active assigner (and the grace window for
+  `both`) in both text and `--json`.
+
+#### Changed
+
+- **The supervisor's assignment row honours the same contract.** It reads
+  `config.work` from the team's `team.json`: `supervisor` assigns at once, while
+  `manager` / `both` / unset wait `fallback_after` (default 300 s) before the
+  fallback fires. This is the supervisor component under
+  `.agents/skills/03_workflow_setup/synapse/herdr_synapse/components/supervisor/`;
+  a running supervisor must be restarted to load it.
+
+#### Tests
+
+- `tests/test_daemon.py::AssignerSwitchTests` proves `both` keeps the manager
+  nudge and never reads as `supervisor`, and covers the grace window's default
+  and clamp.
+- `tests/test_work.py::BackendAssignerCli` covers the CLI write, the refusal
+  outside `both`, and the cleanup on switching away.
+
+---
+
+### Beads-Native: Formula Steps and `--deps` Now Create Real, Ordered Beads
+
+#### Fixed
+
+- **`work add --template` (Tier 4c formulas) is bead-first.** `_add_from_formula`
+  wrote each step with `W.append` (the derived cache) and called `WS.mirror_add`,
+  which is a no-op under `beads_native`. Steps therefore existed only in
+  `work.jsonl`: invisible to `work list`/`work show` (beads-based in native
+  mode), invisible to `work verify` (which iterates beads), and their
+  `T4.gate_add` failed with "has no bead yet". Each step now goes through
+  `_native_append`/`native_write(OP_CREATE)` like a single `work add`.
+- **Native creates with dependencies wire bd's graph.** `add_mirror` resolves
+  dependency W-IDs from the cache's `item.bead_id`, which native mode never
+  populates (beads are found by their `synapse-work-id` label). A bead created
+  natively with `--deps` — or by a formula's step chain — had
+  `dependency_count=0` while the cache claimed an ordered graph. Both create
+  paths now call the new `work_store.sync_bead_deps`, which resolves the bead by
+  label and fails closed on any failed `bd dep add/remove`.
+
+#### Tests
+
+- `tests/test_native_mode.py::FormulaNativeTests` covers both paths with a
+  mocked `bd`: two beads for a two-step formula (each labelled with its W-ID),
+  `bd-2` depends on `bd-1`, the step gate resolves against `bd-2`, and a plain
+  `work add --deps` wires its edge. Both tests fail without the fix.
+
+---
+
+## 0.24.1 (2026-12-02)
+
+### Idle Agent Nudge — Stalled-Worker Detection & 5-Minute Threshold (Corrected)
+
+Changed the idle agent nudge to **only target agents who HAVE work assignments but are idle** (stalled workers). Agents with zero work are NOT nudged.
+
+#### Fixed
+
+- **Correct targeting** — Nudge agents with held items (assigned/in_progress/blocked/changes) who are idle. These are stalled workers needing a push.
+- **Don't nudge truly idle agents** — Agents with ZERO held items are never nudged; they're just waiting for work. Manager sweep handles unassigned work.
+- **5-minute idle threshold** — Constant `IDLE_NUDGE_AFTER_S = 300.0` (5 min). Only agents idle continuously for ≥5 minutes WITH held items get nudged.
+- **Idle duration tracking** — Per-agent idle start time tracked in `self.idle_since`; cleared when agent becomes non-idle or drops work.
+- **Specific guidance** — Nudge names each held item, who it's waiting on, and actionable next step.
+- **Gentle nudge messages** — No panic/escalation. "Do not wait: [specific actions]. Ask manager if needed."
+- **Awaiting-review detection** — `_waiting_on` now recognizes items with `review_by` populated in `in_progress`/`assigned` status as waiting on reviewers (covers `synapse_review:none` cases).
+- **1-minute idle check cadence** — `IDLE_AGENT_INTERVAL_TICKS` reduced from 300s → 60s. Idle agent check runs every minute instead of every 5 minutes.
+
+#### Behavior Changes
+
+- Idle agent nudge now fires ONLY for agents WITH held items.
+- **Awaiting-review items: immediate on 1-min check** (no 5-min delay).
+- **Non-blocked items: after 5+ min continuous idle** (threshold `IDLE_NUDGE_AFTER_S`).
+- Idle agent nudge NEVER fires for agents with zero held items (previously: nudged to "ask for work").
+- Manager sweep (every 5 min) handles unassigned work and idle seats visibility.
+- Direct nudges (60s) unchanged for CHANGES/BLOCKED/QUIET items.
+- Agents awaiting review (like git-plan waiting on git-head, git-helper3 waiting on git-plan) now get specific reviewer-named nudges immediately on the 1-min check.
+
+#### Internal
+
+- Added `self.idle_since: Dict[str, Dict[str, float]]` for per-team, per-agent idle tracking.
+- Tracking only for agents with held items; cleared when idle duration resets or work completes.
+- Cleanup of stale tracking entries for members no longer on team.
+- `IDLE_AGENT_INTERVAL_TICKS = 60` for 1-minute check cadence.
+
+---
+
+## 0.24.0 (2026-12-02)
+
+### Daemon & Nudge System Hardening
+
+Critical fixes to the notifier daemon's nudge pipeline and manager sweep logic.
+
+#### Fixed
+
+- **Direct nudge API corrected** — `_send_direct_nudge` now uses `api.request("agent.prompt", ...)` instead of the non-existent `api.run(["agent", "prompt", ...])` CLI command. Direct messages to owners/reviewers now deliver reliably.
+- **Re-wake threshold reduced** — `MANAGER_NUDGE_REWAKE_S` lowered from 900s (15 min) to 120s (2 min). Urgent items (CHANGES, BLOCKED, QUIET) now re-nudge promptly instead of waiting 15 minutes.
+- **Signature stabilization** — Manager sweep signature no longer includes volatile `"why="` strings (e.g., "quiet for 14h" → "15h"). Now uses only stable identifiers: idle seats, work IDs, unreviewable items, misrouted items, and ask seqs. Eliminates unnecessary re-notifications.
+- **Idle agent nudge unblocked** — Removed early return when no ready work exists. Idle agents holding in-progress/blocked/CHANGES items are now nudged to unblock their work or ask the manager for help, instead of being silently ignored.
+- **New system events registered** — Added `work_changes`, `work_blocked`, `work_quiet` to `SYSTEM_EVENT_DELIVERY` with `"wake": "named"`. These events now properly nudge the affected owner/reviewer instead of being invisible.
+- **Direct nudge format enhanced** — Messages now include "FROM THE LEAD" prefix, actionable commands (`work done`, `work unblock`), and clear escalation path ("get the lead to reassign").
+
+#### Behavior Changes
+
+- Direct nudges for CHANGES/BLOCKED/QUIET items now fire every 60s (daemon tick) directly to owners, not just in the 5-min manager sweep.
+- Idle agent nudge now targets agents with any in-flight work (assigned/in_progress/blocked/changes), not just those with nothing.
+- Manager sweep dedup logic uses stable signature; reason changes no longer trigger re-notifications.
+
+#### Internal
+
+- Cursor comparison logic in `_emit_manager_nudge` clarified with explanatory comment (logic was correct, now documented).
+- Daemon log shows "direct nudge sent" with team/member/item counts for observability.
+
+---
+
 ## 0.23.0 (2026-10-15)
 
 Start with a task and one leader; let the leader research, plan and recruit the

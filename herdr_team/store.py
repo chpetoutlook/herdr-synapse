@@ -381,7 +381,7 @@ SYSTEM_EVENTS = (
     "link_established", "link_broken", "link_read",
     "board_cleared",
     # 0.19: work items, facts, schedules
-    "work_ready", "work_cancelled",
+    "work_ready", "work_orphan", "work_cancelled",
     # 0.23: the daemon's own work nudge. ``work_review`` wakes the named reviewer of a
     # settled item; ``manager_nudge`` wakes the manager whose queue needs judgement.
     # Both report, neither assigns: the manager still decides who gets what.
@@ -389,9 +389,19 @@ SYSTEM_EVENTS = (
     # 0.23: the pending digest for the team's lead -- every item that cannot move on
     # its own, with the command that moves it. Reports and wakes; the lead decides.
     "leader_pending",
+    # The lead's digest of work that is ready-but-unassigned or assigned-but-never-
+    # claimed. The owner and the manager get their own nudges; the lead owns the
+    # outcome and needs to see both gaps in one place.
+    "leader_assignment_gaps",
     # 0.23: the manager's periodic sweep (idle seats, unowned work, verdicts, asks)
     # and the idle seat's own nudge (drive your work, do not wait to be asked).
     "manager_sweep", "idle_agent",
+    # 0.24: direct nudges for owners of items needing action
+    "work_changes", "work_blocked", "work_quiet", "work_awaiting_review_stalled",
+    # A blocked item is a decision, not a waiting room: the lane that puts it to
+    # the manager (or the lead when the manager owns it) so it is ruled, reassigned
+    # or cancelled instead of left waiting on the operator (2026-12-05, W-423).
+    "work_decide",
     "fact_added", "fact_retired", "fact_disputed", "fact_conflict", "fact_resolved", "contradictions_changed",
     "schedule_failed", "schedule_missed",
     "superuser_designated", "superuser_revoked",
