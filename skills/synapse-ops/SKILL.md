@@ -35,9 +35,12 @@ cd C:\Users\LOU\AppData\Local\Programs\herdr-synapse\bin; .\herdr-synapse.cmd <a
 ```
 
 With operator authority granted, plain `herdr-synapse` works from your pane.
-Without it, the superuser launcher can exercise operator actions from an agent
-pane: `.\synapse-superuser.cmd <operator-command>` (detected by process-ancestry
-sweep; every action is audited as `superuser_action`).
+Without it, a **designated** superuser pane can exercise operator actions:
+`.\synapse-superuser.cmd <operator-command>` is the same launcher under another
+name, so designate the pane first (`herdr-synapse superuser designate --pane
+<pane>`). The registry says *which* pane; the process tree, the server's
+session attribution, or a trusted `synapse-superuser` ancestor proves *this
+process is it*. Every action is audited as `superuser_action`.
 
 ## Session rhythm
 

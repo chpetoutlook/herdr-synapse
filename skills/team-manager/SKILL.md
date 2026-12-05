@@ -12,7 +12,7 @@ Manage herdr-synapse teams: bind panes to members, grant/revoke operator authori
 ## Prerequisites
 
 - You are a member of a herdr-synapse team (run `herdr-synapse me` to verify)
-- For operator actions: you must have operator authority (via `operator grant`, superuser agent, or be the human operator)
+- For operator actions: you must have operator authority (via `operator grant`, a designated superuser pane, or be the human operator)
 
 ---
 

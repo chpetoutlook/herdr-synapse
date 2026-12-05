@@ -550,9 +550,8 @@ refusing on a failed lookup would lock the operator out of their own CLI.
 Names the one member that coordinates the team, or with no arguments says who
 it is. Setting one clears any previous holder in the same write, so two
 managers cannot exist. Human only (`_human_only`), so a delegated operator may
-appoint one; `--operator` additionally requires the operator themselves
-(`_strictly_human`), because a delegate may name a manager but may not pass its
-own authority on.
+appoint one; `--operator` passes `_strictly_human`, which a delegate may use
+inside its own team but not outside it.
 
 The designation does not grant operator authority. Existing manager permissions
 include work assignment/review, fact coordination, peer model/profile settings
@@ -590,22 +589,76 @@ JSON `{"team","member","previous","changed","operator"[,"expires_at"]}`.
 responsibilities come from their Mission. In the team view (`prefix+t`),
 action 8 on a member row still toggles the existing designation.
 
-### `operator [list] | grant <name> [--ttl DURATION] [--note TEXT] | revoke <name>`
+### `operator [list] | grant <name> | --all [--ttl DURATION] [--note TEXT] | revoke <name>`
 
 Shows, grants, or withdraws a member's delegation of your authority. This is
 how an agent is allowed to build and run a team end to end: with a grant it
 may write the charter, the team rules, any member's instructions, and the
 project folder, exactly as you can.
 
-Granting is yours alone. A delegated member passes every other operator gate
-but is refused here, so authority cannot be passed on. `--ttl` defaults to 12
-hours and takes the usual durations (`30m`, `2h`); `0` never expires. Both
-grant and revoke append a system record to `all`, so the team sees who holds
-authority, `who` tags the member `acts as operator`, and `doctor` warns while
-any grant is live. `say` is unaffected and stays the operator's alone.
+Granting belongs to the operator; a delegated member may grant inside its own
+team (the entry records `granted_by` and every use is audited) but cannot
+reach outside it. `--all` grants to every current agent member. `--ttl`
+defaults to 12 hours and takes the usual durations (`30m`, `2h`); `0` never
+expires. Both grant and revoke append a system record to `all`, so the team
+sees who holds authority, `who` tags the member `acts as operator`, and
+`doctor` warns while any grant is live. `say` is unaffected and stays the
+operator's alone.
+
+A grant outlives the seat that held it, so `revoke <name>` also accepts a name
+that is no longer a current agent member — a seat that left, was renamed, or
+never rejoined. When a grant is still on record for that name, the grant is
+dropped and the board records `operator_revoked` with `stale: true`; a name
+with no grant at all still refuses `member_not_found`.
 
 JSON: `list` gives `{"team","grants":[{"team","member","granted_at","granted_by","expires_at","note"}]}`;
-`grant` gives that entry; `revoke` gives `{"team","member","revoked":bool}`.
+`grant` gives that entry; `revoke` gives `{"team","member","revoked":bool}`
+and adds `"stale":true` when it dropped a grant for a seat that is no longer
+an agent member.
+
+### `superuser [list] | designate --pane <pane> [--session <id>] [--global] | revoke --pane <pane>`
+
+Shows, grants, or withdraws a pane's designation as a superuser: a harness
+pane that may exercise operator authority without a human at the keyboard.
+The authoritative registry is `<session>/superuser_designations.json`; a
+per-team `superuser-designation.json` is the secondary mirror the daemon reads
+to reroute asks. Designations are unlimited and independent — every active
+entry is honoured — and `designate` is idempotent for the same pane/session.
+`--session` binds a harness session id to the pane; omitting it records the
+pane id as the session id, which is what the server's own `agent_session`
+attribution is then matched against.
+
+A designation is not an `operator grant`: the grant belongs to a roster member
+and is time-boxed; a designation belongs to a pane or harness session and
+lasts until revoked. The pane need not be a roster member of any team.
+
+Designate and revoke pass the operator gate. A per-team designation (the
+default) is team-scoped, so a delegate the operator granted authority may make
+one; `--global` is session-scoped, so it requires the operator or a superuser —
+a plain delegate cannot name one. Both actions append a
+`superuser_designated` system record and an audit line.
+
+`HERDR_PANE_ID` (or the harness session id) only *selects* a candidate
+designation; it is never the authority. The caller must then be confirmed as
+that pane by one of three facts, strongest first:
+
+1. the process tree places the process in the pane
+   (`confirm_pane_ancestry`);
+2. the Herdr server attributes the pane to the caller's harness session id
+   (`pane.list`'s `agent_session.value`, reported by the pane's own agent) —
+   the path for shared-server harnesses such as OpenCode on Windows, where
+   every command descends from the server and the tree is wrong;
+3. a trusted superuser executable (`synapse-superuser.exe`,
+   `synapse_superuser.exe`) is in the caller's ancestry.
+
+A designation that matches but cannot be confirmed refuses `pane_mismatch`;
+it is never silently downgraded to “not a member”. A broken or unreadable
+registry fails closed (it grants nothing).
+
+JSON: `list` gives `{"team","designations":[{"pane_id","session_id",
+"designated_by","designated_at","revoked_at","source"}],"mirror":…}`;
+`designate` gives `{"designated":true,"pane","session"}`; `revoke` gives
+`{"designated":false,"pane","revoked":bool}`.
 
 ### `charter [<team>]`
 
@@ -962,8 +1015,13 @@ in `team.json` under `config`.
 
 | Setting | Default | Off means |
 | --- | --- | --- |
-| `config.pane_labels` | `true` | no `pane.rename` for this team — panes keep the operator's labels |
+| `config.pane_labels` | `false` | no `pane.rename` for this team — panes keep the operator's labels |
 | `config.agent_names` | `false` | no `agent.rename` from any reconcile or hook path |
+
+Both are off by default for the same reason: a pane's label and an agent's name
+are text the operator reads and types in the harness, so writing one is an
+overwrite of a name the operator chose, not a restore. A team created from an
+old template therefore cannot start renaming panes.
 
 `agent_names` is off by default because Herdr drops `agent.name` to `null` for
 every agent on restart, so "the pane has no name" is normal and never evidence
@@ -977,6 +1035,14 @@ overwrites an operator's name; see
 Only three explicit operator commands may still name an agent: `join` of a
 freshly spawned unnamed agent, `rename`, and `bind` of an agent that has never
 carried a name.
+
+When `pane_labels` is on, the rule is still narrower than "rename every pane":
+Synapse writes only onto a pane with no label or one it wrote itself
+(`team:<team>/<role>`). A pane the operator named — `Git-PM`, a console title, a
+shell title — is never overwritten, including by `dissolve`, `remove` or a
+rebind clearing a stale label. `join`, `bind`, `create` and `add`/`--spawn` do
+label the pane they explicitly claim even while the reconcile switch is off,
+because the operator pointed at that pane; the operator's own name still wins.
 
 ## 6. Self and roster views
 
@@ -1867,7 +1933,8 @@ result in a box.
 
 ## 9f. Work items
 
-State: `<team>/work.jsonl`, an append-only event log under `team.lock` (`op`:
+State (default `json` backend): `<team>/work.jsonl`, an append-only event log
+under `team.lock` (`op`:
 `create`, `assign`, `claim`, `block`, `unblock`, `settle`, `review`, `reopen`,
 `close`, `cancel`, `update`; each with `id`, `at`, `by`, `by_via`, `by_gen`).
 The current state is derived by replaying it (`herdr_team.work`); a torn or
@@ -1890,9 +1957,59 @@ appends a `work_ready` system record (wake `named`) for the next owner.
 | `work assign W-N <member>`, `work reopen W-N "<why>"`, `work close W-N [note]`, `work cancel W-N [why]`, `work update W-N [...]` | requester, manager, operator/delegate; `reopen` also a reviewer who did not approve the attempt being reopened | `close` accepts `failed`/`partial`/`in_review` as done; dependency cycles are refused (`work_dep_cycle`); a reopen carries its reason (the defect it names) and a reviewer who approved that attempt is refused (`author_mismatch`) |
 | `work next [--all]` | anyone | the hints addressed to the caller: `{id, attention, for, name, argv, why}` |
 
+**The backend.** `work backend` with no argument reports the store, whether
+beads is reachable, and the assigner. `json` keeps `work.jsonl` authoritative.
+`beads:tier1` … `beads:tier4` keep it authoritative too, with the bead as a
+rigorous mirror (audit trail, dependency graph, priority) and an automatic
+fallback to the JSON store after a verified second miss. `beads:tier4:parallel`
+also writes every operation to the JSON cache so the daemon can verify the two
+against each other.
+
+`work backend --beads-native` (which requires `beads:tier4:parallel`) turns the
+mirror around: the bead becomes authoritative and `work.jsonl` a derived
+op-log. Every item verb reads the native bead and writes through it; reads
+degrade to the cache while `bd` is down, and writes fail closed
+(`NativeWriteError`) instead of drifting from the bead. `--no-beads-native`
+turns it back off.
+
+**Who assigns.** `work backend --assigner manager|supervisor|both` names who
+assigns ready items, default `manager`. Under `both` the manager gets
+`--fallback-after` seconds (default 300, 1–3600) before the supervisor is
+nudged; `--fallback-after` without `both` is a usage error, and leaving `both`
+clears the grace window rather than leaving a stale one behind. Both writes
+are audited (`work_assigner_set`, `beads_native_set`).
+
 Attention codes: `unassigned`, `ready`, `waiting_on_deps`, `owner_absent`,
 `stale_attempt`, `blocked`, `changes_requested`, `quiet` (no change for 2 h),
 `awaiting_review`, `settled_needs_decision`.
+
+**The clock, the attempt, and the native review dimension.** `updated_at` —
+and therefore the `quiet` hint — advances only on a lifecycle comment:
+`ASSIGN:`, `UPDATE:`, `CLAIM:`, `ATTEMPT #`, `REVIEW REQUESTED:`,
+`REVIEW APPROVED:`, `REVIEW CHANGES:`, `RULING:`, `BLOCKED:`, `UNBLOCKED:`,
+`CLOSED:`, `REOPENED:`, `CANCELLED:`. A free-form note or a supervisor
+presentation is not movement, so it cannot postpone the deadline it is
+escalating. A `CLAIM` carries its attempt number: a re-claim after `--changes`
+opens attempt 2 instead of collapsing into the settled attempt 1.
+
+In beads-native mode the bead is authoritative and the event log mirrors it.
+`work done --outcome succeeded` with reviewers is a submission, not an
+approval: the bead stays `in_progress` with the native
+`synapse_review=awaiting` state, so the item reads `in_review`. `--approve`
+closes the bead and sets the state to `none`; `--changes` returns it to
+`in_progress` with `changes`. A closed bead is not claimable
+(`work_not_claimable` — reopen it first, because `bd update --status
+in_progress` would otherwise resurrect finished work), and a new claim clears
+any stale `awaiting`/`changes` state. An item that names `human` as reviewer
+gives the verdict to the manager when the manager is not its owner; an owner
+never reviews its own work.
+
+`work list`, `work next` and the daemon's nudge scan read one `bd list`
+snapshot and reconstruct every row carrying a W-ID in memory, closed rows
+included; the nudge overlay is cached for two minutes. A failed or partial
+settlement closes its bead, so reconstructing that row from its `ATTEMPT #`
+comment is what keeps it visible as `failed`/`partial` instead of the fast
+projection's `done`.
 
 ## 9g. Facts and contradictions
 

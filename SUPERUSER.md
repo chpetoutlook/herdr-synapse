@@ -1,404 +1,243 @@
-# Superuser Agent — Operator Authority from a Harness Pane
+# Superuser Panes — Operator Authority from a Harness Pane
 
 ## Overview
 
-The **Superuser agent** is a special agent kind that can exercise **operator authority** from inside a harness pane (e.g., an OpenCode/Codex/Claude pane). It bypasses the normal human-only gates by using the **process ancestry sweep** to detect a designated "superuser executable" in the process tree.
+A **superuser** is a pane or harness session that has been *designated* in a
+server-side registry. A command that the server can confirm came from that
+pane may exercise operator authority without a human at the keyboard.
 
-This enables an agent to perform operator-only actions (charter, rules, instructions, manager changes, team dissolve) directly from its harness pane, with full audit trail.
+A designation is not a roster role and not an `operator grant`:
+
+| | Operator grant | Superuser designation |
+| --- | --- | --- |
+| Belongs to | a roster member | a pane or harness session |
+| Reaches | one team | one team, or the whole session with `--global` |
+| Expires | after 12 h by default (`--ttl 0` for never) | no expiry; until revoked |
+| Needs membership | yes | no — the pane need not belong to any team |
+| How proven | live grant checked on every use | registry entry **plus** one of three confirmations (below) |
+
+The designation is the authority. Environment variables are only *lookup
+keys*; they never grant anything on their own.
 
 ---
 
 ## Quick Start
 
-### 1. Use the Pre-Built Superuser Launcher
+### 1. Designate the pane
 
-A pre-built superuser launcher is included:
+```bash
+# A pane id, e.g. w1S:p7 (per-team designation)
+herdr-synapse superuser designate --pane w1S:p7
 
-```cmd
-synapse-superuser <command>
+# A global designation: reaches every team in the session
+herdr-synapse superuser designate --pane w1S:p7 --global
+
+# Bind a specific harness session id to the pane as well
+herdr-synapse superuser designate --pane w1S:p7 --session <session-id>
+
+# Inspect and revoke
+herdr-synapse superuser list
+herdr-synapse superuser revoke --pane w1S:p7
 ```
 
-Instead of:
-```cmd
-herdr-synapse <command>
+`designate` and `revoke` pass the operator gate. A per-team designation is
+team-scoped, so a delegate the operator granted authority may make one;
+`--global` is session-scoped and requires the operator or a superuser.
+Designations are unlimited and independent — every active entry is honoured —
+and `designate` is idempotent for the same pane or session.
+
+### 2. Use the pane
+
+Any command run from that pane — with `HERDR_PANE_ID`, or the harness session
+id, present in its environment — is resolved as the designated superuser. The
+pre-built `bin/synapse-superuser.cmd` launcher is provided as a convenience,
+but it is byte-for-byte the ordinary `herdr-synapse.cmd` launcher: it is **not**
+an authority token. The designation is what matters.
+
+### 3. Verify
+
+```bash
+herdr-synapse me
+herdr-synapse superuser list --json
 ```
 
-**Example:**
-```cmd
-# Set team charter (operator-only)
-synapse-superuser charter --set "Our team builds reliable Windows ports."
-
-# Set member instructions (operator-only)
-synapse-superuser instructions synapse3 --set "Verify all acceptance criteria against live server."
-
-# Appoint a manager (operator-only)
-synapse-superuser manager synapse1
-
-# Dissolve team (operator-only)
-synapse-superuser dissolve --yes
-```
+`me` reports the resolved author (`name`, `kind`, `via`). A board record from
+that seat carries `kind: "superuser"` and an `origin` naming the confirmed
+`pane_id` and `session_id`.
 
 ---
 
-## How It Works
+## How authority is confirmed
 
-### The Ancestry Sweep (W-1 Fix)
+A designation matches only when the caller presents a pane id or harness
+session id that selects it. The caller must then be confirmed as that pane by
+one of three facts, strongest first:
 
-When you run a command from **outside** any Herdr pane (the "outside" tier), the identity resolver:
-1. Gets the Windows process table
-2. Walks your process ancestry from current PID up to root
-3. Checks each executable name against `SUPERUSER_EXE_VARS`
-4. If **any ancestor** matches → you get `superuser=True`
+1. **The process tree** places the process in the pane
+   (`confirm_pane_ancestry`). This is a kernel fact and cannot be forged.
+2. **The Herdr server's session attribution**: the pane's own agent reported
+   the same harness session id this process carries (`pane.list` →
+   `agent_session.value`). This is the path for shared-server harnesses such
+   as **OpenCode on Windows**, where every command descends from the server
+   and from whichever pane happened to start it, so the tree is not merely
+   unavailable — it is wrong.
+3. **A trusted executable in the caller's ancestry**: a process named
+   `synapse-superuser.exe` or `synapse_superuser.exe`
+   (`platform_compat.SUPERUSER_EXE_VARS`). This is the original W-16 marker
+   and still works where such a process is actually the interpreter.
 
-### Default Superuser Executables
+The designated pane must also be a real pane on the current session
+(`pane.list`). If a designation matches but none of the three facts confirms
+it, the command is refused `pane_mismatch` — never silently downgraded to
+“not a member”. A broken or unreadable registry fails closed: it grants
+nothing. The whole path is skipped under `pytest` (`_in_test_environment`).
 
-```python
-# In platform_compat.py
-SUPERUSER_EXE_VARS = (
-    "synapse-superuser.exe",
-    "synapse_superuser.exe",
-)
-```
-
-The pre-built `synapse-superuser.cmd` launcher uses the first name.
-
----
-
-## What You Get
-
-| Capability | Normal Agent | Superuser |
-|------------|--------------|-----------|
-| Post to board | ✅ | ✅ |
-| Read board/charter | ✅ | ✅ |
-| Claim/do work | ✅ | ✅ |
-| **Set charter** | ❌ | ✅ |
-| **Set rules/instructions** | ❌ | ✅ |
-| **Appoint manager** | ❌ | ✅ |
-| **Dissolve team** | ❌ | ✅ |
-| **Operator grants** | ❌ | ✅ |
-| **Charter/rules edits** | ❌ | ✅ |
+Why not trust `HERDR_PANE_ID` alone: it is an environment variable, so a
+caller can point it at another pane. Measured on the live server
+(2026-10-30), a non-member pane that set another pane's `HERDR_PANE_ID` was
+granted authority over two teams it did not belong to. Requiring a
+server-side fact is what closes that hole. The residual risk of confirmation
+2 is stated plainly: the claim is still the harness session id in the
+environment, which `pane list` can show; it is weaker than the process tree
+and stronger than a bare pane variable. Without it, every designated OpenCode
+seat on Windows would be unusable — its CLI would refuse `pane_mismatch` on
+every call, including `superuser revoke`.
 
 ---
 
-## Audit Trail
+## What you get
 
-Every superuser action is logged with `superuser_action` event:
+| Capability | Ordinary agent | Superuser |
+| --- | --- | --- |
+| Post to the board, read the charter | ✅ | ✅ |
+| Claim and settle work | ✅ | ✅ |
+| Set the charter | ❌ | ✅ |
+| Set rules and instructions | ❌ | ✅ |
+| Appoint a manager | ❌ | ✅ |
+| Grant or revoke operator authority | ❌ | ✅ |
+| Designate or revoke a superuser pane | ❌ | ✅ (`--global` included) |
+| Dissolve a team, remove members, wipe | ❌ | ✅ |
+
+A superuser can pass authority on; delegate chains record `granted_by` and
+every use is audited.
+
+---
+
+## Audit trail
+
+Every superuser action is written as a `superuser_action` audit event, and a
+designation or revocation also appends a `superuser_designated` system record
+to the board. A resolved author records where the authority came from:
 
 ```json
 {
-  "event": "superuser_action",
-  "author": "synapse2",
+  "kind": "superuser",
   "via": "outside",
-  "action": "charter set",
-  "resolved": "synapse2",
-  "via": "outside"
-}
-```
-
-This appears in:
-- Team audit log (`audit.jsonl`)
-- Board as a system record
-
----
-
-## Custom Superuser Executables
-
-### Per-Team Config (Future)
-
-In team config (`team.json`):
-```json
-{
-  "config": {
-    "work": {
-      "superuser_exes": ["my-superuser.exe", "custom-agent.exe"]
-    }
+  "origin": {
+    "designation_source": "designation",
+    "pane_id": "w1S:p7",
+    "session_id": "…"
   }
 }
 ```
 
-### Add Your Own Executable
-
-1. Rename/copy the launcher:
-   ```cmd
-   copy herdr-synapse.cmd my-superuser.cmd
-   ```
-
-2. Add to team config (when implemented) or use default names.
+The authority write itself appears in the team's `audit.jsonl` and, where it
+is a board event, in `board.jsonl`.
 
 ---
 
-## Security Model
+## Storage
 
-| Aspect | Details |
-|--------|---------|
-| **Detection** | Process ancestry (kernel fact, cannot be forged) |
-| **Scope** | Ancestry-wide (any depth) — wrapper depth cannot bypass |
-| **Audit** | Every action logged as `superuser_action` |
-| **Operator path** | Unchanged — human in plain shell keeps `outside` tier |
-| **Test env** | Sweep skipped when `pytest` detected |
+| File | Role |
+| --- | --- |
+| `<session>/superuser_designations.json` | **Authoritative** registry (`DesignationRegistry`): pane/session, who designated it, when, revoked-at, source |
+| `<team>/superuser-designation.json` | Secondary per-team mirror the daemon reads to reroute asks |
+| `<session>/superuser-designation.json` | Mirror for a `--global` designation |
+
+Designations survive daemon and server restarts; they are not tied to a
+terminal process. Revoking one marks the registry entry revoked and removes
+the mirror.
 
 ---
 
-## Verification
+## Security model
 
-Check if your pane is recognized as superuser:
-
-```cmd
-synapse-superuser me
-```
-
-Look for:
-```
-via: cli
-kind: superuser
-```
-
-Or check the author in a board post:
-```json
-{
-  "from": "synapse2",
-  "kind": "superuser",
-  "origin": { "via": "outside", "verified": false }
-}
-```
+| Aspect | Detail |
+| --- | --- |
+| Detection | Registry entry **and** one of: process tree, server session attribution, trusted executable |
+| Scope | One pane/session per designation; unlimited designations; `--global` spans the session |
+| Env vars | Lookup keys only — a forged `HERDR_PANE_ID` alone grants nothing |
+| Mismatch | `pane_mismatch` (refused and audited), never “not a member” |
+| Broken registry | Fails closed |
+| Audit | Every action as `superuser_action`; designation/revoke also a board record |
+| Revocation | Immediate; `superuser revoke --pane <id>` |
+| Test environment | The designation path is skipped under `pytest` |
 
 ---
 
 ## Troubleshooting
 
 | Issue | Fix |
-|-------|-----|
-| "not_a_member" from harness pane | Ensure you're running `synapse-superuser` (not `herdr-synapse`) |
-| Sweep not detecting | Check process name: `tasklist | findstr synapse-superuser` |
-| Audit not showing | Check `audit.jsonl` in team folder |
-| Still getting author_mismatch | Verify executable name matches `synapse-superuser.exe` or `synapse_superuser.exe` |
+| --- | --- |
+| `pane_mismatch` | The registry matches but the caller could not be confirmed. Check `HERDR_PANE_ID` / the harness session id, and that the pane id exists on this session (`pane list`). On OpenCode/Windows this normally means the session id is missing. |
+| `not_a_member` | The pane is not designated, or the designation is for a different pane. Run `herdr-synapse superuser list`; a designation is not an `operator grant`. |
+| Designation “does nothing” | `synapse-superuser.cmd` alone grants nothing. Designate the pane, then run from that pane. |
+| A pane was re-created | A new terminal can get a new pane id; re-designate the new pane. |
+| Stale designation after a seat left | Revoke by pane id; designations do not depend on roster membership. |
+| Audit missing | Superuser writes go to the team's `audit.jsonl`; check the team the command resolved (`--team`). |
 
 ---
 
-## Related Files
+## What a superuser is not
+
+There is **no `resolve` command**, no `config.superuser` block, and no
+built-in autonomous cross-team resolution engine. A superuser is a seat that
+can run the operator's commands; whatever autonomy it shows is the agent
+running in that pane following its instructions. Cross-team coordination is
+done with the ordinary commands:
+
+```bash
+# Read another team's work
+herdr-synapse --team <other> work list --all
+herdr-synapse --team <other> board --new
+
+# Speak to another team's seat or its manager
+herdr-synapse --team <other> post --to team:<other> "…"
+herdr-synapse --team <other> post --to <member> "…"
+
+# Lend authority to a seat for a bounded time
+herdr-synapse --team <other> operator grant <member> --ttl 2h --note "…"
+```
+
+`operator grant --all --team <team> [--ttl D] [--note T]` grants every current
+agent member of that team in one call (each grant is announced and audited).
+
+---
+
+## Related files
 
 | File | Purpose |
-|------|---------|
-| `platform_compat.py` | `SUPERUSER_EXE_VARS` definition |
-| `identity.py` | `_is_superuser_process()`, `_superuser_exes_for_team()`, `_tier_outside()` |
-| `identity.py` | `Author.superuser` field |
-| `cmd_roster.py` | `_human_only()` superuser check |
-| `charter.py` | `require_human()` superuser check |
-| `bin/synapse-superuser.cmd` | Pre-built superuser launcher |
-
----
-
-## Advanced Capabilities: Autonomous Resolution Engine (New)
-
-The Superuser-Synapse agent can now operate as an **Autonomous Resolution Engine** — proactively scanning, analyzing, and resolving issues across teams without human intervention.
-
-### Core Capabilities
-
-| Capability | Description |
-|------------|-------------|
-| **Message Scanning** | Continuously scans all board messages across teams for human-directed requests, blockers, and escalations |
-| **Adversarial Collaborative Dialogue** | Engages in structured adversarial dialogue with agents to challenge assumptions, expose hidden assumptions, and converge on truth |
-| **Root Cause Analysis** | Traces blockers to root causes using board history, work item dependencies, and agent interactions |
-| **Adjudication** | Resolves conflicts between agents, makes binding decisions on disputed technical choices |
-| **Solution Path Finding** | Generates and validates solution paths, including trade-off analysis and risk assessment |
-| **Blocker Resolution** | Actively unblocks agents by reassigning work, granting authority, reassigning panes, escalating to humans |
-| **Cross-Team Operations** | Operates across multiple teams simultaneously, coordinating dependencies and shared resources |
-| **Drive to Completion** | Drives work items from claim through settlement, ensuring nothing stalls |
-
-### Autonomous Resolution Loop
-
-The Superuser agent runs a continuous resolution loop:
-
-```
-SCAN → ANALYZE → ADJUDICATE → RESOLVE → VERIFY → DRIVE
-```
-
-1. **SCAN** — Poll all team boards for: human escalations, agent blockers, stalled work, conflicts, unanswered questions
-2. **ANALYZE** — Correlate blockers with work dependencies, agent capacity, charter constraints, resource availability
-3. **ADJUDICATE** — For conflicts: hear all sides, apply charter/rules, make binding decision with audit trail
-4. **RESOLVE** — Execute resolution: grant authority, reassign work, unbind/rebind panes, escalate to human
-5. **VERIFY** — Confirm resolution effective: work unblocked, agents moving, tests passing
-6. **DRIVE** — Ensure work progresses: nudge stalled agents, reassign stalled work, update status
-
-### Cross-Team Operations
-
-The Superuser agent operates **across all teams** in the session:
-
-| Operation | Scope |
-|-----------|-------|
-| Message scanning | All team boards in session |
-| Blocker detection | All work items across teams |
-| Authority grants | Any team in session |
-| Pane bindings | Any team, any pane |
-| Cross-team dependencies | Track and resolve inter-team blockers |
-| Resource coordination | Balance agent capacity across teams |
-
-### Adversarial Collaborative Dialogue Protocol
-
-When agents disagree or are blocked, the Superuser initiates structured dialogue:
-
-```
-CHALLENGE → DEFEND → PROBE → CONVERGE → DECIDE
-```
-
-1. **CHALLENGE** — Superuser poses adversarial question to expose assumptions
-2. **DEFEND** — Agent presents evidence, reasoning, alternatives
-3. **PROBE** — Superuser drills into weak points, asks for evidence
-4. **CONVERGE** — Parties converge on facts, eliminate false paths
-5. **DECIDE** — Superuser issues binding adjudication with audit trail
-
-### Driving to Completion
-
-The Superuser actively drives work to completion:
-
-| Action | Trigger |
-|--------|---------|
-| Nudge stalled agents | Work item stale > threshold |
-| Reassign stalled work | Agent inactive > threshold, work critical |
-| Grant emergency authority | Blocker requires operator action |
-| Escalate to human | Conflict unresolvable, charter violation |
-| Close stale work | Work abandoned, no path forward |
-
-### Running the Autonomous Resolution Engine
-
-```cmd
-# Start the autonomous resolution engine (runs continuously)
-synapse-superuser resolve --continuous --all-teams
-
-# Run one resolution cycle across all teams
-synapse-superuser resolve --once --all-teams
-
-# Target specific team
-synapse-superuser resolve --once --team synapsem
-
-# Dry run (show what would be done)
-synapse-superuser resolve --dry-run --all-teams
-```
-
-### Configuration
-
-```json
-// In team config (team.json) or global config
-{
-  "config": {
-    "superuser": {
-      "enabled": true,
-      "scan_interval_sec": 30,
-      "stall_threshold_min": 15,
-      "auto_grant_authority": true,
-      "cross_team_enabled": true,
-      "adversarial_dialogue_enabled": true,
-      "max_adjudication_rounds": 3,
-      "escalation_path": ["superuser", "human_operator"]
-    }
-  }
-}
-```
-
-### Audit & Governance
-
-All Superuser actions are audited with enhanced events:
-
-| Event | Description |
-|-------|-------------|
-| `superuser_scan` | Periodic scan completed |
-| `superuser_adjudicate` | Conflict adjudicated |
-| `superuser_resolve` | Blocker resolved |
-| `superuser_grant` | Authority granted |
-| `superuser_reassign` | Work reassigned |
-| `superuser_escalate` | Escalated to human |
-| `superuser_drive` | Work driven forward |
-
-### Governance & Safety
-
-| Guard | Mechanism |
-|-------|-----------|
-| **Human override** | Human can always `revoke` superuser authority |
-| **Audit trail** | Every action logged with `superuser_*` events |
-| **Charter compliance** | All decisions checked against team charter |
-| **Escalation path** | Unresolvable → human operator |
-| **Rate limits** | Max actions per interval configurable |
-| **Dry-run mode** | Test resolutions without executing |
-
----
-
-## Cross-Team Workflow Example
-
-### Scenario: Cross-Team Dependency Blocker
-
-```
-Team A (synapsem) blocked on Team B (agentstack) API change
-         ↓
-Superuser detects blocker on Team A work item W-42
-         ↓
-Superuser scans Team B board → finds related work W-17
-         ↓
-Superuser initiates adversarial dialogue with Team B lead
-         ↓
-Adversarial dialogue exposes: Team B can provide stub in 2h
-         ↓
-Superuser grants Team A temporary authority to mock API
-         ↓
-Team A unblocked, continues work
-         ↓
-Superuser drives both teams to completion
-         ↓
-Verification: both work items settled, tests pass
-```
+| --- | --- |
+| `herdr_team/superuser_designations.py` | `DesignationRegistry`: authoritative storage, idempotent designate, revoke, list |
+| `herdr_team/identity.py` | `_designated_superuser_author`, `_designated_pane_confirmed`, `_is_superuser_process`, `Author.superuser` |
+| `herdr_team/platform_compat.py` | `SUPERUSER_EXE_VARS`, `panes_for_session_ids`, `session_ids_in_env` |
+| `herdr_team/cmd_roster.py` | `_run_superuser` (`list`/`designate`/`revoke`), `_strictly_human`, `_human_only` |
+| `herdr_team/charter.py` | `require_human()` superuser check |
+| `bin/synapse-superuser.cmd` | Convenience launcher (identical to `herdr-synapse.cmd`; not an authority token) |
 
 ---
 
 ## Summary
 
-The Superuser agent is now a **full Autonomous Resolution Engine** that:
-
-1. **Scans** all messages across teams for human escalations & agent blockers
-2. **Engages** in adversarial collaborative dialogue to find truth
-3. **Adjudicates** conflicts with binding decisions
-4. **Finds root causes** of blockers using board history & dependencies
-5. **Finds solution paths** with trade-off analysis
-6. **Unblocks** agents via authority grants, pane rebinds, work reassignment
-6. **Operates across teams** — coordinates cross-team dependencies
-7. **Drives to completion** — actively pushes work from claim to settlement
-6. **All actions audited** with `superuser_*` events
-
-The Superuser agent is now a **genuine autonomous resolution engine** that works across teams to keep all agents unblocked and driving to completion.
-
-You can now grant operator authority to **all team members at once**:
-
-```cmd
-# Grant to all agents in team (permanent)
-herdr-synapse operator grant --all --team synapsem --ttl 0
-
-# With TTL and note
-herdr-synapse operator grant --all --team synapsem --ttl 24h --note "Sprint deployment authority"
-```
-
-**What happens:**
-1. Iterates all agent members (non-human, not-left)
-2. Grants each operator authority with same TTL/note
-3. Posts board announcement for each + summary
-4. Audits each grant individually + summary
-
-**Individual grants still work:**
-```cmd
-herdr-synapse operator grant synapse3 --team synapsem --ttl 2h --note "Review sprint"
-```
-
-## Related Skills
-
-| Skill | Purpose |
-|-------|---------|
-| `synapse-ops` | Complete operational interface for all synapse operations |
-| `team-manager` | Team administration focus |
-| `synapse-superuser` | Superuser agent launcher |
-
----
-
-## Summary
-
-1. **Use `synapse-superuser` instead of `herdr-synapse`** when you need operator authority
-2. The sweep detects it **automatically** via process ancestry
-3. All actions are **audited** as `superuser_action`
-4. **No config needed** — works out of the box with the pre-built launcher
-5. **Grant to all agents at once** with `herdr-synapse operator grant --all --team <team>`
+1. **A designation grants authority**, not a launcher and not an environment
+   variable.
+2. The registry (`<session>/superuser_designations.json`) says *which* pane;
+   the process tree, the server's `agent_session` attribution, or a trusted
+   `synapse-superuser.exe` ancestor proves *that this process is it*.
+3. Designations are unlimited, per-pane/session, do not expire, and survive
+   restarts; `superuser list` shows them and `superuser revoke` ends one
+   immediately.
+4. Every action is audited as `superuser_action`; a mismatch is refused
+   `pane_mismatch`, never silently downgraded.
+5. There is no separate autonomous resolution engine — a superuser runs the
+   normal operator commands.

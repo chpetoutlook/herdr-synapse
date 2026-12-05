@@ -51,7 +51,7 @@ holds `daemon.json`, `daemon.log`, `who.json`, `kinds.json`, `view.json`,
 | Manage one member | `prefix+t`, Enter on a member: a numbered menu with rename, change its goal, send the goal now, remove it (with or without keeping its Herdr agent name), and go to its pane. Rename and goal are pre-filled and validated before anything is written; remove asks `y` (Enter is deliberately not yes). Rename and remove require operator authority. A member whose agent is missing or unsettled refuses rename, send and focus, because its pane is stale | `rename`, `brief <name> --set`, `brief <name>`, `remove`, `focus` |
 | Remove, leave | `prefix+t` → Enter on the member → 4, or console `/remove name` (asks y/n) | `remove <team> <name> [--keep-name]` requires the operator or a delegate (clears tokens and label, clears the Herdr name unless `--keep-name`, keeps a tombstone); `leave` remains available from the member's own pane |
 | Re-attach a missing member | | `bind <team> <name> <target>`: refuses a kind mismatch unless the member is `kind_changed`, refuses a terminal another team claims, bumps the generation, re-applies name, label, tokens, clears the stale label on the old pane, records the target's harness session, posts `member_restarted` |
-| Let an agent build and run teams | | `operator grant <name> [--ttl 2h]` (yours alone; a delegate cannot pass it on): that member may then write the charter, the rules, any member's instructions and the project folder. Every use is audited as `operator_action`, the grant is announced on the board, `who` tags the member, and `doctor` warns while it is live. `operator revoke <name>` ends it |
+| Let an agent build and run teams | | `operator grant <name> [--ttl 2h]` (the operator's, or a delegate's inside its own team — the entry records `granted_by`): that member may then write the charter, the rules, any member's instructions and the project folder. Every use is audited as `operator_action`, the grant is announced on the board, `who` tags the member, and `doctor` warns while it is live. `operator revoke <name>` ends it, including a grant whose seat has since left the roster |
 | Reopen a member's own conversation | `prefix+t`, Enter on the member, 7: shows the command | `resume <name>` from a shell pane (human only): runs the command Herdr's own restore would use for the session the roster recorded, in the member's directory, replacing the shell; the notifier rebinds the member to that pane by the session. Covers all 17 sources Herdr ships an integration for (`docs/cli.md` section 4), pi and omp by absolute path rather than id. `--print` only shows it. Never `--continue`: that picks by directory or recency and can bring back another member's conversation |
 | Dissolve | | `dissolve <team> --yes` (mandatory flag; human only; archives the team, clears tokens and labels, keeps the agents' Herdr names) |
 | Several teams | console `/use team` | `use <team>` sets the default team for human posts; `teams` lists teams and whether their session runs (works offline); `create --use` makes a second team the default at creation |
@@ -266,8 +266,10 @@ histories.
   the operator sees in Claude Code (or any harness) is the one that survives a
   restart. On, the roster may give an agent its roster name, and only as a
   *first* naming of an agent that has never carried one. `config.pane_labels`
-  (default `true`) governs `pane.rename` the same way. A team whose pane titles
-  are the operator's own sets both to `false`.
+  (default `false`) governs `pane.rename` the same way, and even when on it
+  writes only onto an unlabelled pane or one carrying Synapse's own
+  `team:<team>/<role>`; a pane the operator named is left alone. A team whose
+  pane titles are the operator's own sets both `false` (the default).
 - When Herdr reports no `agent.name` — it does for every agent after a restart —
   the pane's `terminal_title_stripped`, then its `label`, then its
   `terminal_title`, is normalised and adopted into the roster. A value that is
@@ -478,6 +480,19 @@ daemon restart. `nudge --force` is the deliberate retry. Long holds (dialog,
 focused, draft, blocked) toast you after 10 min; `kind_unverified`,
 `kind_mismatch`, and `pair_budget` toast once an hour.
 
+**A question from the lead, the manager, or a plan member is escalated
+directly.** When the team lead, its manager, or a `plan`-role member has a
+`question`, `blocked` or `request` post addressed to `human` that stays
+unanswered for 10 minutes (`LEAD_QUESTION_ESCALATE_S`), the daemon sends one
+operator notification — `<n> questions unanswered >10 min` — naming the
+questioner, each post seq and the reply command. It sends one toast per open question, then at most once per
+30 minutes (`LEAD_ESCALATE_REPEAT_S`); a newly aged question still goes out on
+the next poll, an answered or dismissed one is forgotten, and only a toast the
+notifier reports `shown` is stamped (a disabled notifier keeps retrying). The
+scan runs every 30 s over the last 2000 board records
+(`LEAD_ESCALATE_POLL_S`, `LEAD_ESCALATE_LOOKBACK`) and logs its walk only
+under `HERDR_TEAM_LEAD_ESCALATE_DEBUG=1`.
+
 ### Where to read why something did not land
 
 Holds are not in the ledger. They are in
@@ -528,7 +543,8 @@ manager coordination rights remain; it confers no operator authority.
 Every operator/delegate gate is unchanged, and `--operator`
 is the one way to add the operator's writing powers, through the existing grant
 with its expiry and audit. Appointing is `_human_only` (a delegate may);
-granting is `_strictly_human` (a delegate may not).
+`--operator` passes `_strictly_human`, which a delegate may use inside its own
+team and never outside it.
 
 What it changes:
 
@@ -1017,6 +1033,10 @@ to the foreground client; `herdr` shows an in-app toast; `off` records
 `disabled`. Every attempt is written to the board as a `toast` system
 record and to the attention file that `inbox --human` reads. Mute does not
 suppress toasts.
+
+A question from the lead, the manager, or a `plan` member that stays unanswered
+for 10 minutes toasts once and then at most once per 30 minutes, rather than on
+every 30 s scan; see the delivery section above for the exact cadence.
 
 **Verified**: HP-01 to HP-14 (all three delivery modes), HP-06 and HP-07,
 UI-01, UI-02 (peek never makes the console look like an agent).

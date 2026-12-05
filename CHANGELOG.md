@@ -15,8 +15,9 @@
   keeps the name it had.
 - **New `config.agent_names` switch, default `false`.** Off means no reconcile
   or hook path may call `agent.rename` at all. `config.pane_labels`
-  (default `true`) governs `pane.rename` the same way. Set both to `false` on a
-  team whose pane titles are the operator's.
+  (also default `false`) governs `pane.rename` the same way. Both are off
+  unless a team explicitly opts in, so a team created from an old template
+  cannot start renaming panes.
 
 #### Fixed
 
@@ -55,6 +56,205 @@
   `tests/test_hooks.py` `ReconcileDetectedTests`, `tests/test_cmd_ui.py`
   `LabelConsolePaneTests`, and
   `tests/test_canvas_awareness.py::Notifier::test_a_requeued_briefing_refreshes_the_lines_it_already_holds`.
+
+### Lead-Question Escalation: One Toast, Then a 30-Minute Reminder
+
+#### Fixed
+
+- **An unanswered lead/plan question no longer toasts on every scan.** The
+  escalation scan re-walks its window every 30 s, so an operator who did not
+  answer got the identical notification every 30 s — 120 an hour, all for one
+  question. A question is now toasted once, then at most once per
+  `LEAD_ESCALATE_REPEAT_S` (1800 s); a newly aged question still goes out on
+  the next poll, and an answered or dismissed question is forgotten.
+- **The reminder rides the daemon's monotonic clock, not wall time.** Wall
+  time still ages a question (its `ts` is wall time), but a clock step must
+  not replay or mute a reminder.
+- **Only a toast the notifier reports `shown` is stamped**, so a disabled
+  notifier keeps retrying instead of silently swallowing the escalation.
+
+#### Tests
+
+- `tests/test_daemon.py` `LeadEscalateCadenceTests` — a waiting question is
+  toasted once, not on every poll, and the same question toasts again after
+  the repeat interval.
+
+### Operator Grants: a Grant Whose Seat Left Can Be Revoked
+
+#### Fixed
+
+- **`operator revoke <name>` now drops a grant whose member is no longer an
+  active agent member.** The grant outlives the seat: the member leaves, is
+  renamed, or never rejoins, and the delegation stayed on record with no one
+  to use it — and no way to remove it, because revoke demanded roster
+  membership. A current agent member still takes the ordinary path; a name
+  with no grant at all still refuses `member_not_found`.
+- The stale revoke appends `operator_revoked` with `stale: true` and audits
+  the grant as stale; JSON gains `"stale": true`.
+
+#### Tests
+
+- `tests/test_operator.py`
+  `test_a_stale_grant_can_be_revoked_after_its_member_leaves` and
+  `test_revoking_a_name_with_no_grant_still_fails`.
+
+### Operator Grants: a Delegate May Grant Inside Its Own Team
+
+#### Changed
+
+- **The gate that guards granting now takes a scope.** `_strictly_human` with
+  `scope="team"` — `operator grant`, `operator revoke`, `manager --operator` —
+  admits a member that already holds an operator grant; `scope="session"` — a
+  `--global` superuser designation, which reaches outside the team — stays with
+  the operator or a superuser. Before this, a delegate that could appoint a
+  manager could not empower a seat to rule, so the team still needed the
+  operator in the loop for the one act that unblocks it.
+- **The grant records `granted_by`**, so a chain of delegation is visible, and
+  every use of a delegated grant is still audited.
+
+#### Tests
+
+- `tests/test_delegate_authority.py`
+  `test_the_delegate_may_hand_the_authority_on_inside_its_own_team` and
+  `tests/test_operator.py`
+  `test_a_delegate_cannot_pass_its_authority_outside_its_own_team`.
+
+### Designated Superusers: Confirmed by the Server, Not by an Environment Variable
+
+#### Fixed
+
+- **A designated pane is now confirmed on Windows where the process tree
+  cannot be.** The tree descends from the shared server for OpenCode, so the
+  old check refused every designated OpenCode seat on every call, including
+  `superuser revoke`. `_designated_pane_confirmed` now accepts, strongest
+  first: the process tree; the Herdr server's own attribution of the pane's
+  harness session id (`pane.list` → `agent_session.value`); or a trusted
+  `synapse-superuser.exe` ancestor.
+- `HERDR_PANE_ID` and the harness session id only *select* a candidate
+  designation; they are never authority. A matching designation that cannot
+  be confirmed refuses `pane_mismatch`; a broken registry fails closed.
+- **Designations are unlimited and independent**, one per pane/session, and
+  last until revoked.
+
+#### Tests
+
+- `tests/test_identity_authority.py`
+  `test_a_designated_pane_is_confirmed_by_the_servers_session_attribution`
+  and `test_a_forged_designated_pane_is_still_refused`.
+
+### Beads-Native Work: Submission Is Not Approval; a Closed Bead Is Not Claimable
+
+#### Fixed
+
+- **`work done --outcome succeeded` with reviewers no longer closes the
+  bead.** A submission now leaves the bead `in_progress` with the native
+  `synapse_review=awaiting` state, so the item reads `in_review`. Approval
+  closes the bead and clears the state to `none`; `--changes` returns it to
+  `in_progress` with `changes`.
+- **`work claim` refuses a closed bead** with `work_not_claimable` (reopen
+  it first). `bd update --status in_progress` would otherwise resurrect
+  finished work; this is what brought approved W-418 back as in_progress.
+- **A new claim clears any stale `awaiting`/`changes` review state**, and a
+  missing `synapse-review-by` label is repaired from the item's declared
+  reviewers before settling, so a submitted item cannot read back as done.
+- **A `CLAIM` carries the attempt number the bead will record.** A re-claim
+  after `--changes` is attempt 2; previously every CLAIM comment said `n=1`
+  and the item read `changes_requested` forever (W-425).
+
+#### Tests
+
+- `tests/test_native_mode.py` — `test_review_uses_native_state_dimension`,
+  `test_a_claim_on_a_closed_bead_is_refused_before_bd_update`,
+  `test_a_claim_after_approval_is_a_phantom`,
+  `test_a_reclaim_before_settling_keeps_one_attempt`,
+  `test_a_claim_after_changes_starts_a_new_attempt`, and
+  `test_a_claim_event_carries_the_attempt_number_the_bead_will_record`.
+
+### Work Reads: One Batch, a Truthful Clock, and Failed Settles That Stay Visible
+
+#### Changed
+
+- **`work list`, `work next` and the daemon's nudge scan read one `bd list`
+  snapshot** and reconstruct every row carrying a W-ID in memory instead of
+  issuing several subprocesses per item. The nudge overlay is cached for two
+  minutes, which covers the 60 s and 300 s nudge intervals.
+
+#### Fixed
+
+- **A failed or partial settlement is no longer hidden by its closed bead.**
+  The fast projection maps every closed bead to `done` and the native overlay
+  only replaced active rows, so an item that needed adjudication vanished from
+  `work list`, the daemon and the supervisor. Every W-ID row is reconstructed,
+  closed rows included.
+- **Only lifecycle comments advance `updated_at`** — `ASSIGN:`, `UPDATE:`,
+  `CLAIM:`, `ATTEMPT #`, `REVIEW REQUESTED:`, `REVIEW APPROVED:`,
+  `REVIEW CHANGES:`, `RULING:`, `BLOCKED:`, `UNBLOCKED:`, `CLOSED:`,
+  `REOPENED:`, `CANCELLED:`. A free-form note or a supervisor presentation is
+  not movement, and counting it postponed the very deadline the note was
+  escalating (S2-7 rehearsal: a 7-minute deadline measured 417 s because
+  three presentation notes had advanced the clock).
+
+#### Tests
+
+- `tests/test_native_mode.py::BatchReadTests`
+  `test_a_failed_settle_is_not_hidden_by_the_closed_bead` and
+  `test_a_supervisor_note_does_not_move_the_work_clock`.
+
+### Work Cache: Repaired From Beads Between Rebuilds
+
+#### Fixed
+
+- **`work sync --pull` adopts a bead minted after the last rebuild.** The
+  pull only ever mapped items already in the cache, so a valid bead with no
+  cache row stayed invisible until another rebuild (W-437..W-446, ten items
+  on 2026-12-05). The same `bd list` already names it, so adoption costs no
+  extra round-trip; adopted ids are reported (`adopted`) and left out of
+  `pulled`.
+- **A cache row whose bead already closed can be repaired.** The native write
+  seam refuses a transition it considers impossible, so a row that fell behind
+  a closing bead could not be settled by any verb and kept `work verify`
+  critical forever (W-427). `sync --pull` and the daemon's verify pass now
+  append the same terminal ruling a rebuild would, and report it as
+  `repaired`.
+- **A rebuild carries events written while it ran.** The whole-file rewrite
+  truncated in place, discarding anything appended between its `bd list`
+  snapshot and the swap; the create of W-427 was lost that way. The rebuild
+  now replays the concurrent tail into a temp file and swaps it in with
+  `os.replace`, so a create that raced the snapshot is not double-applied.
+- **`work verify` names duplicate work ids.** A bead that inherits its
+  parent's `synapse-work-id:` label answers to the parent's W-ID, collapsing N
+  tasks into one register row. `verify` reported this only as status/assignee
+  mismatches (the `git` team: 32 children of W-428); it now names the shared
+  id and the beads carrying it.
+
+#### Tests
+
+- `tests/test_native_mode.py::RebuildCarryTests`,
+  `::DuplicateWorkIdTests`, `::AdoptMissingTests`, `::RepairTerminalTests`.
+
+### Pane Labels: an Operator's Name Is Never Overwritten
+
+#### Fixed
+
+- **Synapse writes a label only onto an unlabelled pane or its own
+  `team:<team>/<role>`.** Reconcile, the hook, console panes and stale-label
+  clearing all refuse a pane whose current label is anything else (`Git-PM`,
+  a console title, a shell title). Before this, `dissolve`, `remove` and a
+  rebind could erase a name the operator had given that pane.
+- **An explicit `join`, `bind`, `create` or `add`/`--spawn` still labels the
+  pane it just claimed**, even on a team whose reconcile switch is off: the
+  operator pointed at that pane, so naming it is part of the request. The
+  operator's own name still wins inside `label_pane`.
+- **`config.pane_labels` now reads as off unless explicitly `true`**, in the
+  roster, the hook and the console alike, so a roster written before the
+  switch existed cannot start renaming panes.
+
+#### Tests
+
+- `tests/test_roster.py::test_pane_labels_needs_an_explicit_true`,
+  `tests/test_hooks.py::test_a_team_that_opts_in_still_labels_its_panes`, and
+  `tests/test_cmd_ui.py` `test_a_pane_the_operator_named_is_left_alone` /
+  `test_an_unknown_team_reads_as_off`.
 
 ### Daemon: Per-Tick Work, Log Noise, and a Stale Reference
 

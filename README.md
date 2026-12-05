@@ -1358,12 +1358,17 @@ herdr-synapse operator revoke hunt-orchestrator
 That member can then write those documents too, and every time it does the
 audit log records `operator_action` with its name, the board carries the
 grant, `who` marks it `acts as operator`, and `doctor` keeps warning you while
-it is live. Granting is yours alone: a delegated member is refused if it tries
-to grant anything, and `say`, the one command that types straight into a
+it is live. A delegated member may pass that authority on inside its own team —
+the grant records who passed it and every use is audited — but cannot reach
+outside the team, and `say`, the one command that types straight into a
 teammate's pane, stays yours. So do two things that act as you outside the
 team: pairing a phone or changing what it is sent (`remote pair`, `unpair`,
 `policy`), and any schedule with a `--precheck`, because that runs a shell
 command as you. A delegate may still add schedules without one.
+
+A grant is removed by name even after the seat that held it has left the
+roster: `operator revoke` drops the recorded grant instead of reporting an
+unknown member (a name with no grant at all still refuses).
 
 Authority is decided by origin, not by name. A process inside an agent's pane
 is that agent whatever its environment claims, and the gates test where a
@@ -1457,6 +1462,14 @@ since it claimed an item is a new generation and cannot settle the old attempt:
 it claims again, and the history shows both attempts. `work list --json` and
 `work next` give each row the literal command that moves it on, which is what a
 manager agent follows.
+
+The team's own `work.jsonl` is the store by default. `work backend` can put a
+beads database behind it instead, and `work backend --beads-native` (on
+`beads:tier4:parallel`) turns the mirror around so the bead is authoritative
+and the event log is derived: writes fail closed if the bead cannot be updated.
+`work backend --assigner manager|supervisor|both` decides who hands out ready
+work; under `both` the manager gets a grace window (`--fallback-after`, 300 s by
+default) before the supervisor is nudged.
 
 ## Team facts, and what happens when agents disagree
 
@@ -1957,7 +1970,7 @@ just written it; a schedule that fails toasts you and wakes nobody.
 
 ## Documentation
 
-- [SUPERUSER.md](SUPERUSER.md): Superuser agent — operator authority from a harness pane via process ancestry sweep.
+- [SUPERUSER.md](SUPERUSER.md): Superuser panes — operator authority from a harness pane, confirmed by the process tree, the Herdr server's session attribution, or a trusted `synapse-superuser` executable.
 - [docs/reference.md](docs/reference.md): every CLI command and parameter, plugin action, console command, and GUI shortcut in one place.
 - [docs/use-cases.md](docs/use-cases.md): ready-to-adapt development, vulnerability-hunting, research, review-swarm, and linked-team recipes using mixed agent types.
 - [docs/human-testing.md](docs/human-testing.md): a guided first run, including an isolated sandbox session that cannot interfere with your real Herdr.
