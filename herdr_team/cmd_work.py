@@ -1816,6 +1816,14 @@ def _sync(args: argparse.Namespace) -> int:
                 for item_id in reviewed:
                     if item_id not in results["pulled"]:
                         results["pulled"].append(item_id)
+            # A recorded write fault outlives its cause otherwise: only a full
+            # rebuild clears one (see `clear_resolved_fault`).
+            try:
+                cleared = store.clear_resolved_fault(team)
+            except Exception:  # noqa: BLE001 - a failed check must not fail the pull
+                cleared = None
+            if cleared:
+                results["fault_cleared"] = cleared
 
     if args.dry_run:
         text = "DRY RUN: would push {} items, pull {} items".format(len(results["pushed"]), len(results["pulled"]))
@@ -1837,6 +1845,8 @@ def _sync(args: argparse.Namespace) -> int:
             text += " ({} reviewer list{} aligned to beads)".format(
                 results["review_aligned"],
                 "" if results["review_aligned"] == 1 else "s")
+        if results.get("fault_cleared"):
+            text += " (stale write fault cleared: {})".format(results["fault_cleared"])
     # A refusal was previously invisible: `pulled 0` and exit 0 whether the pull
     # did nothing or every attempt was rejected. Say it in the text the operator
     # reads, not only under --json.

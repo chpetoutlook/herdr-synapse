@@ -1112,6 +1112,44 @@ class BeadsWorkStore(WorkStore):
                 repaired.append(item.id)
         return repaired
 
+    def clear_resolved_fault(self, team) -> Optional[str]:
+        """Clear a recorded CC-01 fault whose cause no longer reproduces.
+
+        A fault is only cleared by a full rebuild, so a write that failed before
+        the resolution fix kept `cache_fresh:false` for the rest of the team's
+        life (`no bead for W-441 (op=settle)`, recorded 2026-12-05 20:55 and
+        still reported at 21:01 although the bead existed by then). The recorded
+        fault names the work id; when that row now resolves to a bead through
+        the same path the write takes, the condition has been repaired and the
+        fault is stale. Returns the cleared text, or None when nothing is safe
+        to clear.
+        """
+        fault = native_fault(team)
+        if not fault:
+            return None
+        match = re.search(r"W-\d+", fault)
+        if not match:
+            return None  # a fault that names no row is not ours to judge
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001 - an unreadable cache is a rebuild's job
+            return None
+        item = items.get(match.group(0))
+        if item is None:
+            return None
+        bead_id = str(getattr(item, "bead_id", None) or "")
+        if not bead_id:
+            try:
+                bead_id = str(self.beads_by_work_id(team).get(item.id) or "")
+            except Exception:  # noqa: BLE001 - unresolved is not cleared
+                bead_id = ""
+        if not bead_id:
+            bead_id = str(self._resolve_bead_id(team, item) or "")
+        if not bead_id:
+            return None
+        clear_native_fault(team)
+        return fault.strip()
+
     # ------------------------------------------------------------------
     # Merge-Slot Methods (Tier 4a)
     # ------------------------------------------------------------------
@@ -1889,6 +1927,22 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                 "stale_items": result.get("stale_items", []),
             }
             _store.write_json(verify_file, state)
+            # The live file is overwritten on every run, so a count quoted in a
+            # report could not be re-derived after the next verify (the 108-run
+            # of 2026-12-05 is unrecoverable for exactly this reason). Keep one
+            # compact line per run.
+            history = {
+                "last_verify": state["last_verify"],
+                "total": state["total"],
+                "divergent": state["divergent"],
+                "critical": state["critical"],
+                "warning": state["warning"],
+                "cache_fresh": state["cache_fresh"],
+                "stale_items": state["stale_items"],
+            }
+            _store.append_line(
+                verify_file.parent / "work.verify.history.jsonl",
+                json.dumps(history, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         except Exception:
             pass  # Best-effort
 

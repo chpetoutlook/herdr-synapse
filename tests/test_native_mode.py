@@ -1194,6 +1194,92 @@ class RepairReviewByTests(unittest.TestCase):
         self.assertEqual(W.load(self.team)["W-3"].review_by, [])
 
 
+class VerifyHistoryTests(unittest.TestCase):
+    """Every verify run must leave a re-derivable record.
+
+    2026-12-05: `work.verify.json` is overwritten each run, so the 108-divergence
+    run quoted in the stall dossier could not be tied to any retained artifact.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        (self.root / "work.jsonl").write_text(
+            _event("create", "W-1", title="One") + "\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_each_run_appends_one_history_line(self):
+        store = WS.Tier4ParallelWorkStore()
+        result = {"total": 1, "divergent": 0, "critical": 0, "warning": 0,
+                  "divergences": [], "beads_native": True,
+                  "cache_fresh": True, "stale_items": []}
+        store._save_verify_state(self.team, result)
+        result["divergent"] = 2
+        store._save_verify_state(self.team, result)
+
+        path = self.root / "work.verify.history.jsonl"
+        rows = [json.loads(line) for line in
+                path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["divergent"], 0)
+        self.assertEqual(rows[1]["divergent"], 2)
+        self.assertEqual(rows[1]["cache_fresh"], True)
+
+
+class ClearResolvedFaultTests(unittest.TestCase):
+    """A write fault must not outlive the condition that produced it.
+
+    2026-12-05: `no bead for W-441 (op=settle)` was recorded before the legacy
+    row-resolution fix and still made verify report `cache_fresh:false` at
+    21:01, although W-441's bead existed. Only a full rebuild cleared faults.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        (self.root / "work.jsonl").write_text("\n".join([
+            _event("create", "W-9", title="Nine", owner="alice"),
+            _event("claim", "W-9", by="alice", gen=1),
+        ]) + "\n", encoding="utf-8")
+        (self.root / "work.native-fault.json").write_text(
+            "no bead for W-9 (op=settle)", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        self.rows = []
+        WS._run_bd = lambda args, **kwargs: (0, json.dumps(self.rows), "")
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_the_fault_is_cleared_once_the_row_resolves(self):
+        self.rows = [_bead("bd-9", "W-9", "in_progress")]
+        store = WS.BeadsWorkStore()
+        self.assertEqual(store.clear_resolved_fault(self.team),
+                         "no bead for W-9 (op=settle)")
+        self.assertFalse((self.root / "work.native-fault.json").exists())
+
+    def test_the_fault_stays_while_the_row_does_not_resolve(self):
+        store = WS.BeadsWorkStore()
+        self.assertIsNone(store.clear_resolved_fault(self.team))
+        self.assertTrue((self.root / "work.native-fault.json").exists())
+
+    def test_a_fault_that_names_no_row_is_left_alone(self):
+        (self.root / "work.native-fault.json").write_text(
+            "cache write refused", encoding="utf-8")
+        self.rows = [_bead("bd-9", "W-9", "in_progress")]
+        self.assertIsNone(WS.BeadsWorkStore().clear_resolved_fault(self.team))
+        self.assertTrue((self.root / "work.native-fault.json").exists())
+
+
 class AdoptClaimRepairTests(unittest.TestCase):
     """A pull must adopt the claim the bead already holds, not take it itself.
 
