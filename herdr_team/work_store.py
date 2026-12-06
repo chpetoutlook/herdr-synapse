@@ -2830,6 +2830,162 @@ def adopt_item_events(team, item) -> bool:
     return True
 
 
+def adopt_beads(team, bead_ids: List[str], epic: Optional[str] = None,
+                dry_run: bool = False) -> Dict[str, Any]:
+    """Give beads that share (or lack) a work id their own id and adopt them.
+
+    The data half of the duplicate-label defect: ``bd create --parent`` without
+    ``--no-inherit-labels`` copies the epic's ``synapse-work-id`` onto every
+    child, so N beads answer to one W-ID and the register holds one row where
+    the board holds N tasks (git team: 32 children of W-428, 2026-12-05).
+    Minting by hand races the team's own minting and relabelling by hand races
+    the next rebuild; this reads once, assigns the next ids, writes only the
+    work-id labels, and replays the same event stream a rebuild would.
+
+    A bead is adoptable when it carries no work id, or when it carries the
+    epic's work id *and* is really under that epic (label or parent). Any other
+    work id is refused: adopting would steal a row that belongs to someone.
+    """
+    out: Dict[str, Any] = {"adopted": [], "skipped": [], "errors": [],
+                           "dry_run": bool(dry_run)}
+    if not bead_ids:
+        out["errors"].append("no bead ids given")
+        return out
+    store = Tier4ParallelWorkStore()
+    if not store.available(team):
+        out["errors"].append("beads unavailable; cannot adopt beads")
+        return out
+    db = get_db_path(team)
+    rc, raw, err = _run_bd(["list", "--label", _team_label(team), "--all", "--json"],
+                           db_path=db)
+    if rc != 0 or not raw:
+        out["errors"].append("bd list failed: {}".format((err or "").strip()[:200]))
+        return out
+    try:
+        rows = json.loads(raw)
+    except json.JSONDecodeError:
+        out["errors"].append("bd list returned invalid JSON")
+        return out
+    by_id = {str(b.get("id")): b for b in (rows if isinstance(rows, list) else [])
+             if isinstance(b, dict) and b.get("id")}
+
+    epic_wid = str(epic).strip() if epic else None
+    epic_bead = None
+    if epic_wid:
+        epic_bead = next((b for b in by_id.values()
+                          if BeadsWorkStore._work_id_from_labels(b.get("labels")) == epic_wid),
+                         None)
+        if epic_bead is None:
+            out["errors"].append("epic {} has no bead in this team".format(epic_wid))
+            return out
+
+    numbers = [int(w[2:]) for w in
+               (BeadsWorkStore._work_id_from_labels(b.get("labels")) for b in by_id.values())
+               if isinstance(w, str) and w.startswith("W-") and w[2:].isdigit()]
+    next_n = max(numbers + [0]) + 1
+    taken = set()
+
+    plan: List[Dict[str, Any]] = []
+    seen: set = set()
+    for bid in bead_ids:
+        if str(bid) in seen:
+            out["skipped"].append({"bead": bid, "why": "named twice"})
+            continue
+        seen.add(str(bid))
+        bead = by_id.get(str(bid))
+        if bead is None:
+            out["skipped"].append({"bead": bid, "why": "not in this team"})
+            continue
+        labels = [l for l in (bead.get("labels") or []) if isinstance(l, str)]
+        current = BeadsWorkStore._work_id_from_labels(labels)
+        if current and current != epic_wid:
+            out["skipped"].append({"bead": bid, "why": "already carries {}".format(current)})
+            continue
+        under_epic = bool(epic_wid) and (
+            any(l == "synapse-epic:{}".format(epic_wid) for l in labels)
+            or (epic_bead is not None and str(bead.get("parent_id") or "") == str(epic_bead.get("id")))
+        )
+        if epic_wid and not under_epic:
+            out["skipped"].append({"bead": bid,
+                                   "why": "not under epic {}".format(epic_wid)})
+            continue
+        if not current and not epic_wid:
+            out["skipped"].append({"bead": bid, "why": "no work id and no --epic"})
+            continue
+        while True:
+            wid = "W-{}".format(next_n)
+            next_n += 1
+            if wid not in taken:
+                break
+        taken.add(wid)
+        plan.append({"bead": str(bid), "work_id": wid, "was": current,
+                     "add_epic_label": under_epic and not any(
+                         l == "synapse-epic:{}".format(epic_wid) for l in labels)})
+    out["plan"] = plan
+    if dry_run or not plan:
+        return out
+
+    # 1. Drop the inherited work-id label once for the whole batch.
+    inherited = sorted({p["was"] for p in plan if p["was"]})
+    for wid in inherited:
+        ids = [p["bead"] for p in plan if p["was"] == wid]
+        rc, _out, err = _run_bd(["label", "remove"] + ids + ["synapse-work-id:{}".format(wid)],
+                                db_path=db)
+        if rc != 0:
+            out["errors"].append("label remove {} failed: {}".format(wid, (err or "").strip()[:200]))
+            return out
+
+    # 2. Write each bead's own id, plus the epic label when it was missing.
+    for entry in plan:
+        labels = ["synapse-work-id:{}".format(entry["work_id"])]
+        if entry["add_epic_label"]:
+            labels.append("synapse-epic:{}".format(epic_wid))
+        rc, _out, err = _run_bd(["label", "add", entry["bead"], ",".join(labels)],
+                                db_path=db)
+        if rc != 0:
+            out["errors"].append("label add {} failed: {}".format(
+                entry["bead"], (err or "").strip()[:200]))
+            continue
+        entry["labelled"] = True
+
+    # 3. Adopt: one read with comments, then the same replay a rebuild uses.
+    fresh = store.load_beads_with_comments(team)
+    if fresh is None:
+        out["errors"].append("could not re-read beads after relabelling")
+        return out
+    by_id = {str(b.get("id")): b for b in fresh if b.get("id")}
+    bead_to_w = {bid: BeadsWorkStore._work_id_from_labels(b.get("labels"))
+                 for bid, b in by_id.items()}
+    wid_counts: Dict[str, int] = {}
+    for w in bead_to_w.values():
+        if w:
+            wid_counts[w] = wid_counts.get(w, 0) + 1
+    for entry in plan:
+        if not entry.get("labelled"):
+            continue
+        if wid_counts.get(entry["work_id"], 0) != 1:
+            # Another writer minted the same id between our read and our write.
+            # Refuse rather than adopt into an ambiguous row: the whole defect
+            # being repaired is one id answering for many beads.
+            out["errors"].append("collision: {} beads now carry {} ({} asked for it)".format(
+                wid_counts.get(entry["work_id"], 0), entry["work_id"], entry["bead"]))
+            continue
+        bead = by_id.get(entry["bead"])
+        if bead is None:
+            out["errors"].append("{} vanished after relabelling".format(entry["bead"]))
+            continue
+        item = bead_to_item(team, bead, bead_to_w, snapshot=True, wid_counts=wid_counts)
+        if item is None or item.id != entry["work_id"]:
+            out["errors"].append("{} did not reconstruct as {}".format(
+                entry["bead"], entry["work_id"]))
+            continue
+        if adopt_item_events(team, item):
+            out["adopted"].append({"bead": entry["bead"], "work_id": entry["work_id"]})
+        else:
+            out["errors"].append("{} was relabelled but not adopted".format(entry["bead"]))
+    return out
+
+
 def rebuild_cache(team) -> Dict[str, Any]:
     """CC-03: regenerate work.jsonl from beads using bead_to_item()."""
     store = Tier4ParallelWorkStore()

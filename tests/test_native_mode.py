@@ -985,5 +985,90 @@ class RepairTerminalTests(unittest.TestCase):
         self.assertEqual(store.repair_terminal(self.team), [])
 
 
+class AdoptBeadTests(unittest.TestCase):
+    """A bead that inherited its epic's work id must be able to get its own.
+
+    2026-12-05: 32 children of `W-428` carried `synapse-work-id:W-428` because a
+    bulk `bd create --parent` ran without `--no-inherit-labels`. The detector
+    names the defect; this verb repairs it without creating a second bead and
+    without renumbering any id another bead already holds.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        self.path = self.root / "work.jsonl"
+        self.path.write_text(_event("create", "W-428", title="Epic") + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        self.calls = []
+        self.rows = [
+            {"id": "bd-epic", "title": "Epic", "status": "open", "parent_id": None,
+             "labels": ["team:synapse", "synapse-work-id:W-428"], "comments": []},
+            {"id": "bd-child", "title": "Child", "status": "open", "parent_id": "bd-epic",
+             "labels": ["team:synapse", "synapse-work-id:W-428",
+                        "synapse-epic:W-428"], "comments": []},
+        ]
+
+        def fake(args, **kwargs):
+            self.calls.append(list(args))
+            if args[0] == "list":
+                return 0, json.dumps(self.rows), ""
+            if args[0] == "label" and args[1] == "remove":
+                for row in self.rows:
+                    if row["id"] in args[2:-1]:
+                        row["labels"] = [l for l in row["labels"] if l != args[-1]]
+                return 0, "", ""
+            if args[0] == "label" and args[1] == "add":
+                row = next(r for r in self.rows if r["id"] == args[2])
+                row["labels"] += args[3].split(",")
+                return 0, "", ""
+            return 1, "", "unexpected {}".format(args)
+
+        WS._run_bd = fake
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_a_child_gets_the_next_id_and_is_adopted(self):
+        result = WS.adopt_beads(self.team, ["bd-child"], epic="W-428")
+
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["adopted"], [{"bead": "bd-child", "work_id": "W-429"}])
+        self.assertIn("synapse-work-id:W-429",
+                      next(r for r in self.rows if r["id"] == "bd-child")["labels"])
+        item = W.load(self.team)["W-429"]
+        self.assertEqual(item.epic, "W-428")
+        self.assertEqual(item.bead_id, "bd-child")
+
+    def test_the_epic_itself_is_left_alone(self):
+        result = WS.adopt_beads(self.team, ["bd-child"], epic="W-428")
+        self.assertEqual(result["adopted"][0]["work_id"], "W-429")
+        epic = next(r for r in self.rows if r["id"] == "bd-epic")
+        self.assertEqual(epic["labels"].count("synapse-work-id:W-428"), 1)
+        self.assertIn("W-428", W.load(self.team))
+
+    def test_a_bead_with_its_own_id_is_refused(self):
+        self.rows[1]["labels"] = ["team:synapse", "synapse-work-id:W-5",
+                                  "synapse-epic:W-428"]
+        result = WS.adopt_beads(self.team, ["bd-child"], epic="W-428")
+        self.assertEqual(result["adopted"], [])
+        self.assertEqual(result["skipped"][0]["bead"], "bd-child")
+        self.assertIn("already carries W-5", result["skipped"][0]["why"])
+
+    def test_dry_run_assigns_without_writing(self):
+        result = WS.adopt_beads(self.team, ["bd-child"], epic="W-428", dry_run=True)
+        self.assertEqual(result["plan"][0]["work_id"], "W-429")
+        self.assertEqual(result["adopted"], [])
+        self.assertFalse([c for c in self.calls if c[:2] == ["label", "remove"]])
+        self.assertFalse([c for c in self.calls if c[:2] == ["label", "add"]])
+        self.assertNotIn("W-429", W.load(self.team))
+
+
 if __name__ == "__main__":
     unittest.main()

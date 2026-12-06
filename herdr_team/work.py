@@ -245,6 +245,7 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             updated_at=at, updated_by=by,
             epic=event.get("epic") if isinstance(event.get("epic"), str) else None,
             run=event.get("run") if isinstance(event.get("run"), str) else None,
+            bead_id=str(event["bead_id"]) if event.get("bead_id") else None,
         )
         items[work_id].history.append({"op": op, "at": at, "by": by})
         return

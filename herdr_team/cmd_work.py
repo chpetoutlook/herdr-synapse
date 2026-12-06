@@ -1273,6 +1273,50 @@ def _next(args: argparse.Namespace) -> int:
     return emit(args, {"team": team_name, "next": rows}, human)
 
 
+def _adopt_bead(args: argparse.Namespace) -> int:
+    """Give existing beads their own work id and adopt them into the register.
+
+    The repair verb for the duplicate-label defect. `bd create --parent`
+    without `--no-inherit-labels` copies the epic's work-id label onto every
+    child, so N beads answer to one W-ID and the register shows one row where
+    the board shows N tasks. This rewrites only the work-id labels and adopts
+    the rows; it never creates a bead and never renumbers an id another bead
+    already holds.
+    """
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    if author.name == "system":
+        raise HerdrTeamError("author_mismatch", "hooks and startup processes cannot adopt work", EXIT_REFUSED)
+    if author.is_member and not author.verified:
+        raise HerdrTeamError("author_unverified",
+                             "work adopt-bead needs a verified member pane ({})".format(
+                                 author.reason or "identity unverified"),
+                             EXIT_REFUSED)
+    if not _can_manage(author, None, doc):
+        _require_manage(layout, team_name, author, None, doc, "adopt-bead")
+    from herdr_team import work_store as WS
+    result = WS.adopt_beads(team, list(args.bead), epic=args.epic, dry_run=args.dry_run)
+    if result["errors"] and not result["adopted"]:
+        raise HerdrTeamError("adopt_failed", "; ".join(result["errors"]),
+                             EXIT_REFUSED, {"result": result})
+    audit(layout, team_name, "work_adopt_bead", author, {
+        "beads": list(args.bead), "epic": args.epic,
+        "adopted": [a["work_id"] for a in result["adopted"]],
+        "dry_run": bool(args.dry_run)})
+    lines = []
+    for entry in result.get("plan") or []:
+        head = "would adopt" if args.dry_run else "adopted"
+        lines.append("{} {} as {}{}".format(
+            head, entry["bead"], entry["work_id"],
+            " (was {})".format(entry["was"]) if entry.get("was") else ""))
+    for entry in result["skipped"]:
+        lines.append("skipped {}: {}".format(entry["bead"], entry["why"]))
+    for entry in result["errors"]:
+        lines.append("error: " + entry)
+    if not lines:
+        lines = ["nothing to adopt"]
+    return emit(args, {"team": team_name, **result}, "\n".join(lines))
+
+
 # --------------------------------------------------------------------------
 # argument wiring
 
@@ -1312,6 +1356,7 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("swarm", "create W-N: create a swarm over an epic; status W-N: wave progress; validate W-N: check the dependency DAG"),
         ("gate", "add W-N: add an async gate; list [W-N]: open gates; check: evaluate gates; resolve <id>: clear a gate"),
         ("sync", "sync work items with beads: --push (herdr->beads), --pull (beads->herdr), --full (both), --resolve <W-ID>"),
+        ("adopt-bead", "give existing beads their own work id and adopt them (use instead of `bd create --parent`)"),
     ]
     parsers: Dict[str, argparse.ArgumentParser] = {}
     for name, help_text in specs:
@@ -1404,6 +1449,10 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--reason", help="why the gate exists (or why it was resolved)")
     p.add_argument("--timeout", help="timeout for a time gate (e.g. 2h)")
     p.add_argument("--await-id", dest="await_id", help="external condition id (run id, PR number)")
+    p = parsers["adopt-bead"]
+    p.add_argument("bead", nargs="+", metavar="BEAD-ID", help="the bead(s) to adopt")
+    p.add_argument("--epic", metavar="W-N", help="the epic the beads belong under")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", help="print the ids it would assign; write nothing")
     p = parsers["sync"]
     p.add_argument("--push", action="store_true", help="push herdr work items to beads (create/update)")
     p.add_argument("--pull", action="store_true", help="pull bead status changes into herdr")
@@ -2258,7 +2307,7 @@ _ACTIONS = {
     "block": _block, "unblock": _unblock, "done": _done, "review": _review, "rule": _rule,
     "reopen": lambda a: _decide(a, W.OP_REOPEN), "close": lambda a: _decide(a, W.OP_CLOSE), "cancel": lambda a: _decide(a, W.OP_CANCEL),
     "update": _update, "next": _next, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
-    "epic": _epic, "swarm": _swarm, "gate": _work_gate,
+    "epic": _epic, "swarm": _swarm, "gate": _work_gate, "adopt-bead": _adopt_bead,
 }
 
 
