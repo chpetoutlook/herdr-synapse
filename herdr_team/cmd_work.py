@@ -1790,6 +1790,21 @@ def _sync(args: argparse.Namespace) -> int:
                     results["conflicts"].append({"id": item_id, "code": exc.code,
                                                  "message": exc.message})
 
+        if not dry:
+            # Status and ownership are not the whole row: a dependency added in
+            # beads after the create event left `work verify` reporting
+            # `deps_mismatch` forever (W-437, W-441..W-446). Reconcile the graph
+            # in the same pull, from the same authoritative side.
+            try:
+                aligned = store.repair_deps(team)
+            except Exception:  # noqa: BLE001 - a failed dep pass must not fail the pull
+                aligned = []
+            if aligned:
+                results["deps_aligned"] = len(aligned)
+                for item_id in aligned:
+                    if item_id not in results["pulled"]:
+                        results["pulled"].append(item_id)
+
     if args.dry_run:
         text = "DRY RUN: would push {} items, pull {} items".format(len(results["pushed"]), len(results["pulled"]))
     else:
@@ -1802,6 +1817,10 @@ def _sync(args: argparse.Namespace) -> int:
             text += " ({} claim{} adopted from beads)".format(
                 results["adopted_claims"],
                 "" if results["adopted_claims"] == 1 else "s")
+        if results.get("deps_aligned"):
+            text += " ({} dep set{} aligned to beads)".format(
+                results["deps_aligned"],
+                "" if results["deps_aligned"] == 1 else "s")
     # A refusal was previously invisible: `pulled 0` and exit 0 whether the pull
     # did nothing or every attempt was rejected. Say it in the text the operator
     # reads, not only under --json.
@@ -1960,18 +1979,29 @@ def _verify(args: argparse.Namespace) -> int:
 
     result = store.verify(team, verbose=getattr(args, "verbose", False))
 
-    # Format output
+    # Format output. A deps divergence has no status or assignee field, so the
+    # old line printed `W-446: ? vs MISSING` -- which reads as "the cache row is
+    # missing" when the truth is "the dep sets differ". Say what the divergence
+    # is, not which generic fields are absent.
+    def _divergence_line(d):
+        if d.get("type") == "deps_mismatch":
+            return "  {}: deps beads={} cache={} (severity: {})".format(
+                d.get("w_id", "?"), d.get("beads_deps", []), d.get("json_deps", []),
+                d.get("severity", "?"))
+        if d.get("type") == "json_missing":
+            return "  {}: bead {} {} vs no cache row (severity: {})".format(
+                d.get("w_id", "?"), d.get("bead_id", "?"),
+                d.get("beads_status", "?"), d.get("severity", "?"))
+        return "  {}: {} vs {} (severity: {})".format(
+            d.get("w_id", "?"),
+            d.get("beads_status", d.get("beads_assignee", "?")),
+            d.get("json_status", d.get("json_assignee", "MISSING")),
+            d.get("severity", "?"))
+
     details = ""
     if args.verbose or result["critical"] > 0 or result["divergences"]:
-        details = "\n".join([
-            "  {}: {} vs {} (severity: {})".format(
-                d.get("w_id", "?"),
-                d.get("beads_status", d.get("beads_assignee", "?")),
-                d.get("json_status", d.get("json_assignee", "MISSING")),
-                d.get("severity", "?")
-            )
-            for d in result["divergences"][:20]
-        ])
+        details = "\n".join([_divergence_line(d)
+                             for d in result["divergences"][:20]])
         if details:
             details = "\n" + details
 

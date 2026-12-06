@@ -997,6 +997,70 @@ class BeadsWorkStore(WorkStore):
                 repaired.append(item.id)
         return repaired
 
+    def repair_deps(self, team) -> List[str]:
+        """Align a live row's dependency set with the bead's edges.
+
+        `sync --pull` reconciles status and ownership only, so a dependency the
+        bead gained after the row was created never reached the cache: `work
+        verify` reported `deps_mismatch` for W-437 and W-441..W-446 (2026-12-05)
+        and no verb could clear it short of a full rebuild. Beads is
+        authoritative for the graph, so replay the difference cache-side from
+        one `bd list`, the way `repair_terminal` replays a terminal status.
+        """
+        if not self.available(team):
+            return []
+        db_path = get_db_path(team)
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"], db_path=db_path)
+        if rc != 0 or not out:
+            return []
+        try:
+            rows = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(rows, list):
+            return []
+        # Bead id -> work id, the direction the dependency edges need (a dep
+        # names a bead). The item's own bead resolves the other way.
+        bead_to_wid: Dict[str, str] = {}
+        wid_to_bead: Dict[str, str] = {}
+        by_bead: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            bead_id = str(row["id"])
+            by_bead[bead_id] = row
+            wid = self._work_id_from_labels(row.get("labels", []))
+            if wid:
+                bead_to_wid.setdefault(bead_id, wid)
+                wid_to_bead.setdefault(wid, bead_id)
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001 - an unreadable cache is a rebuild's job
+            return []
+        repaired: List[str] = []
+        for item in items.values():
+            if item.status in W.FINAL:
+                continue
+            bead_id = str(getattr(item, "bead_id", None) or wid_to_bead.get(item.id) or "")
+            row = by_bead.get(bead_id)
+            if row is None:
+                continue
+            bead_deps = set()
+            for dep in (row.get("dependencies") or []):
+                if not isinstance(dep, dict):
+                    continue
+                if (dep.get("dependency_type") or dep.get("type")) not in _BEAD_DEP_TYPES:
+                    continue
+                dep_wid = bead_to_wid.get(str(dep.get("id") or dep.get("depends_on_id") or ""))
+                if dep_wid:
+                    bead_deps.add(dep_wid)
+            if bead_deps == set(str(d) for d in (item.deps or [])):
+                continue
+            if append_deps_repair(team, item, bead_deps, bead_id):
+                repaired.append(item.id)
+        return repaired
+
     # ------------------------------------------------------------------
     # Merge-Slot Methods (Tier 4a)
     # ------------------------------------------------------------------
@@ -3263,6 +3327,29 @@ def append_claim_repair(team, item, owner: str, generation: int = 1) -> bool:
     event = {"op": W.OP_CLAIM, "id": item.id, "by": owner,
              "by_via": "beads-repair", "by_gen": generation, "gen": generation,
              "n": len(attempts) + 1, "at": _st.now_iso()}
+    try:
+        with _st.team_lock(team):
+            _st.append_line(W.work_jsonl(team),
+                            json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def append_deps_repair(team, item, deps, bead_id: str = "") -> bool:
+    """Record the bead's dependency edges on a live row, cache-side only.
+
+    Beads owns the graph; the cache is a projection. A dependency added with
+    `bd dep add` after the row was created never reached the projection and
+    `work verify` called it a permanent `deps_mismatch` (W-437, W-441..W-446,
+    2026-12-05). The repair is an update event carrying the bead's edges, the
+    same one a rebuild emits. Returns True when written.
+    """
+    import herdr_team.store as _st
+    event = {"op": W.OP_UPDATE, "id": item.id, "deps": sorted(str(d) for d in deps),
+             "by": "beads-repair",
+             "evidence": ["bead:" + str(bead_id or getattr(item, "bead_id", "") or "")],
+             "at": _st.now_iso()}
     try:
         with _st.team_lock(team):
             _st.append_line(W.work_jsonl(team),

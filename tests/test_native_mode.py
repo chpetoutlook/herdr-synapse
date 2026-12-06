@@ -1070,6 +1070,67 @@ class AdoptBeadTests(unittest.TestCase):
         self.assertNotIn("W-429", W.load(self.team))
 
 
+class RepairDepsTests(unittest.TestCase):
+    """A dependency added in beads after the create event must reach the cache.
+
+    2026-12-05: the pull reconciled status and ownership only, so the blocking
+    edges of W-437 and W-441..W-446 never reached the cache and `work verify`
+    reported `deps_mismatch` that no verb could clear without a full rebuild.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text("\n".join([
+            _event("create", "W-1", title="One", deps=[]),
+            _event("create", "W-2", title="Two", deps=[]),
+            _event("claim", "W-2", by="alice", gen=1),
+        ]) + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+
+        def bead(bead_id, wid, extra=None):
+            row = _bead(bead_id, wid, "open")
+            if extra:
+                row.update(extra)
+            return row
+
+        self.rows = [
+            bead("bd-1", "W-1"),
+            bead("bd-2", "W-2", {"status": "in_progress",
+                                 "dependencies": [{"id": "bd-1", "type": "blocks"}]}),
+        ]
+        WS._run_bd = lambda args, **kwargs: (
+            (0, json.dumps(self.rows), "") if args[0] == "list" else (1, "", "unexpected"))
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_the_bead_edge_reaches_the_live_row(self):
+        store = WS.BeadsWorkStore()
+        self.assertEqual(W.load(self.team)["W-2"].deps, [])
+
+        repaired = store.repair_deps(self.team)
+
+        self.assertEqual(repaired, ["W-2"])
+        self.assertEqual(W.load(self.team)["W-2"].deps, ["W-1"])
+
+    def test_an_aligned_row_is_not_rewritten(self):
+        store = WS.BeadsWorkStore()
+        store.repair_deps(self.team)
+        self.assertEqual(store.repair_deps(self.team), [])
+
+    def test_parent_child_edges_are_not_dependencies(self):
+        self.rows[1]["dependencies"] = [{"id": "bd-1", "type": "parent-child"}]
+        self.assertEqual(WS.BeadsWorkStore().repair_deps(self.team), [])
+
+
 class AdoptClaimRepairTests(unittest.TestCase):
     """A pull must adopt the claim the bead already holds, not take it itself.
 
