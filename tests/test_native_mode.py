@@ -1131,6 +1131,69 @@ class RepairDepsTests(unittest.TestCase):
         self.assertEqual(WS.BeadsWorkStore().repair_deps(self.team), [])
 
 
+class RepairReviewByTests(unittest.TestCase):
+    """A bead's `synapse-review-by:` label must reach the cache, even when the
+    row is already settled.
+
+    2026-12-05: W-439 settled in the cache but its bead names `git-plan` as
+    reviewer, so verify reported `cache_fresh:false` with `stale_items:["W-439"]`
+    forever -- no verb updates a final row.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text("\n".join([
+            _event("create", "W-3", title="Three", review_by=[]),
+            _event("claim", "W-3", by="alice", gen=1),
+            _event("settle", "W-3", by="alice", gen=1, outcome="succeeded",
+                   summary="done"),
+        ]) + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        row = _bead("bd-3", "W-3", "closed")
+        row["labels"] = row["labels"] + ["synapse-review-by:git-plan"]
+        self.row = row
+        WS._run_bd = lambda args, **kwargs: (
+            (0, json.dumps([self.row]), "") if args[0] == "list" else (1, "", "unexpected"))
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        self._tmp.cleanup()
+
+    def test_the_label_reaches_a_settled_row(self):
+        store = WS.BeadsWorkStore()
+        item = W.load(self.team)["W-3"]
+        self.assertEqual(item.status, W.STATUS_DONE)
+        self.assertEqual(item.review_by, [])
+
+        repaired = store.repair_review_by(self.team)
+
+        self.assertEqual(repaired, ["W-3"])
+        self.assertEqual(W.load(self.team)["W-3"].review_by, ["git-plan"])
+
+    def test_an_aligned_row_is_not_rewritten(self):
+        store = WS.BeadsWorkStore()
+        store.repair_review_by(self.team)
+        self.assertEqual(store.repair_review_by(self.team), [])
+
+    def test_a_removed_label_clears_the_cache_reviewer(self):
+        self.row["labels"] = [lab for lab in self.row["labels"]
+                              if not lab.startswith("synapse-review-by:")]
+        store = WS.BeadsWorkStore()
+        store.repair_review_by(self.team)
+        # Seed a reviewer that the bead no longer names.
+        WS.append_review_by_repair(self.team, W.load(self.team)["W-3"],
+                                   ["git-plan"], "bd-3")
+        self.assertEqual(store.repair_review_by(self.team), ["W-3"])
+        self.assertEqual(W.load(self.team)["W-3"].review_by, [])
+
+
 class AdoptClaimRepairTests(unittest.TestCase):
     """A pull must adopt the claim the bead already holds, not take it itself.
 

@@ -1804,6 +1804,18 @@ def _sync(args: argparse.Namespace) -> int:
                 for item_id in aligned:
                     if item_id not in results["pulled"]:
                         results["pulled"].append(item_id)
+            # The reviewer list is compared against the bead labels for every
+            # row, a settled row included, so it needs the same reconcile
+            # (W-439 was the only remaining stale row after the dep pass).
+            try:
+                reviewed = store.repair_review_by(team)
+            except Exception:  # noqa: BLE001 - a failed pass must not fail the pull
+                reviewed = []
+            if reviewed:
+                results["review_aligned"] = len(reviewed)
+                for item_id in reviewed:
+                    if item_id not in results["pulled"]:
+                        results["pulled"].append(item_id)
 
     if args.dry_run:
         text = "DRY RUN: would push {} items, pull {} items".format(len(results["pushed"]), len(results["pulled"]))
@@ -1821,6 +1833,10 @@ def _sync(args: argparse.Namespace) -> int:
             text += " ({} dep set{} aligned to beads)".format(
                 results["deps_aligned"],
                 "" if results["deps_aligned"] == 1 else "s")
+        if results.get("review_aligned"):
+            text += " ({} reviewer list{} aligned to beads)".format(
+                results["review_aligned"],
+                "" if results["review_aligned"] == 1 else "s")
     # A refusal was previously invisible: `pulled 0` and exit 0 whether the pull
     # did nothing or every attempt was rejected. Say it in the text the operator
     # reads, not only under --json.
@@ -2022,13 +2038,25 @@ def _verify(args: argparse.Namespace) -> int:
                 "its own work id (mint with `work add --epic`, never `bd create "
                 "--parent`)".format(dup.get("work_id"), dup.get("count", len(beads)), shown))
 
+    # The text line used to be the whole report for most readers, and it never
+    # printed `stale_items` -- so `divergent=0, clean!` could sit on top of a
+    # cache the same run called not fresh (W-439, 2026-12-05). Say it in words.
+    fresh_note = ""
+    if not result.get("cache_fresh", True):
+        stale = result.get("stale_items") or []
+        fresh_note = "\n  cache not fresh: {} stale row(s){}".format(
+            len(stale), (" — " + ", ".join(stale[:10])) if stale else "")
+        errors = result.get("errors") or []
+        if errors:
+            fresh_note += " ({})".format("; ".join(str(e) for e in errors[:2]))
+
     text = (
         "Verification for {}: total={}, divergent={}, critical={}, warning={}".format(
             team_name, result["total"], result["divergent"], result["critical"], result["warning"]) +
         details if result["divergences"] else
         "Verification for {}: total={}, divergent={}, critical={}, warning={} — clean!".format(
             team_name, result["total"], result["divergent"], result["critical"], result["warning"])
-    ) + residue_note
+    ) + residue_note + fresh_note
 
     return emit(args, {
         "team": team_name,

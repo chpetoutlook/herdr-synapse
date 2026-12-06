@@ -1061,6 +1061,57 @@ class BeadsWorkStore(WorkStore):
                 repaired.append(item.id)
         return repaired
 
+    def repair_review_by(self, team) -> List[str]:
+        """Align a row's reviewer list with the bead's `synapse-review-by:` labels.
+
+        The reviewer list is native truth, so `verify` compares the cache's
+        `review_by` against the bead labels for every row -- a final row
+        included. A row whose create event carried no reviewer while its bead
+        names one is therefore reported `cache_fresh:false` for the rest of its
+        life, and no verb updates a settled row (W-439, 2026-12-05). The repair
+        is a cache update carrying the labels, the same one a rebuild emits.
+        """
+        if not self.available(team):
+            return []
+        db_path = get_db_path(team)
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"], db_path=db_path)
+        if rc != 0 or not out:
+            return []
+        try:
+            rows = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(rows, list):
+            return []
+        by_wid: Dict[str, tuple] = {}
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            wid = self._work_id_from_labels(row.get("labels", []))
+            if not wid:
+                continue
+            reviewers = sorted({
+                str(lab).split(":", 1)[1]
+                for lab in (row.get("labels") or [])
+                if str(lab).startswith("synapse-review-by:")})
+            by_wid.setdefault(wid, (str(row["id"]), reviewers))
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001 - an unreadable cache is a rebuild's job
+            return []
+        repaired: List[str] = []
+        for item in items.values():
+            hit = by_wid.get(item.id)
+            if hit is None:
+                continue
+            bead_id, reviewers = hit
+            if sorted(str(r) for r in (item.review_by or [])) == reviewers:
+                continue
+            if append_review_by_repair(team, item, reviewers, bead_id):
+                repaired.append(item.id)
+        return repaired
+
     # ------------------------------------------------------------------
     # Merge-Slot Methods (Tier 4a)
     # ------------------------------------------------------------------
@@ -3336,6 +3387,27 @@ def append_claim_repair(team, item, owner: str, generation: int = 1) -> bool:
     return True
 
 
+def _append_repair_update(team, item, bead_id, fields) -> bool:
+    """Append a cache-only update carrying state the bead already holds.
+
+    Shared by the metadata repairs: none of them writes to beads, and none may
+    depend on the native seam accepting a transition (a settled row would
+    refuse one). Returns True when the event was written.
+    """
+    import herdr_team.store as _st
+    event = {"op": W.OP_UPDATE, "id": item.id, "by": "beads-repair",
+             "evidence": ["bead:" + str(bead_id or getattr(item, "bead_id", "") or "")],
+             "at": _st.now_iso()}
+    event.update(fields)
+    try:
+        with _st.team_lock(team):
+            _st.append_line(W.work_jsonl(team),
+                            json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def append_deps_repair(team, item, deps, bead_id: str = "") -> bool:
     """Record the bead's dependency edges on a live row, cache-side only.
 
@@ -3345,18 +3417,20 @@ def append_deps_repair(team, item, deps, bead_id: str = "") -> bool:
     2026-12-05). The repair is an update event carrying the bead's edges, the
     same one a rebuild emits. Returns True when written.
     """
-    import herdr_team.store as _st
-    event = {"op": W.OP_UPDATE, "id": item.id, "deps": sorted(str(d) for d in deps),
-             "by": "beads-repair",
-             "evidence": ["bead:" + str(bead_id or getattr(item, "bead_id", "") or "")],
-             "at": _st.now_iso()}
-    try:
-        with _st.team_lock(team):
-            _st.append_line(W.work_jsonl(team),
-                            json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
-    except (OSError, ValueError):
-        return False
-    return True
+    return _append_repair_update(team, item, bead_id,
+                                 {"deps": sorted(str(d) for d in deps)})
+
+
+def append_review_by_repair(team, item, reviewers, bead_id: str = "") -> bool:
+    """Record the bead's reviewer labels on a row, cache-side only.
+
+    `synapse-review-by:` is native truth, and verify compares it against the
+    cache for settled rows too. A row created without a reviewer while its bead
+    names one could never be aligned by a verb (W-439, 2026-12-05). Returns
+    True when written.
+    """
+    return _append_repair_update(team, item, bead_id,
+                                 {"review_by": sorted(str(r) for r in reviewers)})
 
 
 def load_for_display(team):
