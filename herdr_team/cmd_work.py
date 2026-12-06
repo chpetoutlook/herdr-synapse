@@ -1700,11 +1700,21 @@ def _sync(args: argparse.Namespace) -> int:
             statuses = {} if dry else (store.bead_statuses(team) or {})
             items = W.load(team)
             db_path = WS.get_db_path(team)
+            # A legacy row may have no stored bead_id (it was created before the
+            # create path persisted one). The push path already resolves those;
+            # the pull used to skip them, so `sync --pull` reported "pulled 0"
+            # for rows whose bead had moved -- a reconcile that silently did
+            # nothing (W-448..W-456, 2026-12-05).
+            pull_wid_to_bead = None
             for item_id in changed:
                 item = items.get(item_id)
                 if item is None:
                     continue
                 bead_id = getattr(item, "bead_id", None)
+                if not bead_id:
+                    if pull_wid_to_bead is None:
+                        pull_wid_to_bead = store.beads_by_work_id(team)
+                    bead_id = pull_wid_to_bead.get(item_id) or store._resolve_bead_id(team, item)
                 if not bead_id:
                     continue
                 if dry:
