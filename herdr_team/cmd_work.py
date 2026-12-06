@@ -1653,6 +1653,26 @@ def _sync(args: argparse.Namespace) -> int:
             return None, {}
         return None, {}
 
+    def _bead_owner(bead_id: str) -> str:
+        """The seat the bead itself names, or "" when it names none."""
+        rc, out, _err = WS._run_bd(["show", bead_id, "--json"], db_path=db_path)
+        if rc != 0 or not out:
+            return ""
+        try:
+            data = json.loads(out)
+            row = data[0] if isinstance(data, list) and data else data
+            value = row.get("assignee") if isinstance(row, dict) else ""
+        except (json.JSONDecodeError, AttributeError):
+            return ""
+        return str(value or "")
+
+    def _member_gen(name: str) -> int:
+        member = find_member(doc, name, allow_retired=False)
+        try:
+            return int((member or {}).get("generation", 1))
+        except (TypeError, ValueError):
+            return 1
+
     def _repair_terminal(team, doc, item, bead_status, author) -> bool:
         """Record the terminal transition beads already holds (cache-side only).
 
@@ -1714,6 +1734,24 @@ def _sync(args: argparse.Namespace) -> int:
                             results["conflicts"].append({"id": item_id, "code": "repair_failed",
                                                          "message": "cache repair could not append an event"})
                     continue
+                # A bead that another seat claims must not be claimed by the
+                # puller: `_bead_status_to_op` maps `in_progress` to a claim, and
+                # running it natively would reassign the bead to whoever ran the
+                # pull (W-433, 2026-12-05). The bead already names its owner, so
+                # replay the claim cache-side under that seat instead. Falls back
+                # to the normal path when the bead names nobody.
+                if op == W.OP_CLAIM and not dry:
+                    bead_owner = _bead_owner(bead_id)
+                    if bead_owner and bead_owner != author.name:
+                        if WS.append_claim_repair(team, item, bead_owner,
+                                                  _member_gen(bead_owner)):
+                            results["pulled"].append(item_id)
+                            results["adopted_claims"] = results.get("adopted_claims", 0) + 1
+                        else:
+                            results["conflicts"].append({
+                                "id": item_id, "code": "repair_failed",
+                                "message": "could not adopt the claim the bead holds"})
+                        continue
                 # Apply the operation; a single item's refusal must not abort
                 # the whole cache refresh (beads remains authoritative).
                 try:
@@ -1750,6 +1788,10 @@ def _sync(args: argparse.Namespace) -> int:
             text += " ({} repaired from beads)".format(results["repaired"])
         if results.get("adopted"):
             text += " ({} adopted from beads)".format(results["adopted"])
+        if results.get("adopted_claims"):
+            text += " ({} claim{} adopted from beads)".format(
+                results["adopted_claims"],
+                "" if results["adopted_claims"] == 1 else "s")
     # A refusal was previously invisible: `pulled 0` and exit 0 whether the pull
     # did nothing or every attempt was rejected. Say it in the text the operator
     # reads, not only under --json.

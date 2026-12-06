@@ -3244,6 +3244,34 @@ def append_repair_event(team, item, bead_status: str) -> bool:
     return True
 
 
+def append_claim_repair(team, item, owner: str, generation: int = 1) -> bool:
+    """Adopt a claim the bead already holds, cache-side only.
+
+    `sync --pull` maps a bead that is `in_progress` to a claim, but the event it
+    would append is attributed to whoever ran the pull. For a row another seat
+    claimed between rebuilds that either gets `work_taken` or -- worse -- lets
+    the puller take the bead (W-433, 2026-12-05). The bead already names its
+    assignee, so the repair is a cache claim under that owner: no bead write, no
+    transition the native seam could refuse. Returns True when written.
+    """
+    import herdr_team.store as _st
+    attempts = list(getattr(item, "attempts", None) or [])
+    try:
+        generation = int(generation or 1)
+    except (TypeError, ValueError):
+        generation = 1
+    event = {"op": W.OP_CLAIM, "id": item.id, "by": owner,
+             "by_via": "beads-repair", "by_gen": generation, "gen": generation,
+             "n": len(attempts) + 1, "at": _st.now_iso()}
+    try:
+        with _st.team_lock(team):
+            _st.append_line(W.work_jsonl(team),
+                            json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def load_for_display(team):
     """Authoritative work read for CLI displays (`list`, `next`, hints)."""
     try:

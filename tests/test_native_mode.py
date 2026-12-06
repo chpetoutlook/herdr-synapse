@@ -1070,5 +1070,52 @@ class AdoptBeadTests(unittest.TestCase):
         self.assertNotIn("W-429", W.load(self.team))
 
 
+class AdoptClaimRepairTests(unittest.TestCase):
+    """A pull must adopt the claim the bead already holds, not take it itself.
+
+    2026-12-05: `sync --pull` mapped `bead in_progress` to a claim attributed to
+    the puller, so a row another seat claimed between rebuilds either got
+    `work_taken` or let the puller take the bead (W-433). The bead names its
+    owner; the repair is a cache claim under that owner.
+    """
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text(_event("create", "W-7", title="Seven", owner="alice") + "\n",
+                        encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self.calls = []
+        WS._run_bd = lambda args, **kwargs: (self.calls.append(list(args)), (0, "", ""))[1]
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        self._tmp.cleanup()
+
+    def test_the_claim_is_recorded_under_the_beads_owner(self):
+        item = W.load(self.team)["W-7"]
+
+        self.assertTrue(WS.append_claim_repair(self.team, item, "alice", generation=2))
+
+        after = W.load(self.team)["W-7"]
+        self.assertEqual(after.status, W.STATUS_IN_PROGRESS)
+        self.assertEqual(after.owner, "alice")
+        self.assertEqual(after.attempts[-1].owner, "alice")
+        self.assertEqual(after.attempts[-1].gen, 2)
+        self.assertEqual(after.attempts[-1].n, 1)
+        self.assertEqual(self.calls, [])
+
+    def test_a_second_repair_starts_the_next_attempt(self):
+        WS.append_claim_repair(self.team, W.load(self.team)["W-7"], "alice", generation=2)
+        self.assertTrue(WS.append_claim_repair(
+            self.team, W.load(self.team)["W-7"], "alice", generation=2))
+
+        after = W.load(self.team)["W-7"]
+        self.assertEqual([a.n for a in after.attempts], [1, 2])
+
+
 if __name__ == "__main__":
     unittest.main()
