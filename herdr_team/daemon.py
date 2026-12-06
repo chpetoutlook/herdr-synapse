@@ -62,6 +62,11 @@ from herdr_team import remote as _remote
 from herdr_team import operator as _operator
 from herdr_team import usage as _usage
 from herdr_team import workdir as _workdir
+from herdr_team import queue_ack as _queue_ack
+from herdr_team import queue_archive as _queue_archive
+from herdr_team import queue_delivery as _queue_delivery
+from herdr_team import queue_webhook as _queue_webhook
+from herdr_team import prompt_queue_aging as _queue_aging
 from herdr_team.api import HerdrApi, IDENTITY_ENV_VARS, PROMPT_TIMEOUT_S, read_text, scrub_env
 from herdr_team import api as _api
 from herdr_team.errors import EXIT_DAEMON_DOWN, EXIT_OK, EXIT_REFUSED, EXIT_UNREACHABLE, HerdrTeamError, LockTimeout
@@ -1197,6 +1202,19 @@ def _artifacts_watch_enabled(doc: Dict[str, Any]) -> bool:
     return artifacts.get("watch") is not False
 
 
+def _queue_team_enabled(doc: Dict[str, Any]) -> bool:
+    """``config.queue.enabled``: an operator can turn the drain off per team.
+
+    Absent means on - a team that never configures the queue and never uses it
+    pays one empty read per tick (the store returns nothing for a missing file).
+    """
+    config = doc.get("config") if isinstance(doc, dict) else None
+    queue_cfg = config.get("queue") if isinstance(config, dict) else None
+    if not isinstance(queue_cfg, dict):
+        return True
+    return queue_cfg.get("enabled") is not False
+
+
 DEFAULT_WORK_FALLBACK_AFTER_S = 300
 MIN_WORK_FALLBACK_AFTER_S = 1
 MAX_WORK_FALLBACK_AFTER_S = 3600
@@ -2006,6 +2024,20 @@ class Daemon:
         self.log_sinks: List[Callable[[str], None]] = []
         #: Set False to keep log lines out of stderr (tests with a sink).
         self.log_stderr = True
+        # Prompt queue (bead .16): the daemon is the session's sole deliverer, so
+        # the queue is drained here and nowhere else. The queue stamps wall-clock
+        # dates that outlive the process (leases, TTL, aging), so its clock is
+        # ``queue_now`` - not the monotonic ``self.clock``. It is read through a
+        # lambda so a test can swap ``d.queue_now`` and move every queue
+        # component with one assignment.
+        self.queue_now: Callable[[], float] = time.time
+        self.queue_delivery = _queue_delivery.QueueDelivery(self, now=lambda: self.queue_now())
+        self.queue_ack = _queue_ack.QueueAck(self, now=lambda: self.queue_now())
+        self.queue_aging = _queue_aging.QueueAging(now=lambda: self.queue_now())
+        self.queue_archive = _queue_archive.QueueArchive(now=lambda: self.queue_now())
+        self.queue_webhook = _queue_webhook.QueueWebhook(now=lambda: self.queue_now())
+        #: Per team, the queue log line the webhook last consumed (``notify_transitions``'s cursor).
+        self.queue_webhook_seq: Dict[str, int] = {}
 
     # -- logging ---------------------------------------------------------------
 
@@ -3202,17 +3234,68 @@ class Daemon:
                 store = WS.get_store(team)
                 if not isinstance(store, WS.Tier4ParallelWorkStore):
                     continue
-                result = store.verify(team, verbose=False)
+                # `verify`, `repair_*` and `native_fault` all resolve paths through
+                # `work.work_jsonl(team)`, i.e. `team.root`. A `TeamState` carries
+                # `.paths`, not `.root`, so handing it the state raised
+                # AttributeError inside `verify`'s broad `except`, which returned a
+                # zeroed result *before* `_save_verify_state`. The tick therefore
+                # looked like it had run, logged nothing (no stale items, no
+                # criticals), and never advanced `work.verify.json` -- the ledger
+                # stayed at the last manual `work verify` for 64 minutes on
+                # 2026-12-06. Every other store call in this file already passes
+                # `team.paths`; this one did not.
+                result = store.verify(team.paths, verbose=False)
+                touched = False
                 # A divergence the cache cannot repair is a stall waiting to
                 # happen: every display that reads the cache keeps telling a seat
                 # it owns finished work (SYNAPSE-STALL-20261205-01/02). Beads is
-                # authoritative, so settle the rows whose beads already closed
-                # instead of only logging them.
-                if result["stale_items"]:
-                    repaired = store.repair_terminal(team)
+                # authoritative, so replay the classes the cache cannot fix on its
+                # own instead of only logging them.
+                #
+                # Each reconciler costs one `bd list`, so they are gated on the
+                # divergence class they repair rather than run every tick. This
+                # is RC-5 for the other three classes: `repair_deps`,
+                # `repair_review_by` and `clear_resolved_fault` were reachable
+                # only from `sync --pull`, which nothing schedules, so dep and
+                # reviewer drift needed a human to run a pull (residual R2 of the
+                # 2026-12-05 adversarial review).
+                #
+                # `verify` reports `stale_items` for review-list drift too, but
+                # only `repair_review_by` can fix that: a reviewer change on a
+                # *final* row never clears by settling it. Run both, since both
+                # cost nothing when the class is clean.
+                if result["errors"]:
+                    # A verify that could not read the cache is not a clean team.
+                    # Before this, a broken run returned a zeroed result and said
+                    # nothing, so silence passed for health.
+                    self.log("verify: {} reported errors: {}".format(
+                        team.name, "; ".join(str(e) for e in result["errors"][:4])))
+                if result.get("stale_items"):
+                    repaired = store.repair_terminal(team.paths)
                     if repaired:
+                        touched = True
                         self.log("verify: {} repaired {} terminal row(s) from beads: {}".format(
                             team.name, len(repaired), ", ".join(repaired[:8])))
+                    reviewed = store.repair_review_by(team.paths)
+                    if reviewed:
+                        touched = True
+                        self.log("verify: {} aligned {} reviewer list(s) to beads: {}".format(
+                            team.name, len(reviewed), ", ".join(reviewed[:8])))
+                if any(d.get("type") == "deps_mismatch" for d in result.get("divergences", [])):
+                    aligned = store.repair_deps(team.paths)
+                    if aligned:
+                        touched = True
+                        self.log("verify: {} aligned {} dep set(s) to beads: {}".format(
+                            team.name, len(aligned), ", ".join(aligned[:8])))
+                # A recorded CC-01 fault keeps `cache_fresh` false for the life of
+                # the team unless a full rebuild runs; clear it when the row it
+                # names now resolves the way the write path resolves it.
+                if WS.native_fault(team.paths):
+                    cleared = store.clear_resolved_fault(team.paths)
+                    if cleared:
+                        touched = True
+                        self.log("verify: {} cleared stale write fault: {}".format(
+                            team.name, cleared))
                 if result["critical"] > 0:
                     self.log("verify: {} has {} critical divergences".format(
                         team.name, result["critical"]))
@@ -3227,6 +3310,15 @@ class Daemon:
                             for d in result["divergences"][:5]
                         ])
                         self.log("verify divergences for {}:\n{}".format(team.name, divergences_str))
+                # The run above measured the cache *before* the reconcilers wrote,
+                # so persisting it would leave `cache_fresh:false` in the ledger
+                # for another whole interval after the cause was repaired. When a
+                # reconciler did work, re-measure so the persisted state (and the
+                # history line) describe the cache as it now is.
+                if touched:
+                    result = store.verify(team.paths, verbose=False)
+                    self.log("verify: {} re-checked after repair: divergent={}, cache_fresh={}".format(
+                        team.name, result["divergent"], result.get("cache_fresh")))
             except Exception as err:  # noqa: BLE001 - one bad team must not stop others
                 self.log("verify for {} failed: {}".format(team.name, err))
 
@@ -3926,9 +4018,42 @@ class Daemon:
         self._phase("session_names", self.poll_session_names)
         self._phase("evaluate_pending", self.evaluate_pending)
         self._phase("manager_nudge", lambda: self.manager_nudge_tick())
+        # After ``poll_agents`` so the gating reads this tick's statuses, and
+        # before the heartbeat so a completion recorded here is in the pass.
+        self._phase("queue", self.queue_tick)
         self._phase("heartbeat", lambda: self.heartbeat_if_due(now))
         self._phase("notifications", self.process_notifications)
         self._phase("who", lambda: self.write_who_if_due(now))
+
+    def queue_tick(self) -> None:
+        """Drain each team's prompt queue: expiry, delivery, ack, retention, webhook.
+
+        One pass per team, ordered so this tick's delivery is acked (or failed)
+        on the evidence that already exists, not on evidence the pass itself
+        creates: expiry first (a lapsed lease must free the member before
+        selection), then delivery, then ack, then aging and retention on their
+        own cadences, then the webhook cursor. Each team is guarded on its own:
+        one unreadable roster or a locked queue file must not stop the queue
+        for the teams after it (``_phase`` only catches once, around the loop).
+        """
+        for team in list(self.teams.values()):
+            try:
+                self._queue_team(team)
+            except Exception as err:  # noqa: BLE001 - one team's queue must not stop the rest
+                self.counters["phase_errors"] += 1
+                self.log("{}: queue pass failed: {}: {}".format(team.name, type(err).__name__, err))
+
+    def _queue_team(self, team: TeamState) -> None:
+        doc = team.roster or {}
+        if not _queue_team_enabled(doc):
+            return
+        self.queue_delivery.delivery_tick(team, doc)
+        self.queue_ack.ack_tick(team, doc)
+        self.queue_aging.aging_tick(team, doc)
+        self.queue_archive.archive_tick(team, doc)
+        since = self.queue_webhook_seq.get(team.name, 0)
+        since, _events = self.queue_webhook.notify_transitions(team, doc, since)
+        self.queue_webhook_seq[team.name] = since
 
     def _reconcile_poll_due(self, now: float) -> bool:
         if self.connected_ms is None or now - self.connected_ms > RECONCILE_POLL_BOUND_S * 1000.0:

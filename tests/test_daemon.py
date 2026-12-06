@@ -15,6 +15,7 @@ from pathlib import Path
 
 from herdr_team import cmd_board, daemon as D
 from herdr_team import gate, ledger, paths, roster, store
+from herdr_team import work_store as WS
 from herdr_team.api import HerdrApi, IDENTITY_ENV_VARS
 from herdr_team.cli import main as cli_main
 from herdr_team.errors import HerdrTeamError
@@ -4259,3 +4260,212 @@ class ForeignSkipLogTests(unittest.TestCase):
         self.render.return_value = {"skipped": ["a.md"], "foreign_members": []}
         self.d._refresh_workdir(self.team)
         self.assertEqual(len(self.skipped_lines()), 2, self.logs)
+
+
+class FakeTier4Store(WS.Tier4ParallelWorkStore):
+    """Records which Tier 4 verbs the verify tick calls, and in what order.
+
+    Subclasses the real store only so the tick's ``isinstance`` gate passes;
+    ``__init__`` is deliberately not chained (no bd round-trip, no DB path).
+    """
+
+    def __init__(self):
+        self.calls = []
+        #: (verb, team argument) for every call, so a test can assert the tick
+        #: hands the store `team.paths` and not the daemon's `TeamState`.
+        self.seen_with = []
+        #: One entry per ``verify`` call, consumed in order; the last one repeats.
+        self.results = []
+        self.repaired = []
+        self.reviewed = []
+        self.aligned = []
+        self.cleared = None
+
+    def verify(self, team, verbose=False):
+        self.calls.append("verify")
+        self.seen_with.append(("verify", team))
+        if not self.results:
+            return {"total": 0, "divergent": 0, "critical": 0, "warning": 0,
+                    "divergences": [], "errors": [], "cache_fresh": True,
+                    "stale_items": []}
+        if len(self.results) > 1:
+            return self.results.pop(0)
+        return self.results[0]
+
+    def repair_terminal(self, team):
+        self.calls.append("repair_terminal")
+        self.seen_with.append(("repair_terminal", team))
+        return self.repaired
+
+    def repair_review_by(self, team):
+        self.calls.append("repair_review_by")
+        self.seen_with.append(("repair_review_by", team))
+        return self.reviewed
+
+    def repair_deps(self, team):
+        self.calls.append("repair_deps")
+        self.seen_with.append(("repair_deps", team))
+        return self.aligned
+
+    def clear_resolved_fault(self, team):
+        self.calls.append("clear_resolved_fault")
+        self.seen_with.append(("clear_resolved_fault", team))
+        return self.cleared
+
+
+class VerifyTickTests(unittest.TestCase):
+    """The daemon's Tier 4 verify tick must repair the drift it finds.
+
+    Before 2026-12-06 the tick called only `repair_terminal`, so a dep graph or
+    reviewer list that had drifted from beads stayed wrong until somebody ran
+    `sync --pull` by hand - and nothing schedules that (RC-5 for those classes).
+    The tick also measured the cache *before* its reconcilers wrote, so a team
+    that had just been repaired still showed `cache_fresh: false` in the ledger
+    for another whole interval.
+    """
+
+    def setUp(self):
+        from types import SimpleNamespace
+
+        self.SimpleNamespace = SimpleNamespace
+        self.d = object.__new__(D.Daemon)
+        self.clock = FakeClock()
+        self.d.clock = self.clock
+        self.d.last_verify_ms = None
+        self.d.verify_interval_ms = 5 * 60 * 1000
+        self.logs = []
+        self.d.log = self.logs.append
+        self.teams = {}
+        self.d.teams = self.teams
+        self.faults = {}
+        for name, value in (
+            ("get_mode", lambda team: WS.MODE_BEADS_TIER4_PARALLEL),
+            ("get_store", lambda team: self.teams[team.name].store),
+            ("native_fault", lambda team: self.faults.get(team.name)),
+        ):
+            patch = unittest.mock.patch.object(WS, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def add_team(self, name="alpha", fault=None):
+        team = self.SimpleNamespace(name=name, store=FakeTier4Store(),
+                                    paths=self.SimpleNamespace(name=name, root="C:/scratch"))
+        self.teams[name] = team
+        if fault:
+            self.faults[name] = fault
+        return team
+
+    def test_the_store_is_handed_team_paths_not_the_daemon_state(self):
+        """Regression: `verify` resolves paths through `team.root`.
+
+        A `TeamState` carries `.paths`, not `.root`, so passing the state made
+        `W.load` raise AttributeError inside `verify`'s broad `except`. The tick
+        then returned a zeroed result *before* `_save_verify_state`, so it logged
+        nothing and the ledger never advanced (2026-12-06: `work.verify.json` was
+        64 minutes stale with zero verify lines in `daemon.log`). Every store verb
+        the tick touches must get the paths object.
+        """
+        team = self.add_team()
+        team.store.results = [self.result(stale_items=["W-9"]),
+                              self.result(divergent=1, critical=1,
+                                          divergences=[{"w_id": "W-9", "type": "deps_mismatch"}])]
+        team.store.repaired = ["W-9"]
+        self.d.verify_tick()
+
+        seen = team.store.seen_with
+        self.assertTrue(seen, "no store verb was called")
+        for verb, arg in seen:
+            self.assertIs(arg, team.paths,
+                          "{} was handed {} instead of team.paths".format(verb, type(arg).__name__))
+
+    @staticmethod
+    def result(**over):
+        base = {"total": 2, "divergent": 0, "critical": 0, "warning": 0,
+                "divergences": [], "errors": [], "cache_fresh": True,
+                "stale_items": []}
+        base.update(over)
+        return base
+
+    def test_a_clean_team_costs_one_read_and_no_repair(self):
+        team = self.add_team()
+        team.store.results = [self.result()]
+        self.d.verify_tick()
+        self.assertEqual(team.store.calls, ["verify"])
+
+    def test_a_deps_mismatch_is_reconciled_by_the_daemon(self):
+        """RC-5: dep drift used to need a human `sync --pull`."""
+        team = self.add_team()
+        team.store.results = [
+            self.result(divergent=1, critical=1,
+                        divergences=[{"w_id": "W-1", "type": "deps_mismatch"}]),
+            self.result(),
+        ]
+        team.store.aligned = ["W-1"]
+        self.d.verify_tick()
+        self.assertIn("repair_deps", team.store.calls)
+        self.assertNotIn("repair_terminal", team.store.calls)
+        self.assertTrue(any("aligned 1 dep set(s) to beads: W-1" in line
+                            for line in self.logs), self.logs)
+
+    def test_a_stale_row_is_reconciled_with_its_reviewer_list(self):
+        """RC-5 for reviewers: an empty list vs a bead label used to latch."""
+        team = self.add_team()
+        team.store.results = [self.result(stale_items=["W-2"]), self.result()]
+        team.store.repaired = ["W-2"]
+        team.store.reviewed = ["W-2"]
+        self.d.verify_tick()
+        self.assertIn("repair_terminal", team.store.calls)
+        self.assertIn("repair_review_by", team.store.calls)
+        self.assertTrue(any("aligned 1 reviewer list(s)" in line for line in self.logs))
+
+    def test_a_resolved_write_fault_does_not_latch_cache_fresh_false(self):
+        team = self.add_team(fault="no bead for W-441 (op=settle)")
+        team.store.results = [self.result(cache_fresh=False), self.result()]
+        team.store.cleared = "no bead for W-441 (op=settle)"
+        self.d.verify_tick()
+        self.assertIn("clear_resolved_fault", team.store.calls)
+        self.assertTrue(any("cleared stale write fault" in line for line in self.logs))
+
+    def test_a_repair_re_measures_so_the_ledger_is_not_stale(self):
+        team = self.add_team()
+        team.store.results = [
+            self.result(divergent=1, critical=1,
+                        divergences=[{"w_id": "W-1", "type": "deps_mismatch"}]),
+            self.result(divergent=0),
+        ]
+        team.store.aligned = ["W-1"]
+        self.d.verify_tick()
+        self.assertEqual(team.store.calls.count("verify"), 2,
+                         "the persisted state must describe the cache after the repair")
+        self.assertTrue(any("re-checked after repair: divergent=0" in line
+                            for line in self.logs), self.logs)
+
+    def test_the_interval_is_respected(self):
+        team = self.add_team()
+        team.store.results = [self.result()]
+        self.d.verify_tick()
+        self.clock.advance(60)
+        self.d.verify_tick()
+        self.assertEqual(team.store.calls, ["verify"],
+                         "a tick inside the interval must not re-verify")
+        self.clock.advance(self.d.verify_interval_ms / 1000.0)
+        self.d.verify_tick()
+        self.assertEqual(team.store.calls, ["verify", "verify"])
+
+    def test_one_bad_team_does_not_stop_the_next(self):
+        class Boom(FakeTier4Store):
+            def verify(self, team, verbose=False):
+                raise RuntimeError("bd exploded")
+
+        self.teams["alpha"] = self.SimpleNamespace(name="alpha", store=Boom())
+        beta = self.add_team("beta")
+        beta.store.results = [self.result()]
+        self.d.verify_tick()
+        self.assertEqual(beta.store.calls, ["verify"])
+        self.assertTrue(any("verify for alpha failed" in line for line in self.logs))
+
+    def test_a_team_not_in_parallel_mode_is_skipped(self):
+        team = self.add_team()
+        with unittest.mock.patch.object(WS, "get_mode", lambda t: WS.MODE_JSON):
+            self.d.verify_tick()
+        self.assertEqual(team.store.calls, [])

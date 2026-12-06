@@ -56,6 +56,7 @@ MODULE_TITLES = {
     "herdr_team.cmd_search": "Transcript search",
     "herdr_team.cmd_schedule": "Schedules",
     "herdr_team.cmd_work": "Work items",
+    "herdr_team.cmd_queue": "Prompt queue",
     "herdr_team.cmd_facts": "Facts and contradictions",
     "herdr_team.cmd_recall": "Recall",
     "herdr_team.cmd_available": "What you can build a team from",

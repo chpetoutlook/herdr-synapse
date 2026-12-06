@@ -2159,7 +2159,9 @@ class Roster:
         cleared = execute_token_commands(api, token_commands(member, self.name, clear=True))
         tokens_cleared = all(entry["ok"] for entry in cleared) if cleared else False
         if member.pane_id:
-            label_pane(api, member.pane_id, None, when=team.pane_labels)
+            # ``remove`` is explicit: it releases the pane, so our label goes with
+            # it. A pane the operator named is still left alone (``label_pane``).
+            label_pane(api, member.pane_id, None, when=True)
         name_cleared = False
         if not keep_name and member.pane_id:
             try:
@@ -2256,7 +2258,9 @@ class Roster:
             results = execute_token_commands(api, token_commands(member, self.name, clear=True))
             if results and all(r["ok"] for r in results):
                 cleared += 1
-            label_pane(api, member.pane_id, None, when=team.pane_labels)
+            # ``dissolve`` is explicit and destructive: the team is going away, so
+            # its labels go with it. A pane the operator named is still left alone.
+            label_pane(api, member.pane_id, None, when=True)
             remove_pane_record(self.layout.session, member.terminal_id)
         stamp = timestamp or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         destination = self.layout.session.team_archive(self.name, stamp)

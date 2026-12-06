@@ -64,6 +64,7 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "herdr_team.cmd_permissions",
     "herdr_team.cmd_links",
     "herdr_team.cmd_work",
+    "herdr_team.cmd_queue",
     "herdr_team.cmd_facts",
     "herdr_team.cmd_recall",
     "herdr_team.cmd_available",

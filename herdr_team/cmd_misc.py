@@ -1065,7 +1065,10 @@ def _run_teardown(args: argparse.Namespace) -> int:
             results = _roster.execute_token_commands(api, _roster.token_commands(member, name, clear=True))
             if results and all(r["ok"] for r in results):
                 tokens_cleared += 1
-            if _roster.label_pane(api, member.pane_id, None, when=team.pane_labels):
+            # ``teardown`` is the explicit "clear it all" command, so it clears
+            # labels regardless of ``pane_labels``; ``label_pane`` still leaves a
+            # pane the operator renamed themselves.
+            if _roster.label_pane(api, member.pane_id, None, when=True):
                 labels_cleared += 1
     view_cleared = False
     if layout.session.view_json.exists():
