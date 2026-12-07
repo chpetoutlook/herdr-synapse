@@ -439,5 +439,29 @@ class LogTests(unittest.TestCase):
         self.assertIn("alarm", ts.session.hooks_log.read_text())
 
 
+class WorkLinesUnavailableTests(unittest.TestCase):
+    """The session brief says the read failed; it never shows the cache.
+
+    SYNAPSE-STALL-20261206-06 residual A: ``work_lines`` fell back to the
+    derived cache, so a seat's brief listed items the register had already
+    closed -- and looked current doing it.
+    """
+
+    def test_an_unavailable_read_is_named_and_shows_no_items(self):
+        from unittest import mock
+
+        from herdr_team import cmd_hooks
+        from herdr_team import work_store as WS
+
+        boom = WS.DisplayReadUnavailable("beads store unavailable")
+        with mock.patch.object(WS, "load_for_display", side_effect=boom), \
+             mock.patch.object(WS.JsonWorkStore, "load",
+                               side_effect=AssertionError("served the cache")):
+            lines = cmd_hooks.work_lines(object(), "alpha-worker")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("beads store unavailable", lines[0])
+        self.assertIn("no items shown", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

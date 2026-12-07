@@ -623,8 +623,23 @@ def _add(args: argparse.Namespace) -> int:
     # Remove owner from reviewers (nobody reviews their own work), and give the
     # verdict a seat that can give it when the item names the operator.
     reviewers = _reviewable(doc, expanded, owner)
-    items = W.load(team)
-    deps = W.check_deps(items, None, W.clean_list((",".join(args.deps or [])).split(","), "dependencies"))
+    raw_deps = W.clean_list((",".join(args.deps or [])).split(","), "dependencies")
+    if raw_deps:
+        # The dependency gate must read the authority. The cache is the field a
+        # dep divergence empties (W-437/W-441-W-446 had json_deps:[]), so gating
+        # on it passed work whose blocker was invisible
+        # (SYNAPSE-STALL-20261206-06 residual B).
+        from herdr_team import work_store as _ws_deps
+        try:
+            dep_items = _ws_deps.load_for_display(team)
+        except _ws_deps.DisplayReadUnavailable as err:
+            raise HerdrTeamError(
+                "work_deps_unverified",
+                "cannot check --deps: {}".format(err.message),
+                EXIT_REFUSED, {"deps": raw_deps, "reason": err.reason}) from err
+        deps = W.check_deps(dep_items, None, raw_deps)
+    else:
+        deps = W.check_deps(W.load(team), None, raw_deps)
     epic = W.parse_id(args.epic) if getattr(args, "epic", None) else None
     run = getattr(args, "run", None) or config.get("default_run_label")
     _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run))

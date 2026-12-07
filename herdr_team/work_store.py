@@ -3487,16 +3487,48 @@ def append_review_by_repair(team, item, reviewers, bead_id: str = "") -> bool:
                                  {"review_by": sorted(str(r) for r in reviewers)})
 
 
+class DisplayReadUnavailable(HerdrTeamError):
+    """The authoritative work read failed; the cache must not answer instead.
+
+    Display and agent-context surfaces (``work list`` / ``work next``,
+    ``who`` / ``orient``, the session brief, the work graph, mission lanes) must
+    never present the derived cache as if it were current: a stale answer that
+    looks authoritative is exactly the defect those surfaces were repointed to
+    fix (SYNAPSE-STALL-20261205-01, SYNAPSE-STALL-20261206-06 residual A).
+
+    Non-display reads keep the store's documented degrade-to-cache contract
+    (``get_store``: reads degrade while ``bd`` is down, writes fail closed). Only
+    the surface that a seat reads as truth fails closed here.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("work_read_unavailable",
+                         "authoritative work read unavailable: {}".format(reason),
+                         details={"reason": reason})
+        self.reason = reason
+
+
 def load_for_display(team):
-    """Authoritative work read for CLI displays (`list`, `next`, hints)."""
+    """Authoritative work read for CLI displays (`list`, `next`, hints).
+
+    In a beads mode a failed authoritative read raises ``DisplayReadUnavailable``
+    rather than falling back to the cache. A JSON-mode team's cache *is* its
+    authority, so that path is unchanged.
+    """
+    mode = get_mode(team)
+    if not is_beads_mode(mode):
+        return JsonWorkStore().load(team)
     try:
-        mode = get_mode(team)
-        if is_beads_mode(mode):
-            store = get_store(team)
-            if isinstance(store, BeadsWorkStore) and store.available(team):
-                items = load_beads_for_nudges(team)
-                if items is not None:
-                    return items
-    except Exception:  # noqa: BLE001 - fall back to the cache, as `work list` always did
-        pass
-    return JsonWorkStore().load(team)
+        store = get_store(team)
+        if not isinstance(store, BeadsWorkStore):
+            raise DisplayReadUnavailable("no beads-backed store for mode {}".format(mode))
+        if not store.available(team):
+            raise DisplayReadUnavailable("beads store unavailable")
+        items = load_beads_for_nudges(team)
+        if items is None:
+            raise DisplayReadUnavailable("beads read returned no items")
+        return items
+    except DisplayReadUnavailable:
+        raise
+    except Exception as err:  # noqa: BLE001 - a read failure is not a cache hit
+        raise DisplayReadUnavailable("{}: {}".format(type(err).__name__, err)) from err

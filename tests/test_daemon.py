@@ -4333,8 +4333,27 @@ class VerifyTickTests(unittest.TestCase):
         self.d.clock = self.clock
         self.d.last_verify_ms = None
         self.d.verify_interval_ms = 5 * 60 * 1000
+        self.d.verify_notice_state = {}
         self.logs = []
         self.d.log = self.logs.append
+        #: System records the tick asked to put on the board.
+        self.posts = []
+
+        def _append_system(team, event, text, to, extra=None):
+            # Build and validate the record the way the daemon really does.
+            # A stub that only records the call would have accepted
+            # ``work_cache_diverged`` before it was a registered
+            # ``store.SYSTEM_EVENTS`` entry, and that is exactly what happened:
+            # the live daemon logged "system record needs a known event" for
+            # every post while these tests passed. The mock hid the defect, so
+            # the stub now runs the real validator.
+            rec = D.system_record(team.name, event, text, to, "test-socket", extra)
+            store.normalize_record(rec)
+            self.posts.append({"team": team.name, "event": event, "text": text,
+                               "to": list(to), "extra": extra})
+            return len(self.posts)
+
+        self.d._append_system = _append_system
         self.teams = {}
         self.d.teams = self.teams
         self.faults = {}
@@ -4469,3 +4488,113 @@ class VerifyTickTests(unittest.TestCase):
         with unittest.mock.patch.object(WS, "get_mode", lambda t: WS.MODE_JSON):
             self.d.verify_tick()
         self.assertEqual(team.store.calls, [])
+
+
+class VerifyDivergencePostTests(VerifyTickTests):
+    """An unrepaired divergence must reach the board, not only `daemon.log`.
+
+    `verify` logged its critical divergences and nothing else, so the seats --
+    which read the board, not the daemon log -- kept trusting a cache that
+    disagreed with beads. That is the shape of SYNAPSE-STALL-20261205-01. These
+    tests hold the two edges: it posts, and it does not post every five minutes.
+    """
+
+    @staticmethod
+    def diverged(*ids, **over):
+        base = {"total": 3, "divergent": len(ids), "critical": len(ids), "warning": 0,
+                "divergences": [{"w_id": i, "beads_status": "in_progress",
+                                 "json_status": "assigned", "type": "status_mismatch"}
+                                for i in ids],
+                "errors": [], "cache_fresh": False, "stale_items": list(ids)}
+        base.update(over)
+        return base
+
+    def test_a_divergence_is_posted_to_the_board(self):
+        team = self.add_team()
+        team.store.results = [self.diverged("W-443", "W-442")]
+        self.d.verify_tick()
+
+        self.assertEqual(len(self.posts), 1, self.posts)
+        post = self.posts[0]
+        self.assertEqual(post["event"], "work_cache_diverged")
+        # Addressed to everyone, not the human alone: a record addressed only to
+        # "human" is not mail, so no seat would ever see it in `board --new`.
+        self.assertEqual(post["to"], ["all"])
+        self.assertIn("W-443", post["text"])
+        self.assertIn("beads=in_progress", post["text"])
+        self.assertIn("2 critical", post["text"])
+
+    def test_the_event_is_a_registered_system_event(self):
+        """The board refuses an event name it does not know, so the post never lands.
+
+        Found live on 2026-12-07: the daemon logged "system record needs a known
+        event" for every ``work_cache_diverged`` post while the unit tests passed,
+        because the test stub replaced the validating call. This test pins the
+        registration directly so the fix cannot be unregistered by accident.
+        """
+        self.assertIn("work_cache_diverged", store.SYSTEM_EVENTS)
+        self.assertIn("work_cache_diverged", D.SYSTEM_EVENT_DELIVERY)
+
+    def test_the_registered_event_survives_record_validation(self):
+        team = self.add_team()
+        rec = D.system_record(team.name, "work_cache_diverged", "x", ["all"], "test-socket")
+        store.normalize_record(rec)  # must not raise record_invalid
+
+    def test_a_clean_team_posts_nothing(self):
+        team = self.add_team()
+        team.store.results = [self.result()]
+        self.d.verify_tick()
+        self.assertEqual(self.posts, [])
+
+    def test_the_same_divergence_is_not_reposted_every_tick(self):
+        """Five-minute ticks must not append ~288 records a day."""
+        team = self.add_team()
+        team.store.results = [self.diverged("W-1")]
+        self.d.verify_tick()
+        self.assertEqual(len(self.posts), 1)
+
+        # Same set, one tick later: the interval gate is reset each call, so
+        # force it to run again the way a later tick would.
+        for _ in range(3):
+            self.d.last_verify_ms = None
+            self.d.verify_tick()
+        self.assertEqual(len(self.posts), 1, "a steady set was re-posted")
+
+    def test_a_changed_divergence_set_is_posted_at_once(self):
+        team = self.add_team()
+        team.store.results = [self.diverged("W-1")]
+        self.d.verify_tick()
+        self.assertEqual(len(self.posts), 1)
+
+        team.store.results = [self.diverged("W-1", "W-2")]
+        self.d.last_verify_ms = None
+        self.d.verify_tick()
+        self.assertEqual(len(self.posts), 2, "a new row did not reach the board")
+        self.assertIn("W-2", self.posts[1]["text"])
+
+    def test_a_steady_set_is_restated_after_the_repeat_window(self):
+        """Silence forever would re-create the stall from the other side."""
+        team = self.add_team()
+        team.store.results = [self.diverged("W-1")]
+        self.d.verify_tick()
+        self.assertEqual(len(self.posts), 1)
+
+        team_name = team.name
+        fingerprint, posted_at = self.d.verify_notice_state[team_name]
+        self.d.verify_notice_state[team_name] = (
+            fingerprint, posted_at - D.VERIFY_NOTICE_REPEAT_MS - 1)
+        self.d.last_verify_ms = None
+        self.d.verify_tick()
+        self.assertEqual(len(self.posts), 2, "an hour-old notice was never restated")
+
+    def test_a_board_that_raises_does_not_stop_the_tick(self):
+        team = self.add_team()
+        team.store.results = [self.diverged("W-1")]
+
+        def boom(*a, **k):
+            raise D.HerdrTeamError("board_locked", "held", 3, {})
+
+        self.d._append_system = boom
+        self.d.verify_tick()  # must not raise
+        self.assertTrue(any("could not post divergences" in line for line in self.logs),
+                        self.logs)

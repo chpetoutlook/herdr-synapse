@@ -184,6 +184,15 @@ LEAD_ESCALATE_LOOKBACK = 2000
 #: question stayed open. One toast per half hour is enough to be noticed
 #: without becoming noise; a new question still escalates on the next poll.
 LEAD_ESCALATE_REPEAT_S = 1800.0
+#: How long a *steady* divergence set may stand before the daemon re-posts it.
+#: ``verify`` runs every five minutes and a broken cache can stay broken all
+#: day, so posting per critical tick would append ~288 records a day per team
+#: and bury the board. A changed set (a row fixed, a new row broken) posts
+#: immediately; an unchanged one is restated once an hour. Unlike
+#: ``LEAD_ESCALATE_REPEAT_S`` this is not pure de-duplication: a divergence the
+#: daemon cannot repair has to keep asking, because the seats read the board
+#: and nothing else tells them the cache they trust is wrong.
+VERIFY_NOTICE_REPEAT_MS = 60 * 60 * 1000
 #: The ``team_context`` sidebar token fades if the notifier stops reading, the
 #: same health signal ``team_task`` uses.
 CONTEXT_TTL_MS = 120000
@@ -281,6 +290,14 @@ SYSTEM_EVENT_DELIVERY: Dict[str, Dict[str, Any]] = {
     "manager_sweep": {"wake": "named"},  # the manager's look at the whole team
     "idle_agent": {"wake": "named"},  # a seat sitting idle while its work waits on someone else
     "work_cancelled": {},
+    # The cache a seat reads disagrees with beads and the daemon could not fix
+    # it. Awareness, not a wake: the record is addressed to ``all``, so it lands
+    # in every seat's unread count and hook context -- the surface a seat
+    # actually reads -- while staying out of the toast queue. Deliberately not
+    # urgent: the tick re-posts a *steady* divergence hourly, and waking twenty
+    # seats an hour for a fault they cannot individually clear is how a notice
+    # becomes noise and then gets ignored.
+    "work_cache_diverged": {},
     "fact_added": {},  # peer notes: awareness, never a wake
     "fact_retired": {},
     "fact_disputed": {},  # ``observe``: addressed to the human only, so no agent sees it
@@ -1945,6 +1962,13 @@ class Daemon:
         # Tier 4 Parallel Mode verify state
         self.last_verify_ms: Optional[float] = None
         self.verify_interval_ms = 5 * 60 * 1000  # 5 minutes
+        #: Per-team ``(fingerprint, wallclock_ms)`` of the last divergence
+        #: board post. ``verify`` runs every five minutes, so posting on every
+        #: critical tick would bury the board under the same twenty rows. A
+        #: post goes out when the set of diverged ids *changes*, and a steady
+        #: set is re-posted only after ``VERIFY_NOTICE_REPEAT_MS`` so a team
+        #: that stays broken is not silently forgotten either.
+        self.verify_notice_state: Dict[str, Tuple[str, int]] = {}
         #: Per-team fingerprint of the queue the last manager nudge reported, so a steady
         #: queue does not append a board record every minute.
         self.manager_nudge_state: Dict[str, Dict[str, Any]] = {}
@@ -3299,7 +3323,11 @@ class Daemon:
                 if result["critical"] > 0:
                     self.log("verify: {} has {} critical divergences".format(
                         team.name, result["critical"]))
-                    # Emit board post about divergences
+                    # A divergence the cache cannot repair is a stall waiting to
+                    # happen: every display that reads the cache keeps telling a
+                    # seat it owns finished work (SYNAPSE-STALL-20261205-01/02).
+                    # Logging it only reached the daemon log, which no seat
+                    # reads; the seats read the board. So say it there.
                     if result["divergences"]:
                         divergences_str = "\n".join([
                             "  - {}: beads={}, json={}".format(
@@ -3310,6 +3338,7 @@ class Daemon:
                             for d in result["divergences"][:5]
                         ])
                         self.log("verify divergences for {}:\n{}".format(team.name, divergences_str))
+                        self._post_verify_divergence(team, result, now)
                 # The run above measured the cache *before* the reconcilers wrote,
                 # so persisting it would leave `cache_fresh:false` in the ledger
                 # for another whole interval after the cause was repaired. When a
@@ -3321,6 +3350,65 @@ class Daemon:
                         team.name, result["divergent"], result.get("cache_fresh")))
             except Exception as err:  # noqa: BLE001 - one bad team must not stop others
                 self.log("verify for {} failed: {}".format(team.name, err))
+
+    def _post_verify_divergence(self, team: TeamState, result: Dict[str, Any], now: float) -> Optional[int]:
+        """Announce an unrepaired cache divergence on the board, once per change.
+
+        The tick used to say this only through ``self.log``. That reached the
+        daemon log and nobody else, while every seat went on reading the stale
+        cache -- which is the whole shape of SYNAPSE-STALL-20261205-01. The
+        board is the surface seats actually read, so the divergence has to
+        appear there.
+
+        Two rules keep it from becoming the next stall:
+
+        * ``verify`` runs every five minutes, so the post is keyed on the *set*
+          of diverged ids. An unchanged set is silent until
+          ``VERIFY_NOTICE_REPEAT_MS`` (an hour) has passed; any change -- a row
+          repaired or a new one broken -- posts at once.
+        * A divergence the reconcilers just repaired is not worth a post. If
+          the tick re-measured and came back clean, ``result`` is already the
+          clean measurement and this is not reached at all.
+        """
+        fingerprint = ",".join(sorted(str(d.get("w_id") or "?") for d in result["divergences"]))
+        previous = self.verify_notice_state.get(team.name)
+        if previous is not None:
+            previous_fp, previous_ms = previous
+            if previous_fp == fingerprint and now - previous_ms < VERIFY_NOTICE_REPEAT_MS:
+                return None
+        # Record before posting: a board that is locked or a fanout that fails
+        # must not turn into a retry storm on the next tick.
+        self.verify_notice_state[team.name] = (fingerprint, now)
+        rows = []
+        for d in result["divergences"][:5]:
+            rows.append("  - {}: beads={} / json={}".format(
+                d.get("w_id") or "?",
+                d.get("beads_status") or "?",
+                d.get("json_status") or "MISSING"))
+        more = len(result["divergences"]) - len(rows)
+        if more > 0:
+            rows.append("  ...and {} more".format(more))
+        text = (
+            "Work cache diverges from beads for {team}: {critical} critical, "
+            "{divergent} total. Beads is authoritative; the cache still shows "
+            "the rows below the other way, so a seat reading `list`/`next` may "
+            "believe finished work is still open.\n{rows}\n"
+            "The daemon repairs the classes it can (terminal rows, deps, "
+            "reviewers, a stale write fault). What survives here is the part it "
+            "cannot: run `herdr-synapse --team {team} work verify` to see it, "
+            "and do not trust a cache-backed answer for these ids."
+        ).format(team=team.name, critical=result.get("critical"), divergent=result.get("divergent"),
+                 rows="\n".join(rows))
+        try:
+            # ``all``, not ``human``: the divergence is a cache every seat reads,
+            # and a record addressed only to the human is not mail -- it never
+            # reaches a member's ``board --new``, unread count, or hook context.
+            # That was the original bug wearing a different hat: the notice would
+            # have been written and delivered to nobody who could act on it.
+            return self._append_system(team, "work_cache_diverged", text, ["all"])
+        except Exception as err:  # noqa: BLE001 - a board post must not stop the tick
+            self.log("verify: {} could not post divergences: {}".format(team.name, err))
+            return None
 
     def _direct_prompt_fallback(self, team: TeamState, name: str, pending: Pending) -> bool:
         """P0-2/P1-9: last-resort delivery via the direct `herdr agent prompt` CLI.

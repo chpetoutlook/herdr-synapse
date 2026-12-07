@@ -749,6 +749,10 @@ def work_lines(team: paths.TeamPaths, name: str, generation: Any = None) -> List
 
     try:
         items = _ws.load_for_display(team)
+    except _ws.DisplayReadUnavailable as err:
+        # The brief must never fail, but it must not answer from the cache
+        # either: say the read is unavailable (SYNAPSE-STALL-20261206-06).
+        return ["work: {} (no items shown)".format(err.reason)]
     except Exception:  # noqa: BLE001 - the session brief must never fail on a bad work line
         return []
     view = _work.member_view(items, name)

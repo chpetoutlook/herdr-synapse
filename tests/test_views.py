@@ -56,6 +56,15 @@ class WorkGraphTests(Rig):
     def test_no_work_is_an_empty_graph(self):
         self.assertEqual(views.work_graph(self.ts.team), {"nodes": [], "edges": []})
 
+    def test_an_unreadable_authority_is_named_not_answered_from_the_cache(self):
+        from herdr_team import work_store as WS
+
+        boom = WS.DisplayReadUnavailable("beads store unavailable")
+        with mock.patch.object(WS, "load_for_display", side_effect=boom):
+            graph = views.work_graph(self.ts.team)
+        self.assertEqual((graph["nodes"], graph["edges"]), ([], []))
+        self.assertEqual(graph["unavailable"], "beads store unavailable")
+
 
 class FactMapTests(Rig):
     def test_facts_group_by_subject_with_support_supersession_and_disputes(self):

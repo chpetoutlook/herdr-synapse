@@ -70,7 +70,16 @@ def gather(layout: Any, team_filter: Optional[str] = None, now: Optional[float] 
         members = [m for m in doc.get("members") or [] if isinstance(m, dict) and m.get("kind") != "human" and m.get("status") != "left"]
         manager = next((str(m.get("name")) for m in members if m.get("manager")), None)
         live = _live_members(who, team_name)
-        items = _safe(lambda: _ws.load_for_display(team), {})
+        try:
+            items = _ws.load_for_display(team)
+        except _ws.DisplayReadUnavailable as err:
+            # Say the read failed; never fill the lanes from the cache
+            # (SYNAPSE-STALL-20261206-06).
+            items = {}
+            lanes["blocked"].append(_card(
+                "blocked", team_name, "work",
+                "{}: work unavailable ({})".format(team_name, err.reason),
+                "", None, None, [CLI, "--team", team_name, "work", "list"]))
         state = _safe(lambda: _facts.load(team), None)
 
         # asks: the notifier opens a popup for these; they stay here until answered

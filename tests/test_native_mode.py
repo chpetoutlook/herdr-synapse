@@ -1327,5 +1327,71 @@ class AdoptClaimRepairTests(unittest.TestCase):
         self.assertEqual([a.n for a in after.attempts], [1, 2])
 
 
+class DisplayReadStrictnessTests(unittest.TestCase):
+    """A display must never present the derived cache as the authority.
+
+    2026-12-06 (SYNAPSE-STALL-20261206-06 residual A): ``load_for_display`` fell
+    back to ``W.load(team)`` when the beads read failed, so ``work list``,
+    ``who``, the session brief, the graph and mission lanes answered from a
+    cache that could be days stale -- and looked current doing it. Beads-mode
+    display reads now fail closed; a JSON-mode team's cache *is* its authority,
+    so that path is deliberately unchanged.
+    """
+
+    def test_a_failed_beads_read_raises_instead_of_serving_the_cache(self):
+        from unittest import mock
+
+        store = WS.BeadsWorkStore(tier=4)
+        with mock.patch.object(WS, "get_mode", return_value=WS.MODE_BEADS_TIER4), \
+             mock.patch.object(WS, "get_store", return_value=store), \
+             mock.patch.object(store, "available", return_value=True), \
+             mock.patch.object(WS, "load_beads_for_nudges", return_value=None), \
+             mock.patch.object(WS.JsonWorkStore, "load",
+                               side_effect=AssertionError("served the cache")):
+            with self.assertRaises(WS.DisplayReadUnavailable) as ctx:
+                WS.load_for_display(team())
+        self.assertIn("no items", ctx.exception.reason)
+
+    def test_an_unavailable_store_raises_instead_of_serving_the_cache(self):
+        from unittest import mock
+
+        store = WS.BeadsWorkStore(tier=4)
+        with mock.patch.object(WS, "get_mode", return_value=WS.MODE_BEADS_TIER4), \
+             mock.patch.object(WS, "get_store", return_value=store), \
+             mock.patch.object(store, "available", return_value=False), \
+             mock.patch.object(WS.JsonWorkStore, "load",
+                               side_effect=AssertionError("served the cache")):
+            with self.assertRaises(WS.DisplayReadUnavailable) as ctx:
+                WS.load_for_display(team())
+        self.assertIn("unavailable", ctx.exception.reason)
+
+    def test_a_raising_beads_read_is_wrapped_not_swallowed(self):
+        from unittest import mock
+
+        store = WS.BeadsWorkStore(tier=4)
+        with mock.patch.object(WS, "get_mode", return_value=WS.MODE_BEADS_TIER4), \
+             mock.patch.object(WS, "get_store", return_value=store), \
+             mock.patch.object(store, "available", return_value=True), \
+             mock.patch.object(WS, "load_beads_for_nudges",
+                               side_effect=RuntimeError("bd timed out")), \
+             mock.patch.object(WS.JsonWorkStore, "load",
+                               side_effect=AssertionError("served the cache")):
+            with self.assertRaises(WS.DisplayReadUnavailable) as ctx:
+                WS.load_for_display(team())
+        self.assertIn("bd timed out", ctx.exception.reason)
+
+    def test_json_mode_still_reads_its_own_cache(self):
+        from unittest import mock
+
+        item = W.Item(id="W-1", title="cached", requester="human",
+                      created_at="2026-12-05T00:00:00Z")
+        with mock.patch.object(WS, "get_mode", return_value=WS.MODE_JSON), \
+             mock.patch.object(WS.JsonWorkStore, "load",
+                               return_value={"W-1": item}) as load:
+            got = WS.load_for_display(team(mode=WS.MODE_JSON))
+        self.assertEqual(list(got), ["W-1"])
+        load.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -880,6 +880,9 @@ def render_me(member: Dict[str, Any], team_doc: Dict[str, Any]) -> str:
         # ``features.me_line``: whether the canvas is on for this team, live visuals, the version, and where to learn it.
         lines.append(_safe_text(whiteboard["line"]))
     work = member.get("work") if isinstance(member.get("work"), dict) else {}
+    if isinstance(member.get("work_unavailable"), str) and member["work_unavailable"]:
+        lines.append("work: unavailable ({}); no items shown".format(
+            _safe_text(member["work_unavailable"])[:160]))
     for row in (work.get("owned") or [])[:8]:
         lines.append("work {} [{}{}] {}".format(_safe_token(row.get("id"), 12), _safe_token(row.get("status"), 20),
                                                ", ready" if row.get("ready") else "", _safe_text(row.get("title"))[:80]))

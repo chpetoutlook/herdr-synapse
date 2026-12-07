@@ -2240,7 +2240,16 @@ def _run_me(args: argparse.Namespace) -> int:
     # The cache is derived and can lag beads. Agent context must read what
     # `work list` reads, or a seat is told it owns closed items while the
     # register holds live ones -- the whole of SYNAPSE-STALL-20261205-02.
-    payload["work"] = _work.member_view(_ws.load_for_display(team_paths), author.name)
+    # A failed authoritative read is *said*, never answered from the cache
+    # (SYNAPSE-STALL-20261206-06): a stale roster rendered as current is the
+    # defect this surface was repointed to fix.
+    try:
+        dispatch_items = _ws.load_for_display(team_paths)
+    except _ws.DisplayReadUnavailable as err:
+        payload["work"] = _work.member_view({}, author.name)
+        payload["work_unavailable"] = err.message
+    else:
+        payload["work"] = _work.member_view(dispatch_items, author.name)
     # The team folder is how an agent differentiated only by a file finds that
     # file. Both paths are absolute so a member outside the project can read them.
     project = _workdir.project_dir_of(doc)

@@ -224,6 +224,40 @@ class Dependencies(Rig):
         code, _p, err = self.human("work", "update", "W-1", "--deps", "W-1")
         self.assertEqual((code, err["code"]), (1, "work_dep_invalid"))
 
+    def test_deps_resolve_against_the_authoritative_read_not_the_cache(self):
+        """A dep divergence empties the cache's deps field (W-437..W-446).
+
+        Gating `--deps` on ``W.load(team)`` meant a blocker the cache had already
+        dropped was invisible and the add passed. The gate must read beads.
+        """
+        from unittest import mock
+
+        from herdr_team import work_store as WS
+
+        with mock.patch.object(WS, "load_for_display",
+                               wraps=WS.load_for_display) as read:
+            self.ok(self.human("work", "add", "Collect competitors", "--quick"))
+            read.assert_not_called()
+            self.ok(self.human("work", "add", "Compare pricing", "--deps", "W-1",
+                               "--quick"))
+            self.assertEqual(read.call_count, 1)
+
+    def test_deps_are_refused_when_the_authority_cannot_be_read(self):
+        """Fail closed: an unverifiable dependency is not a satisfied one."""
+        from unittest import mock
+
+        from herdr_team import work_store as WS
+
+        unavailable = WS.DisplayReadUnavailable("beads store unavailable")
+        with mock.patch.object(WS, "load_for_display", side_effect=unavailable):
+            code, _p, err = self.human("work", "add", "Compare pricing",
+                                       "--deps", "W-1", "--quick")
+        self.assertEqual((code, err["code"]), (1, "work_deps_unverified"))
+        self.assertEqual(err["deps"], ["W-1"])
+        self.assertIn("beads store unavailable", err["message"])
+        self.assertEqual(self.ok(self.human("work", "list"))["work"], [],
+                         "a refused add must not create the item")
+
 
 class DecisionsAndHints(Rig):
     def test_partial_needs_a_decision_and_only_deciders_decide(self):

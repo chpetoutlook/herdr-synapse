@@ -496,6 +496,15 @@ class MeAndCharterTests(unittest.TestCase):
         self.assertIn("skill: v1 not installed", lines)
         self.assertIn("notifier: alive", lines)
 
+    def test_render_me_names_an_unavailable_work_read(self):
+        me = {"team": "alpha", "name": "alpha-worker", "role": "worker",
+              "kind": "claude", "work_unavailable":
+                  "authoritative work read unavailable: beads store unavailable",
+              "work": {"owned": [], "reviewing": []}}
+        out = render.render_me(me, {})
+        self.assertIn("work: unavailable (authoritative work read unavailable: "
+                      "beads store unavailable); no items shown", out)
+
     def test_render_me_falls_back_to_team_doc(self):
         out = render.render_me({"name": "alpha-a", "role": "a", "kind": "codex"}, {"team": "alpha", "charter": None, "members": [{"name": "alpha-a", "role": "a", "kind": "codex"}, {"name": "alpha-b", "role": "b", "kind": "claude", "status": "missing"}]})
         self.assertIn("in team alpha", out)
