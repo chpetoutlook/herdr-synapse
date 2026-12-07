@@ -211,7 +211,8 @@ class CompactionRebriefTests(unittest.TestCase):
                                                  "manager_nudge", "leader_pending", "manager_sweep", "idle_agent", "fact_conflict", "canvas_sent"))
         declared_without_wake = {e for e, d in D.SYSTEM_EVENT_DELIVERY.items() if not d.get("wake")}
         self.assertEqual(declared_without_wake, {"link_read", "board_cleared", "work_cancelled", "fact_added", "fact_retired", "fact_disputed", "fact_resolved",
-                                                 "contradictions_changed", "schedule_failed", "schedule_missed", "canvas_changed", "whiteboard_state"},
+                                                 "contradictions_changed", "schedule_failed", "schedule_missed", "canvas_changed", "whiteboard_state",
+                                                 "work_cache_diverged"},
                          "declared so it is deliberate; wakes nobody (board readers and hook context carry it)")
         self.assertEqual(set(D.URGENT_SYSTEM_EVENTS) | set(D.NAMED_SYSTEM_EVENTS) | declared_without_wake, set(D.SYSTEM_EVENT_DELIVERY))
 

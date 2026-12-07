@@ -426,6 +426,14 @@ SYSTEM_EVENTS = (
     # Provenance is the whole mitigation for adopting another team's record at all, so without these the fix would
     # trade a loud failure (nothing arrives) for a quiet one (it arrives as if this team made it).
     "knowledge_imported", "canvas_imported",
+    # 0.24: the verify tick's notice that the cache disagrees with beads in a way
+    # the daemon could not repair. Without the entry here the daemon built the
+    # record and the store refused it -- "system record needs a known event" --
+    # so the one notice meant to stop a seat trusting a stale cache reached only
+    # the daemon log, which is the whole shape of SYNAPSE-STALL-20261205-01. The
+    # same entry was missing for ``document_sync_error`` until 0.22.1 for the
+    # same reason: an event is not postable because a caller posts it.
+    "work_cache_diverged",
 )
 #: Every key of a stored record in file order (docs/cli.md section 10).
 RECORD_KEYS = (
