@@ -159,6 +159,15 @@ class Item:
     requester: str
     created_at: str
     brief: Dict[str, str] = field(default_factory=dict)
+    #: Brief revision number. Starts at 0 (initial create). Incremented on each
+    #: brief change via OP_UPDATE. The revisions[] array carries the history.
+    rev: int = 0
+    #: Brief revision history. Each entry: {"rev": int, "at": iso_ts, "by": author, "brief": {...}, "proposed_by": Optional[str], "accepted_by": Optional[str]}.
+    #: The current brief is always at item.brief; this array is the audit trail.
+    revisions: List[Dict[str, Any]] = field(default_factory=list)
+    #: A proposed brief revision staged by --propose, awaiting manager --apply.
+    #: When set, the manager may accept it into item.brief via `work brief --apply`.
+    proposed_brief: Optional[Dict[str, str]] = None
     owner: Optional[str] = None
     deps: List[str] = field(default_factory=list)
     review_by: List[str] = field(default_factory=list)
@@ -201,7 +210,9 @@ class Item:
         return {
             "id": self.id, "title": self.title, "status": self.status, "owner": self.owner,
             "requester": self.requester, "deps": list(self.deps), "review_by": list(self.review_by),
-            "brief": dict(self.brief), "created_at": self.created_at, "updated_at": self.updated_at,
+            "brief": dict(self.brief), "rev": self.rev, "revisions": [dict(r) for r in self.revisions],
+            "proposed_brief": dict(self.proposed_brief) if self.proposed_brief else None,
+            "created_at": self.created_at, "updated_at": self.updated_at,
             "updated_by": self.updated_by, "block_reason": self.block_reason,
             "epic": self.epic, "run": self.run,
             "attempt": current.to_json() if current is not None else None,
@@ -235,9 +246,12 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     if not isinstance(work_id, str):
         return
     if op == OP_CREATE:
-        items[work_id] = Item(
+        initial_brief = {k: str(v) for k, v in _dict(event.get("brief")).items() if k in BRIEF_FIELDS and v}
+        item = Item(
             id=work_id, title=str(event.get("title") or ""), requester=by, created_at=at,
-            brief={k: str(v) for k, v in _dict(event.get("brief")).items() if k in BRIEF_FIELDS and v},
+            brief=initial_brief,
+            rev=0,
+            revisions=[{"rev": 0, "at": at, "by": by, "brief": dict(initial_brief), "proposed_by": None, "accepted_by": None}] if initial_brief else [],
             owner=event.get("owner") if isinstance(event.get("owner"), str) else None,
             deps=_strs(event.get("deps")),
             review_by=_strs(event.get("review_by")),
@@ -247,7 +261,8 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             run=event.get("run") if isinstance(event.get("run"), str) else None,
             bead_id=str(event["bead_id"]) if event.get("bead_id") else None,
         )
-        items[work_id].history.append({"op": op, "at": at, "by": by})
+        items[work_id] = item
+        item.history.append({"op": op, "at": at, "by": by})
         return
     item = items.get(work_id)
     if item is None:
@@ -355,14 +370,31 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             item.block_reason = summary if status == STATUS_BLOCKED else None
         entry.update({"outcome": outcome, "status": status})
     elif op == OP_UPDATE:
+        brief_changed = False
         if isinstance(event.get("title"), str) and event["title"]:
             item.title = event["title"]
-        for key, value in _dict(event.get("brief")).items():
-            if key in BRIEF_FIELDS:
-                if value:
-                    item.brief[key] = str(value)
-                else:
-                    item.brief.pop(key, None)
+        new_brief = _dict(event.get("brief"))
+        if new_brief:
+            old_brief = dict(item.brief)
+            for key, value in new_brief.items():
+                if key in BRIEF_FIELDS:
+                    if value:
+                        item.brief[key] = str(value)
+                    else:
+                        item.brief.pop(key, None)
+            if item.brief != old_brief:
+                brief_changed = True
+        if brief_changed:
+            item.rev = int(item.rev) + 1
+            proposed_by = event.get("proposed_by") or by
+            item.revisions.append({
+                "rev": item.rev,
+                "at": at,
+                "by": by,
+                "brief": dict(item.brief),
+                "proposed_by": proposed_by,
+                "accepted_by": event.get("accepted_by") or None,
+            })
         if isinstance(event.get("deps"), list):
             item.deps = _strs(event["deps"])
         if isinstance(event.get("review_by"), list):
@@ -377,6 +409,27 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             # naming it. Standing is never touched here: an update is not an
             # assign, and only an assign/claim moves the item to assigned.
             item.owner = event["owner"] or None
+        if "proposed_brief" in event:
+            # --propose stages a new proposed_brief; --apply clears it.
+            # Staging creates its own revision entry (proposed_by set, accepted_by=None).
+            # Clearing (apply) is covered by the brief_changed entry above when both
+            # happen together; only create a separate entry if brief did NOT change.
+            pb = event.get("proposed_brief")
+            new_pb = dict(pb) if isinstance(pb, dict) else None
+            if new_pb != item.proposed_brief and not brief_changed:
+                item.proposed_brief = new_pb
+                item.rev = int(item.rev) + 1
+                item.revisions.append({
+                    "rev": item.rev,
+                    "at": at,
+                    "by": by,
+                    "brief": dict(item.brief),
+                    "proposed_by": by,
+                    "accepted_by": None,
+                })
+            elif new_pb != item.proposed_brief:
+                # Clearing proposed_brief while brief also changed: just clear it.
+                item.proposed_brief = new_pb
         if "epic" in event:
             item.epic = str(event["epic"]) if isinstance(event.get("epic"), str) and event["epic"] else None
         if "run" in event:
