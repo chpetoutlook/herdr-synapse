@@ -11,7 +11,7 @@ A designation is not a roster role and not an `operator grant`:
 | | Operator grant | Superuser designation |
 | --- | --- | --- |
 | Belongs to | a roster member | a pane or harness session |
-| Reaches | one team | one team, or the whole session with `--global` |
+| Reaches | one team | one team, or the whole session with `--global`; **and needs no team at all** — it can create a team, or join one, before it belongs to any |
 | Expires | after 12 h by default (`--ttl 0` for never) | no expiry; until revoked |
 | Needs membership | yes | no — the pane need not belong to any team |
 | How proven | live grant checked on every use | registry entry **plus** one of three confirmations (below) |
@@ -53,6 +53,17 @@ id, present in its environment — is resolved as the designated superuser. The
 pre-built `bin/synapse-superuser.cmd` launcher is provided as a convenience,
 but it is byte-for-byte the ordinary `herdr-synapse.cmd` launcher: it is **not**
 an authority token. The designation is what matters.
+
+A designated seat needs **no team** to act. The designation is asked before
+the "not inside a pane" (`team_required`) gate and before the harness-marker
+refusal, on every platform — so the first two jobs a superuser does, creating a
+team and joining one, work from a pane that belongs to no team yet:
+
+```bash
+# No --team hint, no membership: the designation is enough.
+herdr-synapse create new-team --leader <member>   # a fresh team still needs --leader
+herdr-synapse add new-team <target>
+```
 
 ### 3. Verify
 

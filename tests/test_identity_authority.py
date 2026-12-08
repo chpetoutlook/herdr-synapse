@@ -584,5 +584,237 @@ class IdentityAuthorityTests(unittest.TestCase):
         self.assertTrue(author.trusted_human, "the operator lost the human-only gates")
 
 
+class DesignationBeforeTheGatesTests(unittest.TestCase):
+    """W-16 follow-up: a designated seat needs no team to exist yet.
+
+    A superuser's first two jobs are "create a team" and "join one", and both
+    happen while it is in NO team. The OUTSIDE tier used to read the
+    designation LAST - after ``team_required`` and after the Windows
+    harness-marker refusal - so a designated seat in that tier was refused by
+    the very gates it exists to pass.
+
+    The rig is the OUTSIDE tier on purpose: with no ``HERDR_PANE_ID`` there is
+    no pane tier, so the only thing that can answer is the outside tier's
+    designation read. A designation is written the way production writes one
+    (``cmd_roster.py``: both the pane AND that pane's harness session id), and
+    this process carries the session id without a pane variable, which is the
+    shape of a harness-launched teamless seat. The cases pin the three
+    behaviours the reordering exists for, and the refusals that must survive
+    it.
+    """
+
+    PANE = "wX:p1"
+
+    def setUp(self) -> None:
+        members = [
+            {"name": "agent-one", "role": "lead", "kind": "opencode",
+             "terminal_id": "term_wX:p1", "pane_id": "wX:p1", "status": "active"},
+        ]
+        self.ts = TempState(members=members)
+        self.panes = [
+            _pane("wX:p1", agent="opencode", session=SESSION, name="agent-one"),
+            _pane("wX:p2", agent="opencode", session=OTHER_SESSION, name="agent-two"),
+        ]
+        self.api = FakeApi(self.panes)
+        self.api.inside = None
+        from herdr_team import superuser_designations as _des
+        self.registry = _des.DesignationRegistry(self.ts.layout.session)
+
+    def tearDown(self) -> None:
+        self.ts.cleanup()
+
+    def _designate(self, pane_id: str = PANE, session_id: Optional[str] = None) -> None:
+        """Write a designation the way ``cmd_roster.py`` writes one.
+
+        Production always stores the pane AND its session (``session_id =
+        args.session or args.pane``); a pane-only entry can only ever be
+        selected by a caller that also carries ``HERDR_PANE_ID``, which is not
+        the seat this class is about.
+        """
+        if session_id is None:
+            session_id = SESSION if pane_id == self.PANE else OTHER_SESSION
+        self.registry.designate(pane_id=pane_id, session_id=session_id, source="test")
+
+    def _teamless_env(self, session: Optional[str] = SESSION) -> Dict[str, str]:
+        """A teamless caller carrying only a harness session id.
+
+        No ``HERDR_PANE_ID`` (so the PANE tier is out), no ``--team``/
+        ``HERDR_TEAM``/``HERDR_TEAM_DIR`` - the exact shape that used to raise
+        ``team_required`` before the designation was ever read. Harness markers
+        are cleared: this is the baseline shape, not the marker case.
+        """
+        return self.ts.env_with(
+            HERDR_PANE_ID=None,
+            HERDR_WORKSPACE_ID="wX",
+            HERDR_TAB_ID="wX:t1",
+            OPENCODE_SESSION_ID=session,
+            HERDR_TEAM=None, HERDR_TEAM_DIR=None,
+            AI_AGENT=None, CLAUDECODE=None, CODEX_SANDBOX=None,
+        )
+
+    def _resolve(self, env: Dict[str, str]) -> Any:
+        import contextlib
+        from unittest import mock
+        with contextlib.ExitStack() as stack:
+            # Pretend to be the real CLI, not pytest: the designation read is
+            # skipped under a test runner, and the tree is made unavailable so
+            # the server-side session attribution is the confirmation that
+            # answers (it is the one the live shared-server harness depends on).
+            stack.enter_context(mock.patch.object(identity, "_in_test_environment", lambda: False))
+            stack.enter_context(mock.patch.object(identity, "_identity_process_table", lambda: (None, {})))
+            # The test runner itself is a harness descendant; the outside tier
+            # refuses harness-descended processes that cannot be attributed.
+            # Disable the real sweep so the marker case exercises the MARKER
+            # refusal, which is the one the fix had to get in front of.
+            stack.enter_context(mock.patch.object(identity, "hosting_agent_pane", lambda *a, **k: None))
+            return identity.resolve_author(env, self.ts.layout, self.api, require_server=True)
+
+    # ------------------------------------------------------------ (a) no team
+
+    def test_a_designated_seat_with_no_team_resolves_instead_of_team_required(self) -> None:
+        """THE fix: no team hint anywhere, and the designation still resolves."""
+        self._designate()
+        author = self._resolve(self._teamless_env())
+        self.assertTrue(author.superuser, "a designated seat with no team was not resolved as superuser")
+        self.assertEqual(author.origin.get("designation_source"), "designation")
+        self.assertEqual(author.origin.get("pane_id"), self.PANE)
+
+    def test_a_designated_seat_with_no_team_is_admitted_by_the_team_gates(self) -> None:
+        """What the fix is FOR: create/add are human-only, and this seat passes."""
+        self._designate()
+        author = self._resolve(self._teamless_env())
+        from herdr_team import cmd_roster
+        cmd_roster._human_only(self.ts.layout, None, author, "create")
+        cmd_roster._human_only(self.ts.layout, None, author, "add")
+
+    def test_the_create_path_resolves_a_designated_seat_despite_no_existing_team(self) -> None:
+        """The real ``create`` author resolution, not just the gate.
+
+        ``cmd_roster._create_author`` resolves with the existing-team hint and,
+        on ``team_required``, retries with the TEAM BEING CREATED - so a seat
+        with no team could already get past it. What it could not do is reach
+        the retry while DESIGNATED but not yet a member in the pane tier; the
+        outside tier now answers before the gate instead. Pin that the create
+        author for this seat is the superuser and not a refusal.
+        """
+        import argparse
+        from herdr_team import cmd_roster
+
+        # A session-only designation: a harness-launched seat may carry no
+        # HERDR_PANE_ID, so the entry has to be selectable by session id alone.
+        self.registry.designate(session_id=SESSION, source="test")
+        env = self._teamless_env()
+        env["HERDR_TEAM"] = self.ts.team_name   # the create command's usual hint
+        # resolve_author takes the environment mapping; the create command
+        # passes ``args`` only because cli.main sets ``args.env`` to it. Hand
+        # the mapping directly.
+        args = argparse.Namespace(env=dict(env))
+        from unittest import mock
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(identity, "_in_test_environment", lambda: False))
+            stack.enter_context(mock.patch.object(identity, "_identity_process_table", lambda: (None, {})))
+            stack.enter_context(mock.patch.object(identity, "hosting_agent_pane", lambda *a, **k: None))
+            author = cmd_roster._create_author(args, self.ts.layout, self.api, self.ts.team_name)
+        self.assertTrue(author.superuser, "the create path refused a designated, teamless seat")
+
+    def test_the_add_path_resolves_a_designated_seat_that_carries_a_harness_marker(self) -> None:
+        """The other half of the fix: ``add new-team <target>`` from the seat itself.
+
+        ``add`` resolves its author with the target team named positionally
+        (``_run_add`` -> ``_author(..., team=team_name)``), and the seat adding
+        itself is harness-launched, so it carries a harness marker. Before the
+        reordering that marker was refused before the designation was read, so
+        the seat could not join its first team either - only ``create`` had a
+        retry path that reached the designation. Pin the resolved author, not
+        just the gate.
+        """
+        import argparse
+        from herdr_team import cmd_roster
+
+        # A session-only designation: a harness-launched seat may carry no
+        # HERDR_PANE_ID, so the entry has to be selectable by session id alone.
+        self.registry.designate(session_id=SESSION, source="test")
+        env = self._teamless_env()
+        env["AI_AGENT"] = "opencode"            # the harness launched this seat
+        args = argparse.Namespace(env=dict(env))
+        from unittest import mock
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(identity, "_in_test_environment", lambda: False))
+            stack.enter_context(mock.patch.object(identity, "_identity_process_table", lambda: (None, {})))
+            stack.enter_context(mock.patch.object(identity, "hosting_agent_pane", lambda *a, **k: None))
+            author = cmd_roster._author(args, self.ts.layout, self.api, team=self.ts.team_name)
+        self.assertTrue(author.superuser, "the add path refused a designated, teamless seat")
+        self.assertEqual(author.origin.get("designation_source"), "designation")
+
+    def test_a_non_designated_teamless_caller_still_gets_team_required(self) -> None:
+        """Nothing is widened for anyone else: no designation, same refusal."""
+        env = self._teamless_env(session="ses_0000000000000000nobody")
+        with self.assertRaises(HerdrTeamError) as caught:
+            self._resolve(env)
+        self.assertEqual(caught.exception.code, "team_required")
+        self.assertEqual(caught.exception.exit_code, 3)
+
+    # --------------------------------------------------- (b) before the marker
+
+    def test_a_harness_marker_does_not_beat_the_designation(self) -> None:
+        """A designated seat launched BY a harness is still the designated seat.
+
+        The seat's CLI is started by the agent harness, so ``AI_AGENT``-style
+        markers are in its environment. The marker refusal used to run before
+        the designation read, so the designated seat was refused as an
+        unattributable agent.
+        """
+        self._designate()
+        env = self._teamless_env()
+        env["AI_AGENT"] = "opencode"   # a member of HARNESS_MARKER_VARS
+        author = self._resolve(env)
+        self.assertTrue(author.superuser, "the harness marker beat the designation")
+        self.assertEqual(author.origin.get("designation_source"), "designation")
+
+    def test_a_harness_marker_on_a_non_designated_caller_is_still_refused(self) -> None:
+        """The marker refusal itself is unchanged for everyone else."""
+        env = self._teamless_env(session=None)
+        env["HERDR_TEAM"] = self.ts.team_name   # past team_required, to the marker
+        env["AI_AGENT"] = "opencode"
+        with self.assertRaises(HerdrTeamError) as caught:
+            self._resolve(env)
+        self.assertEqual(caught.exception.code, "not_a_member")
+        self.assertEqual(caught.exception.details.get("harness_marker"), "AI_AGENT")
+
+    # ------------------------------------------------------- (c) anti-spoof
+
+    def test_a_designation_does_not_transfer_to_a_pane_it_was_not_confirmed_for(self) -> None:
+        """The guard the pane tier relies on: a confirmed pane only travels to itself.
+
+        A wrong fix could hand the pane tier "some designation exists" instead
+        of "this designation was confirmed for THIS pane", which would let a
+        seat reach operator authority by pointing ``HERDR_PANE_ID`` at any
+        designated pane. Pin both directions on the helper directly.
+        """
+        confirmed = identity.Author(identity.AUTHOR_HUMAN, "superuser", identity.VIA_OUTSIDE, False,
+                                    superuser=True)
+        confirmed.origin = {"designation_source": "designation", "pane_id": self.PANE}
+        self.assertIs(identity._designated_pane_author_for(confirmed, self.PANE), confirmed)
+        self.assertIsNone(identity._designated_pane_author_for(confirmed, "wX:p2"),
+                          "the designation travelled to a pane it was not confirmed for")
+        self.assertIsNone(identity._designated_pane_author_for(None, self.PANE))
+
+    def test_a_designation_for_another_pane_does_not_authorise_this_session(self) -> None:
+        """Another seat's designation is not selected by this caller's env.
+
+        p2 is designated, in production shape (its own pane and its own
+        session). This caller carries p1's session id and no pane, so the
+        registry selects nothing for it and the ordinary gate answers -
+        ``team_required`` - rather than p2's authority.
+        """
+        self._designate(pane_id="wX:p2", session_id=OTHER_SESSION)
+        env = self._teamless_env(session=SESSION)
+        with self.assertRaises(HerdrTeamError) as caught:
+            self._resolve(env)
+        self.assertEqual(caught.exception.code, "team_required")
+
+
 if __name__ == "__main__":
     unittest.main()

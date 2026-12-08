@@ -154,6 +154,164 @@ class NativeWriteTests(unittest.TestCase):
             WS._native_bead_id = original_bead_id
 
 
+class UpdateBriefRoundTripTests(unittest.TestCase):
+    """`work update` must write a brief the reader can read back.
+
+    Live defect (2026-12-07, reproduced on W-51): the native mirror joined the
+    event's brief into one lowercase line ("target: ...; acceptance: ...")
+    while the reader matched capitalised, line-anchored keys. Every updated
+    brief therefore read back empty - and the same write erased the previous
+    brief from the bead. The writer now shares `_make_description` with the
+    create path and the reader is `_brief_from_description`.
+    """
+
+    def test_a_brief_update_reads_back_and_keeps_untouched_fields(self) -> None:
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        W.load = lambda _team: {
+            "W-1": W.Item(id="W-1", title="t", requester="r", created_at="c",
+                          brief={"target": "old target", "deliverable": "keep me"})
+        }
+        try:
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-1",
+                                     "brief": {"target": "new target",
+                                               "acceptance": "all green"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            W.load = original_load
+
+        writes = [a for a in calls if a and a[0] == "update" and "--description" in a]
+        self.assertEqual(len(writes), 1, "the update wrote no description")
+        desc = writes[0][writes[0].index("--description") + 1]
+        brief = WS._brief_from_description(desc)
+        self.assertEqual(brief.get("target"), "new target")
+        self.assertEqual(brief.get("acceptance"), "all green")
+        self.assertEqual(brief.get("deliverable"), "keep me",
+                         "an untouched brief field was erased by the update")
+        self.assertIn("synapse-work-id: W-1", desc)
+
+    def test_the_create_and_update_writers_agree(self) -> None:
+        item = W.Item(id="W-2", title="t", requester="r", created_at="c",
+                      brief={"target": "a: b", "constraints": "no change",
+                             "acceptance": "c"})
+        self.assertEqual(WS._brief_from_description(WS._make_description(item)), item.brief)
+
+    def test_a_created_item_hands_its_brief_to_the_mirror(self) -> None:
+        """The create path dropped the brief: `add_mirror` got an item with none.
+
+        Live defect found by W-52's verifier (2026-12-08) and reproduced on five
+        freshly registered rows: `work add` carried the brief in the event, the
+        mirror built the bead from an item without it, and every created row
+        read back `brief {}` because a native read loads the bead, not the event.
+        """
+        captured = []
+        calls = []
+        original_run_bd = WS._run_bd
+        original_store = WS.BeadsWorkStore
+
+        class FakeStore:
+            def add_mirror(self, _team, item):
+                captured.append(item)
+                return "bd-test"
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS.BeadsWorkStore = FakeStore
+        try:
+            WS.native_write(team(), {"op": W.OP_CREATE, "id": "W-9", "title": "t",
+                                     "brief": {"target": "a target",
+                                               "acceptance": "green",
+                                               "not_a_field": "dropped"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS.BeadsWorkStore = original_store
+
+        self.assertEqual(len(captured), 1, "the create never reached the mirror")
+        self.assertEqual(captured[0].brief, {"target": "a target", "acceptance": "green"})
+        self.assertEqual(WS._brief_from_description(WS._make_description(captured[0])),
+                         captured[0].brief,
+                         "the created bead's description is not readable back")
+
+    def test_a_cache_miss_merges_onto_the_beads_own_brief(self) -> None:
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        WS._native_bead = lambda _team, _bead: {
+            "description": "Target: bead target\nDeliverable: bead deliverable\nsynapse-work-id: W-3"
+        }
+        W.load = lambda _team: {}
+        try:
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-3",
+                                     "brief": {"acceptance": "green"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        writes = [a for a in calls if a and a[0] == "update" and "--description" in a]
+        self.assertEqual(len(writes), 1, "the update wrote no description")
+        desc = writes[0][writes[0].index("--description") + 1]
+        self.assertEqual(WS._brief_from_description(desc),
+                         {"target": "bead target", "deliverable": "bead deliverable",
+                          "acceptance": "green"})
+
+    def test_an_unreadable_brief_is_not_overwritten(self) -> None:
+        """No complete view of the brief means no write: erasure is not recoverable."""
+        calls = []
+        warnings = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+        original_warn = WS._warn_native
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        WS._native_bead = lambda _team, _bead: {}
+        WS._warn_native = lambda _team, message: warnings.append(message)
+        W.load = lambda _team: {}
+        try:
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-4",
+                                     "brief": {"target": "new"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            WS._warn_native = original_warn
+            W.load = original_load
+
+        self.assertFalse([a for a in calls if a and a[0] == "update" and "--description" in a],
+                         "an unreadable brief was overwritten with the event alone")
+        self.assertTrue(any("not mirrored" in w for w in warnings), "the skip was silent")
+
+
 class StoreFallbackTests(unittest.TestCase):
     """Incident 2026-12-02: a beads outage killed every item verb team-wide.
 

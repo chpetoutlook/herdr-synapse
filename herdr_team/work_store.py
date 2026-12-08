@@ -319,6 +319,25 @@ def _make_description(item: W.Item) -> str:
     return "\n".join(parts)
 
 
+def _brief_from_description(desc: str) -> Dict[str, str]:
+    """Read a brief out of a bead description written by ``_make_description``.
+
+    The one reader for the one format. Keys are capitalised and line-anchored;
+    a write that joins them into one lowercase line is invisible here, which
+    is exactly the ``work update`` defect this function exists to keep fixed
+    (a single owner for both halves of the round trip).
+    """
+    brief: Dict[str, str] = {}
+    for line in (desc or "").splitlines():
+        line = line.strip()
+        for key in W.BRIEF_FIELDS:
+            prefix = "{}:".format(key.capitalize())
+            if line.startswith(prefix):
+                brief[key] = line.split(":", 1)[1].strip()
+                break
+    return brief
+
+
 # ---------------------------------------------------------------------------
 # BeadsWorkStore (Tier 1: one-way export, beads as mirror)
 # ---------------------------------------------------------------------------
@@ -410,20 +429,7 @@ class BeadsWorkStore(WorkStore):
                     break
 
         # Build brief from description
-        brief = {}
-        desc = bead.get("description", "")
-        for line in desc.splitlines():
-            line = line.strip()
-            if line.startswith("Acceptance:"):
-                brief["acceptance"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Target:"):
-                brief["target"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Deliverable:"):
-                brief["deliverable"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Constraints:"):
-                brief["constraints"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Ownership:"):
-                brief["ownership"] = line.split(":", 1)[1].strip()
+        brief = _brief_from_description(bead.get("description", ""))
 
         # Parse dates
         created_at = bead.get("created_at", "")
@@ -1109,6 +1115,85 @@ class BeadsWorkStore(WorkStore):
             if sorted(str(r) for r in (item.review_by or [])) == reviewers:
                 continue
             if append_review_by_repair(team, item, reviewers, bead_id):
+                repaired.append(item.id)
+        return repaired
+
+    def repair_status_owner(self, team) -> List[str]:
+        """Adopt bead status/assignee for live rows where cache lacks owner.
+
+        `verify` reports `assignee_mismatch` when a bead has an assignee but the
+        cache row's owner is empty or differs. This repair syncs both status and
+        owner from the bead to the cache in a single update event, the same way
+        a rebuild would. Returns repaired W-IDs.
+        """
+        if not self.available(team):
+            return []
+        db_path = get_db_path(team)
+        rc, out, _err = _run_bd(
+            ["list", "--label", _team_label(team), "--all", "--json"],
+            db_path=db_path,
+        )
+        if rc != 0 or not out:
+            return []
+        try:
+            rows = json.loads(out)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(rows, list):
+            return []
+
+        # Build maps: bead_id -> (status, assignee), work_id -> bead_id
+        bead_info: Dict[str, Tuple[str, str]] = {}
+        wid_to_bead: Dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            bead_id = str(row["id"])
+            bead_status = str(row.get("status") or "")
+            assignee = str(row.get("assignee") or "")
+            if bead_status or assignee:
+                bead_info[bead_id] = (bead_status, assignee)
+            wid = self._work_id_from_labels(row.get("labels", []))
+            if wid:
+                wid_to_bead.setdefault(wid, bead_id)
+
+        # Map bead status to herdr status
+        mapping = {
+            "open": W.STATUS_OPEN,
+            "in_progress": W.STATUS_IN_PROGRESS,
+            "closed": W.STATUS_DONE,
+            "blocked": W.STATUS_BLOCKED,
+        }
+
+        try:
+            items = self._json.load(team)
+        except Exception:  # noqa: BLE001
+            return []
+
+        repaired: List[str] = []
+        for item in items.values():
+            if item.status in W.FINAL:
+                continue
+            bead_id = str(getattr(item, "bead_id", None) or wid_to_bead.get(item.id) or "")
+            info = bead_info.get(bead_id)
+            if not info:
+                continue
+            bead_status, assignee = info
+            if not assignee:
+                continue  # No assignee to adopt
+
+            mapped_status = mapping.get(bead_status)
+            needs_status = mapped_status and mapped_status != item.status
+            needs_owner = assignee and assignee != (item.owner or "")
+
+            if not needs_status and not needs_owner:
+                continue
+
+            # Apply status if bead has one, otherwise keep current
+            target_status = mapped_status if mapped_status else item.status
+            target_owner = assignee
+
+            if append_status_owner_repair(team, item, target_status, target_owner, bead_id):
                 repaired.append(item.id)
         return repaired
 
@@ -2356,11 +2441,18 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
     db = get_db_path(team)
     bead_id = ""
     if op == W.OP_CREATE:
+        # The brief has to travel with the create event. It used to be omitted
+        # here, so `add_mirror` wrote a description with no brief fields and
+        # every created row read back `brief {}` in native mode - the twin of
+        # the update defect, and silent: the event stream kept the real brief
+        # while the bead, which is what a native read loads, did not.
         item = W.Item(
             id=wid, title=str(event.get("title") or ""), requester=str(actor or "human"),
             created_at=str(event.get("at") or ""), owner=event.get("owner"),
             deps=list(event.get("deps") or []), review_by=list(event.get("review_by") or []),
-            epic=event.get("epic"), run=event.get("run"))
+            epic=event.get("epic"), run=event.get("run"),
+            brief={k: str(v) for k, v in (event.get("brief") or {}).items()
+                   if k in W.BRIEF_FIELDS and v})
         bead_id = BeadsWorkStore().add_mirror(team, item) or ""
         for reviewer in (event.get("review_by") or []):
             _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
@@ -2460,13 +2552,47 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
                 raise NativeWriteError("update title failed for {}: {}".format(wid, (err or out)[:200]))
         brief = event.get("brief")
         if isinstance(brief, dict) and brief:
-            desc_lines = ["{}: {}".format(k, v) for k, v in brief.items() if v]
-            if desc_lines:
-                # The W-ID label is the source of truth; the description's
-                # `synapse-work-id:` line is a legacy fallback for beads that
-                # predate labels. Never overwrite it with a brief update.
-                desc_lines.insert(0, "synapse-work-id: {}".format(wid))
-                rc, out, err = _run_bd(["update", bead_id, "--description", "; ".join(desc_lines)], db_path=db)
+            # A brief edit is a MERGE (work._apply: keys in the event win, the
+            # rest of the brief survives), so the bead description must be
+            # written from the whole post-event brief. Writing only the event's
+            # keys erased every field it did not mention; joining them into one
+            # lowercase line ("target: ...; acceptance: ...") made the result
+            # unreadable, because the reader matches capitalised, line-anchored
+            # keys. Both halves of the round trip now share _make_description /
+            # _brief_from_description - the pair the create path already used.
+            current: Optional[W.Item] = None
+            try:
+                current = W.load(team).get(wid)
+            except Exception:  # noqa: BLE001 - the cache is a hint, not a gate
+                current = None
+            if current is None:
+                # Cache miss: the bead is the only other complete view of the
+                # brief. Reading it is what keeps a partial event from erasing
+                # the fields it does not mention.
+                bead_now = _native_bead(team, bead_id)
+                desc_now = bead_now.get("description") if isinstance(bead_now, dict) else None
+                if desc_now:
+                    current = W.Item(id=wid, title="", requester="", created_at="",
+                                     brief=_brief_from_description(desc_now))
+            if current is None:
+                # Neither the cache nor the bead gave a complete brief. Writing
+                # the event alone would replace a brief we could not see, so do
+                # nothing and say so: a missing mirror is recoverable from the
+                # event stream, an erased brief is not.
+                _warn_native(team, "update brief for {} not mirrored: no current brief readable".format(wid))
+            else:
+                merged: Dict[str, str] = {k: str(v) for k, v in (current.brief or {}).items() if v}
+                for key, value in brief.items():
+                    if key not in W.BRIEF_FIELDS:
+                        continue
+                    if value:
+                        merged[key] = str(value)
+                    else:
+                        merged.pop(key, None)
+                desc = _make_description(
+                    W.Item(id=wid, title="", requester="", created_at="", brief=merged)
+                )
+                rc, out, err = _run_bd(["update", bead_id, "--description", desc], db_path=db)
                 if rc != 0:
                     _warn_native(team, "update description failed for {}: {}".format(wid, (err or out)[:200]))
         for reviewer in (event.get("review_by") or []):
@@ -3485,6 +3611,23 @@ def append_review_by_repair(team, item, reviewers, bead_id: str = "") -> bool:
     """
     return _append_repair_update(team, item, bead_id,
                                  {"review_by": sorted(str(r) for r in reviewers)})
+
+
+def append_status_owner_repair(team, item, status: str, owner: str,
+                               bead_id: str = "") -> bool:
+    """Adopt a bead's status/owner onto a live cache row.
+
+    A bead that is `in_progress` with an assignee is authoritative truth: the
+    cache must carry the same owner, or every display keeps telling a seat it
+    owns finished work that beads says someone else already claimed
+    (SYNAPSE-STALL-20261205-01/02). `sync --pull` reconciles status but not
+    owner for existing rows, so an assignee that appears between rebuilds never
+    reaches the cache until a rebuild runs. The repair is an update event
+    carrying the bead's status and assignee, the same one a rebuild emits.
+    Returns True when written.
+    """
+    return _append_repair_update(team, item, bead_id,
+                                 {"status": status, "owner": owner})
 
 
 class DisplayReadUnavailable(HerdrTeamError):

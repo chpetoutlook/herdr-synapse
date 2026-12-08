@@ -142,6 +142,82 @@
   `test_a_designated_pane_is_confirmed_by_the_servers_session_attribution`
   and `test_a_forged_designated_pane_is_still_refused`.
 
+### Work Update: a Brief Edits the Field You Named, and Only That Field
+
+#### Fixed
+
+- **`work update` wrote a brief no reader could parse.** In beads-native mode the
+  mirror joined the event's brief into one lowercase line
+  (`target: …; acceptance: …`) while the reader matched capitalised, line-anchored
+  keys (`Target:`), so every updated brief read back empty. Reproduced on `W-51`
+  on 2026-12-07: five brief fields in the event, none visible via `work show`.
+- **The same write erased every brief field it did not mention.** The mirror wrote
+  only the event's keys, so updating `target` deleted `deliverable`, `constraints`
+  and `acceptance` from the bead. The writer now merges the event onto the item's
+  current brief and emits `_make_description` — the writer the create path already
+  used — and the reader's inline parse is extracted to `_brief_from_description`,
+  so both halves of the round trip have one owner each.
+- **No complete brief readable means no write.** A cache miss falls back to the
+  bead's own description; if neither is readable the mirror skips the write and
+  warns, rather than replacing a brief it could not see. A missing mirror is
+  recoverable from the event stream; an erased brief is not.
+
+#### Tests
+
+- `tests/test_native_mode.py` `UpdateBriefRoundTripTests`: update→read returns every
+  field, untouched fields survive, a cache miss merges onto the bead, an unreadable
+  brief is not overwritten, and the create and update writers agree.
+
+### The Designation Read Is Not Disabled Under a Test Runner
+
+#### Fixed
+
+- `_in_test_environment()` no longer gates the designated-superuser read in either
+  tier. The guard made the feature unobservable where it is verified: the tests
+  could only exercise it by patching the guard away, and a "no pytest" branch is a
+  behaviour switch shipped in production code. The read is cheap and silent for
+  everyone else (no pane and no session id returns before the API is touched).
+- The ancestry sweep keeps its own test skip (`identity.py:1308`) — the test runner
+  really is harness-descended, and that skip covers only the sweep.
+
+#### Tests
+
+- `DesignationBeforeTheGatesTests` passes with and without its guard patch; a
+  separate probe runs the same rig with pytest in `sys.modules` and no patch.
+
+### Designated Superusers: No Team Needed to Create or Join One
+
+#### Fixed
+
+- **A designated superuser no longer has to belong to a team to act.** The
+  designation was read LAST in the outside tier — behind `team_required`,
+  behind the Windows harness-marker refusal and behind the ancestry sweep —
+  so a designated seat that had not joined a team yet, or whose command came
+  from the harness that launched it, was refused before the authority it
+  already held was ever consulted. A superuser's first two jobs are exactly
+  "create a team" and "join one", which happen while it belongs to none.
+- The designation is now asked first in the outside tier, on every platform,
+  and returns before any of those refusals. Nothing is widened for anyone
+  else: a caller with no designation falls through to every gate unchanged,
+  and the check stays server-side (registry entry, confirmed against
+  `pane.list` and the caller's own ancestry or session id), so environment
+  variables alone still grant nothing.
+- The pane tier receives **only the designation confirmed for that pane**
+  (`_designated_pane_author_for`), so a designation can never travel to a
+  pane it was not confirmed on.
+
+#### Known limit
+
+- `create` for a **fresh** team still needs `--leader`: a new roster must name
+  its manager, and no default is inferred.
+
+#### Tests
+
+- `tests/test_identity_authority.py` `DesignationBeforeTheGatesTests`: the
+  teamless designated seat resolves (and `create`/`add` admit it), the
+  harness marker does not beat it, a non-designated caller is still refused
+  `team_required`, and a designation for another pane authorises nothing.
+
 ### Beads-Native Work: Submission Is Not Approval; a Closed Bead Is Not Claimable
 
 #### Fixed

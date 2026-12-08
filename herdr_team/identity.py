@@ -22,6 +22,14 @@ Tiers, in order:
 4. Nothing set -> ``--team`` or ``--session`` required (``team_required``);
    ``human`` via ``outside``, unverified.
 
+One exception is checked ahead of tiers 3 and 4, on every platform and before
+any of their refusals: a W-16 DESIGNATED superuser (``superuser_designations``
+registry, confirmed against ``pane.list`` and this process's own ancestry or
+session id) resolves as ``human`` / ``outside`` with ``superuser=True``, and
+needs no team at all. A designation that matches but cannot be confirmed is
+refused with ``pane_mismatch``; a caller with no designation falls through to
+every gate above unchanged.
+
 ``--as <member>`` is never accepted (the CLI has no such flag).
 ``from_label`` (``--name`` or ``HERDR_TEAM_HUMAN``) is honoured only for
 verified human posts. ``--relayed-for human`` is accepted only from a
@@ -789,8 +797,12 @@ def _tier_pane(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str
     # operator authority. The check is server-side registry + pane.list, so a
     # caller cannot forge it by setting env vars alone (W-44).
     designated = None
-    if not _in_test_environment():
-        designated = _designated_superuser_author(env, layout, api, env_team)
+    # Read the designation even under a test runner. Skipping it there made the
+    # one path this fix exists for unobservable where it is verified, and a
+    # "no pytest" behaviour switch is a switch in production code (I9). The
+    # read costs nothing for a caller with neither a pane nor a session id:
+    # _designated_superuser_author returns before touching the API.
+    designated = _designated_superuser_author(env, layout, api, env_team)
     try:
         pane = _pane_get(api, pane_env)
     except HerdrTeamError as err:
@@ -820,7 +832,7 @@ def _tier_pane(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str
 
     if pane.get("agent"):
         return _agent_pane_author(env, layout, api, pane, current_pane, origin, env_team, as_human, team_explicit,
-                                  designated=designated)
+                                  designated=_designated_pane_author_for(designated, current_pane))
     return _shell_pane_author(env, layout, api, pane, current_pane, origin, env_team)
 
 
@@ -1188,8 +1200,45 @@ def _designated_superuser_author(
     return author
 
 
+def _designated_pane_author_for(designated: Optional[Author], pane_id: Optional[str]) -> Optional[Author]:
+    """``designated`` only when it names ``pane_id`` as its confirmed pane.
+
+    ``_tier_pane`` reaches a pane by ``HERDR_PANE_ID``, and a designated
+    caller there is confirmed against that same pane, but the confirmation
+    is the authority - not the env var that selected it (W-44). Handing the
+    pane tier only the designation that was confirmed FOR THIS PANE keeps a
+    designation from travelling to a pane it was never confirmed on.
+    """
+    if designated is None:
+        return None
+    confirmed = (designated.origin or {}).get("pane_id")
+    return designated if confirmed and confirmed == pane_id else None
+
+
 def _tier_outside(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str], as_human: bool = False) -> Author:
     resolved_team = _env_team(env, team)
+    # W-16: the DESIGNATION is asked FIRST - before ``team_required``, before
+    # the harness-marker refusal, before the ancestry sweep, and on every
+    # platform rather than only Windows. It used to run last, behind all three,
+    # and that put a designated seat outside the gates it exists to pass:
+    # without a team hint it died at ``team_required``, and in a pane whose
+    # agent it had just added itself as (or from a harness-launched process)
+    # it died at ``not_a_member`` - in both cases before the designation was
+    # ever read. A superuser's first jobs are exactly "create a team" and
+    # "join one", which happen while it is in NO team, so the gates must not
+    # decide before the designation does.
+    #
+    # Nothing is relaxed for anyone else. A non-designated caller falls
+    # through to every gate unchanged; the check itself stays server-side
+    # (registry entries matched by env, confirmed against ``pane.list`` and
+    # this process's own ancestry/session), so env vars alone still grant
+    # nothing (W-44), and a designation that matches but cannot be confirmed
+    # still raises ``pane_mismatch``. It costs no socket call on the plain
+    # outside path: with no pane and no session id in the environment
+    # ``_designated_superuser_author`` returns before touching the API.
+    designated = _designated_superuser_author(env, layout, api, resolved_team)
+    if designated is not None:
+        return designated
     if resolved_team is None and not layout.env_socket.explicit and layout.state_root.team_dir is None:
         raise HerdrTeamError(
             "team_required",
@@ -1261,13 +1310,6 @@ def _tier_outside(env: Dict[str, str], layout: Layout, api: Any, team: Optional[
         # in-process outside-tier resolution; tests exercise the sweep through
         # a synthetic table instead.
         if not _in_test_environment():
-            # W-16 Designated Superuser Pane/Session feature: check server-side
-            # designation before the ancestry sweep. The designation must be
-            # verified by server-side registry + pane.list confirmation,
-            # never trusted from caller-controlled env vars alone (W-44).
-            designated = _designated_superuser_author(env, layout, api, resolved_team)
-            if designated is not None:
-                return designated
             win_table, win_names = _compat.process_table()
             if win_table:
                 # Check for superuser agents first - they are ALLOWED through the sweep
