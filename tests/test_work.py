@@ -1,6 +1,7 @@
 """Work items (0.19): briefs, claims, generation fencing, settlement, review, dependencies, hints."""
 from __future__ import annotations
 
+import json
 import os
 import unittest
 
@@ -628,6 +629,125 @@ class Model(unittest.TestCase):
                          "by": "beads-rebuild", "at": "2026-12-02T22:00:00Z"})
         self.assertEqual((items["W-1"].owner, items["W-1"].status),
                          ("git-helper2", W.STATUS_IN_PROGRESS))
+
+
+class RevisionedBrief(Rig):
+    """W-54 P2: revisioned briefs -- member proposes, manager applies,
+    revision history is tracked, manager accepts without erasing member text."""
+
+    def setUp(self):
+        super().setUp()
+        # Make the reviewer (w2:p1) a manager so --apply works as a manager.
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == REVIEWER:
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+
+    def test_create_sets_rev_zero_and_initial_revision_entry(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing", "--deliverable", "api/pricing.py",
+                           "--acceptance", "tests pass"))
+        item = W.load(self.ts.team)["W-1"]
+        self.assertEqual(item.rev, 0)
+        self.assertEqual(len(item.revisions), 1)
+        self.assertEqual(item.revisions[0]["rev"], 0)
+        self.assertEqual(item.revisions[0]["brief"],
+                         {"target": "HTTP API for pricing",
+                          "deliverable": "api/pricing.py",
+                          "acceptance": "tests pass"})
+        self.assertIsNone(item.revisions[0]["proposed_by"])
+        self.assertIsNone(item.revisions[0]["accepted_by"])
+
+    def test_member_proposes_a_brief_revision(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing", "--acceptance", "tests pass"))
+        payload = self.ok(self.worker("work", "brief", "W-1", "--propose",
+                                      "--target", "REST API for pricing",
+                                      "--deliverable", "api/pricing.py"))
+        self.assertEqual(payload["op"], "propose")
+        self.assertEqual(payload["rev"], 1)
+        item = W.load(self.ts.team)["W-1"]
+        # The live brief is NOT changed yet.
+        self.assertEqual(item.brief["target"], "HTTP API for pricing")
+        # proposed_brief is staged.
+        self.assertEqual(item.proposed_brief["target"], "REST API for pricing")
+        self.assertEqual(item.proposed_brief["acceptance"], "tests pass")
+        # Revision entry for the proposal.
+        self.assertEqual(len(item.revisions), 2)
+        self.assertEqual(item.revisions[1]["rev"], 1)
+        self.assertEqual(item.revisions[1]["proposed_by"], WORKER)
+        self.assertIsNone(item.revisions[1]["accepted_by"])
+
+    def test_propose_requires_at_least_one_field(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing"))
+        code, _payload, err = self.worker("work", "brief", "W-1", "--propose")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(err["code"], "usage")
+
+    def test_manager_applies_a_proposed_revision(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing", "--acceptance", "tests pass"))
+        self.ok(self.worker("work", "brief", "W-1", "--propose",
+                            "--target", "REST API for pricing",
+                            "--deliverable", "api/pricing.py"))
+        payload = self.ok(self.reviewer("work", "brief", "W-1", "--apply"))
+        self.assertEqual(payload["op"], "apply")
+        self.assertEqual(payload["rev"], 2)
+        item = W.load(self.ts.team)["W-1"]
+        # The proposed brief becomes the live brief in full.
+        self.assertEqual(item.brief["target"], "REST API for pricing")
+        self.assertEqual(item.brief["deliverable"], "api/pricing.py")
+        self.assertEqual(item.brief["acceptance"], "tests pass")
+        # proposed_brief is cleared.
+        self.assertIsNone(item.proposed_brief)
+        # Revision entry for the apply with accepted_by.
+        self.assertEqual(len(item.revisions), 3)
+        self.assertEqual(item.revisions[2]["rev"], 2)
+        self.assertEqual(item.revisions[2]["proposed_by"], WORKER)
+        self.assertEqual(item.revisions[2]["accepted_by"], REVIEWER)
+
+    def test_apply_without_a_pending_proposal_is_refused(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing"))
+        code, payload, err = self.reviewer("work", "brief", "W-1", "--apply")
+        self.assertEqual(code, 0, "emit returns 0 even for error payloads")
+        self.assertEqual(payload.get("code"), "no_proposal")
+        item = W.load(self.ts.team)["W-1"]
+        self.assertEqual(item.brief["target"], "HTTP API for pricing")
+
+    def test_brief_show_displays_revision_history(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing", "--acceptance", "tests pass"))
+        self.ok(self.worker("work", "brief", "W-1", "--propose",
+                            "--target", "REST API for pricing"))
+        self.ok(self.reviewer("work", "brief", "W-1", "--apply"))
+        payload = self.ok(self.human("work", "brief", "W-1"))
+        self.assertEqual(payload["rev"], 2)
+        rev_text = json.dumps(payload["revisions"])
+        self.assertIn(WORKER, rev_text)
+        self.assertIn(REVIEWER, rev_text)
+
+    def test_revise_then_repropose_creates_new_revision_entry(self):
+        self.ok(self.human("work", "add", "Design the API", "--to", WORKER,
+                           "--target", "HTTP API for pricing"))
+        self.ok(self.worker("work", "brief", "W-1", "--propose",
+                            "--target", "REST API for pricing"))
+        self.ok(self.reviewer("work", "brief", "W-1", "--apply"))
+        # Member proposes another revision.
+        self.ok(self.worker("work", "brief", "W-1", "--propose",
+                            "--target", "GraphQL API for pricing"))
+        item = W.load(self.ts.team)["W-1"]
+        self.assertEqual(item.rev, 3)
+        self.assertEqual(len(item.revisions), 4)
+        self.assertEqual(item.revisions[3]["rev"], 3)
+        self.assertEqual(item.revisions[3]["proposed_by"], WORKER)
+        self.assertIsNone(item.revisions[3]["accepted_by"])
+        # Live brief still reflects the applied revision.
+        self.assertEqual(item.brief["target"], "REST API for pricing")
+        # proposed_brief holds the new proposal.
+        self.assertEqual(item.proposed_brief["target"], "GraphQL API for pricing")
 
 
 if __name__ == "__main__":

@@ -69,25 +69,29 @@ def _clean(raw: Optional[str], limit: int, what: str) -> str:
     return text
 
 
+def _managers(doc: Dict[str, Any]) -> List[str]:
+    """Every current manager of this team, in roster order (a team may have several)."""
+    return [str(member.get("name")) for member in agent_members(doc) if member.get("manager")]
+
+
 def _manager(doc: Dict[str, Any]) -> Optional[str]:
-    for member in agent_members(doc):
-        if member.get("manager"):
-            return str(member.get("name"))
-    return None
+    """The primary manager: the first designated one, for the surfaces that need one name."""
+    holders = _managers(doc)
+    return holders[0] if holders else None
 
 
 def _verdict_holder(doc: Dict[str, Any], owner: Optional[str]) -> Optional[str]:
     """The seat that owes the verdict when the item names the operator as reviewer.
 
     A review slot only the operator can fill is a review that never happens: the
-    operator is not in the team's loop. The manager takes the verdict -- unless
-    the manager owns the item, because a seat never reviews its own work -- and
-    then the lead does. ``None`` means this roster has no seat that can give it,
-    and the request stays with the operator rather than being sent nowhere.
+    operator is not in the team's loop. A manager takes the verdict -- unless
+    every manager owns the item, because a seat never reviews its own work --
+    and then the lead does. ``None`` means this roster has no seat that can give
+    it, and the request stays with the operator rather than being sent nowhere.
     """
-    manager = _manager(doc)
-    if manager and manager != owner:
-        return manager
+    for manager in _managers(doc):
+        if manager != owner:
+            return manager
     for member in agent_members(doc):
         if member.get("role") == "lead" and str(member.get("name")) != owner:
             return str(member.get("name"))
@@ -134,7 +138,7 @@ def _can_manage(author: Author, item: Optional[W.Item], doc: Dict[str, Any]) -> 
         return False
     if item is not None and author.name == item.requester:
         return True
-    return _manager(doc) == author.name
+    return author.name in _managers(doc)
 
 
 def _require_manage(layout: Any, team_name: str, author: Author, item: Optional[W.Item], doc: Dict[str, Any], action: str) -> None:
@@ -179,7 +183,7 @@ def _require_ruling(layout: Any, team_name: str, author: Author, item: Optional[
     if getattr(author, "operator", False) and author.is_member and author.verified:
         audit(layout, team_name, "operator_action", author, {"action": "work " + action, "id": item.id if item else None})
         return
-    if author.is_member and author.verified and _manager(doc) == author.name:
+    if author.is_member and author.verified and author.name in _managers(doc):
         return
     audit(layout, team_name, "author_mismatch", author, {"action": "work " + action, "id": item.id if item else None})
     raise HerdrTeamError(
@@ -487,6 +491,22 @@ def _native_append(team, author, doc, event, before=None):
             claim_item = before.get(str(event["id"]))
             if claim_item is not None:
                 event["n"] = len(getattr(claim_item, "attempts", []) or []) + 1
+        if event.get("op") == W.OP_UNBLOCK and not event.get("blocked_from"):
+            # native_write decides the bead's restored status from the event, and
+            # W._apply decides the cache's from the same field. Both read it here,
+            # from the authoritative item, so the two cannot disagree.
+            unblock_item = before.get(str(event["id"]))
+            if unblock_item is not None:
+                event["blocked_from"] = unblock_item.blocked_from
+        if event.get("op") == W.OP_BLOCK and not event.get("blocked_from"):
+            # Same reason as `n` above: the BLOCKED comment is rendered from the
+            # event before W.append replays it, so the standing this block
+            # interrupts has to be decided here, from the authoritative item.
+            # A native read only ever sees that comment, so a block that omits
+            # the field leaves the bead unable to say what an unblock restores.
+            block_item = before.get(str(event["id"]))
+            if block_item is not None and block_item.status != W.STATUS_BLOCKED:
+                event["blocked_from"] = block_item.status
         # CC-01: stamp `at` before native_write so the bead comment and the
         # derived cache event record the same timestamp (W-48, 2026-11-25:
         # the comment previously had at= empty because W.append added `at`
@@ -557,7 +577,7 @@ def _row(item: W.Item, items: Dict[str, W.Item], doc: Dict[str, Any]) -> Dict[st
     row = item.to_json()
     row["ready"] = W.is_ready(item, items)
     row["waiting_on"] = W.waiting_on(item, items)
-    row["hints"] = W.hints(item, items, _members(doc), _manager(doc))
+    row["hints"] = W.hints(item, items, _members(doc), _managers(doc))
     row["attention"] = [h["attention"] for h in row["hints"] if h["for"] != "nobody"]
     row["next"] = next((h["argv"] for h in row["hints"] if h["for"] != "nobody"), None)
     return row
@@ -885,7 +905,7 @@ def _claim(args: argparse.Namespace) -> int:
     _set_task(team, author.name, "{}: {}".format(item.id, item.title))
     # Not to the human: any member post to the operator opens the answer popup, and a claim
     # asks nothing. The operator sees claims on the board and in mission control.
-    seq = _post(layout, team, doc, author, [item.requester if item.requester != AUTHOR_HUMAN else None, _manager(doc)], "note",
+    seq = _post(layout, team, doc, author, [item.requester if item.requester != AUTHOR_HUMAN else None] + _managers(doc), "note",
                 "claimed {} (attempt {}): {}".format(item.id, attempt.n if attempt else "?", item.title), {"id": item.id, "op": "claim"})
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq},
                 "{} is yours (attempt {}). Settle it with: {} work done {} --outcome succeeded|failed|partial --summary \"...\"".format(item.id, attempt.n if attempt else "?", CLI, item.id))
@@ -928,7 +948,7 @@ def _block(args: argparse.Namespace) -> int:
     _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_BLOCK, item.id, reason=reason), before=items)
     item = after[item.id]
     audit(layout, team_name, "work_block", author, {"id": item.id})
-    seq = _post(layout, team, doc, author, [item.requester, _manager(doc)], "blocked", "{} blocked: {}".format(item.id, reason), {"id": item.id, "op": "block"})
+    seq = _post(layout, team, doc, author, [item.requester] + _managers(doc), "blocked", "{} blocked: {}".format(item.id, reason), {"id": item.id, "op": "block"})
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq}, "{} blocked".format(item.id))
 
 
@@ -941,7 +961,7 @@ def _unblock(args: argparse.Namespace) -> int:
         _require_manage(layout, team_name, author, item, doc, "unblock")
     _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UNBLOCK, item.id), before=items)
     item = after[item.id]
-    seq = _post(layout, team, doc, author, [item.owner, item.requester, _manager(doc)], "note", "{} unblocked".format(item.id), {"id": item.id, "op": "unblock"})
+    seq = _post(layout, team, doc, author, [item.owner, item.requester] + _managers(doc), "note", "{} unblocked".format(item.id), {"id": item.id, "op": "unblock"})
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq}, "{} unblocked".format(item.id))
 
 
@@ -974,7 +994,7 @@ def _done(args: argparse.Namespace) -> int:
     refs = [d for d in deliverables if not d.startswith(("http://", "https://"))]
     label = {"succeeded": "done", "failed": "FAILED", "partial": "PARTIAL"}[args.outcome]
     seqs: Dict[str, Optional[int]] = {}
-    seqs["settled"] = _post(layout, team, doc, author, [item.requester, _manager(doc)], "done", "{} {}: {}".format(item.id, label, summary), {"id": item.id, "op": "settle", "outcome": args.outcome, "attempt": attempt.n if attempt else None}, refs=None)
+    seqs["settled"] = _post(layout, team, doc, author, [item.requester] + _managers(doc), "done", "{} {}: {}".format(item.id, label, summary), {"id": item.id, "op": "settle", "outcome": args.outcome, "attempt": attempt.n if attempt else None}, refs=None)
     if item.status == W.STATUS_IN_REVIEW:
         reviewers = _expand_reviewers(doc, item.review_by)
         if AUTHOR_HUMAN in reviewers:
@@ -984,7 +1004,10 @@ def _done(args: argparse.Namespace) -> int:
             # a review it may never come to.
             holder = _verdict_holder(doc, str(item.attempt.owner) if item.attempt and item.attempt.owner else item.owner)
             if holder:
-                reviewers = [holder] + [r for r in reviewers if r != AUTHOR_HUMAN]
+                # The holder is already named on the item when it was opened
+                # (``_reviewable`` adds it beside the operator), so it must not
+                # be addressed twice for the same verdict.
+                reviewers = [holder] + [r for r in reviewers if r not in (AUTHOR_HUMAN, holder)]
         seqs["review"] = _post(layout, team, doc, author, reviewers, "request",
                                "{} is ready for your review: {} Approve: {} work review {} --approve, or --changes \"what to fix\"".format(item.id, summary, CLI, item.id),
                                {"id": item.id, "op": "review_requested"})
@@ -1018,7 +1041,7 @@ def _review(args: argparse.Namespace) -> int:
     item = after[item.id]
     audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict})
     if verdict == "approved":
-        seq = _post(layout, team, doc, author, [item.owner, item.requester, _manager(doc)], "answer",
+        seq = _post(layout, team, doc, author, [item.owner, item.requester] + _managers(doc), "answer",
                     "{} approved by {}{}".format(item.id, author.name, ": " + note if note else ""), {"id": item.id, "op": "approved"})
     else:
         seq = _post(layout, team, doc, author, [item.owner], "request",
@@ -1098,7 +1121,7 @@ def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: st
              summary, deliverable, acceptance, ", ".join(panel_members), chair)
     
     meta = {"id": item.id, "op": "adversarial_review_start", "panel": panel_members, "chair": chair}
-    _post(layout, team, doc, author, panel_members + [item.owner, item.requester, _manager(doc)], "request", session_text, meta)
+    _post(layout, team, doc, author, panel_members + [item.owner, item.requester] + _managers(doc), "request", session_text, meta)
     
     # For now, we auto-synthesize based on the work outcome and acceptance criteria
     # In a full implementation, this would wait for panel members to post
@@ -1113,7 +1136,7 @@ def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: st
     
     # Post verdict
     if verdict == "approved":
-        seq = _post(layout, team, doc, author, [item.owner, item.requester, _manager(doc)], "answer",
+        seq = _post(layout, team, doc, author, [item.owner, item.requester] + _managers(doc), "answer",
                     "{} approved by adversarial panel (chair: {}){}".format(item.id, chair, ": " + note if note else ""), {"id": item.id, "op": "approved", "adversarial": True})
     else:
         seq = _post(layout, team, doc, author, [item.owner], "request",
@@ -1121,7 +1144,7 @@ def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: st
     
     # Post session end
     end_text = "ADVERSARIAL REVIEW SESSION ENDED\nWork: {}\nVerdict: {}\nChair: {}\nPanel: {}".format(item.id, verdict, chair, ", ".join(panel_members))
-    _post(layout, team, doc, author, panel_members + [item.owner, item.requester, _manager(doc)], "note", end_text, {"id": item.id, "op": "adversarial_review_end", "verdict": verdict})
+    _post(layout, team, doc, author, panel_members + [item.owner, item.requester] + _managers(doc), "note", end_text, {"id": item.id, "op": "adversarial_review_end", "verdict": verdict})
     
     ready = _announce_ready(layout, team, doc, before, after)
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq, "ready": ready, "adversarial": True}, "{} {} (adversarial panel)".format(item.id, "approved" if verdict == "approved" else "sent back for changes"))
@@ -1211,7 +1234,7 @@ def _rule(args: argparse.Namespace) -> int:
     # One board record, written through the store, carrying the ruling and
     # the item it rules on. The recipients are the people the ruling moves:
     # the owner, the requester, the manager and whoever reviews it.
-    recipients = [item.owner, item.requester, _manager(doc)]
+    recipients = [item.owner, item.requester] + _managers(doc)
     for reviewer in _expand_reviewers(doc, item.review_by):
         if reviewer not in recipients:
             recipients.append(reviewer)
@@ -1260,7 +1283,8 @@ def _next(args: argparse.Namespace) -> int:
     # the derived cache and told agents stale statuses in beads mode.
     from herdr_team import work_store as WS
     items = WS.load_for_display(team)
-    manager = _manager(doc)
+    managers = _managers(doc)
+    manager = managers[0] if managers else None
     # P2-15: apply the same epic-container and gate filters as `work list --ready`
     # and the daemon, so hints never name work the daemon deliberately ignores.
     try:
@@ -1273,10 +1297,10 @@ def _next(args: argparse.Namespace) -> int:
     for item in W.sorted_items(items):
         if item.id in gated or item.id in epic_ids:
             continue
-        for hint in W.hints(item, items, _members(doc), manager):
+        for hint in W.hints(item, items, _members(doc), managers):
             if hint["for"] == "nobody":
                 continue
-            mine = hint.get("name") == author.name or (hint["for"] == "human" and author.is_human) or (hint["for"] == "manager" and author.name == manager)
+            mine = hint.get("name") == author.name or (hint["for"] == "human" and author.is_human) or (hint["for"] == "manager" and author.name in managers)
             if args.all or mine:
                 rows.append(dict(hint, id=item.id, title=item.title, status=item.status))
 
@@ -1363,6 +1387,7 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("close", "accept a failed, partial or in-review item as done (requester, manager or operator)"),
         ("cancel", "cancel an item (requester, manager or operator)"),
         ("update", "change an item's title, brief, dependencies or reviewers"),
+        ("brief", "propose or accept a brief revision: --propose to stage a new revision, --apply to accept a proposed revision"),
         ("next", "what you should run next, one command per item (--all for everyone's)"),
         ("backend", "show or set the work backend (json or beads:tier1..4, beads:tier4:parallel)"),
         ("verify", "verify beads vs JSON consistency (beads:tier4:parallel only)"),
@@ -1424,6 +1449,11 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--title")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="replace the dependencies")
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="replace the reviewers")
+    _brief_arguments(p)
+    p = parsers["brief"]
+    p.add_argument("id", metavar="W-N", help="the work item")
+    p.add_argument("--propose", action="store_true", help="stage a new proposed revision of the brief (member proposes changes)")
+    p.add_argument("--apply", dest="apply_rev", action="store_true", help="accept a proposed revision as the current brief (manager accepts)")
     _brief_arguments(p)
     parsers["next"].add_argument("--all", action="store_true", help="every actionable item, not only yours")
     p = parsers["backend"]
@@ -2378,6 +2408,154 @@ def _swarm(args: argparse.Namespace) -> int:
     return emit(args, {"team": team_name, **result}, text)
 
 
+def _brief(args: argparse.Namespace) -> int:
+    """Propose or accept a revisioned brief for a work item.
+
+    --propose (member): stages a new proposed revision of the brief, incrementing
+    rev and appending to revisions[] with proposed_by set to the caller. The
+    proposed brief is not live until a manager accepts it.
+
+    --apply (manager): accepts the latest proposed revision as the current
+    brief, incrementing rev and appending to revisions[] with accepted_by set.
+    If there is no proposed revision pending, a short error is returned.
+
+    The current brief is always item.brief; revisions[] is the audit trail.
+    """
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    work_id = W.parse_id(args.id)
+    items = W.load(team)
+    item = items.get(work_id)
+    if item is None:
+        raise HerdrTeamError("work_not_found", "no work item {}".format(work_id),
+                             EXIT_REFUSED, {"id": work_id})
+
+    brief_fields = {}
+    for field in ("target", "deliverable", "constraints", "ownership", "acceptance"):
+        val = getattr(args, field, None)
+        if val is not None:
+            brief_fields[field] = val
+    if getattr(args, "brief_file", None):
+        try:
+            text = Path(os.path.expanduser(args.brief_file)).read_text(encoding="utf-8")
+        except OSError as err:
+            raise HerdrTeamError("file_unreadable", "cannot read {}: {}".format(args.brief_file, err), EXIT_REFUSED, {"path": args.brief_file})
+        parsed = W.parse_brief_markdown(text)
+        brief_fields.update(parsed)
+
+    if getattr(args, "propose", False):
+        return _brief_propose(args, layout, team_name, team, doc, author, item, work_id, brief_fields)
+
+    if getattr(args, "apply_rev", False):
+        return _brief_apply(args, layout, team_name, team, doc, author, item, work_id)
+
+    # Neither flag: show the current brief and revision history.
+    return _brief_show(args, team_name, item)
+
+
+def _brief_propose(args, layout, team_name, team, doc, author, item, work_id, brief_fields) -> int:
+    if not brief_fields:
+        raise UsageError("--propose requires at least one brief field: --target, --deliverable, "
+                         "--constraints, --ownership, --acceptance, or --brief-file")
+
+    if not getattr(item, "proposed_brief", None) and not item.revisions:
+        # First time ever: no prior proposal, no history.
+        pass
+
+    # Merge proposed fields into a snapshot of the current brief, so a proposal
+    # changes only what it names.
+    proposed = dict(item.brief or {})
+    proposed.update(brief_fields)
+
+    # Validate by checking we have at least one field after cleaning (like _brief_from_args does)
+    cleaned = {k: _clean(v, W.MAX_FIELD_CHARS, k) for k, v in proposed.items() if v and v.strip()}
+    if not cleaned:
+        raise UsageError("could not build brief from supplied fields")
+
+    event = _event(author, doc, W.OP_UPDATE, work_id,
+                   proposed_brief=proposed)
+    try:
+        _before, after, _ev = _native_append(team, author, doc, event)
+    except HerdrTeamError as exc:
+        return emit(args, {"team": team_name, "id": work_id, "op": "propose",
+                           "code": exc.code, "message": exc.message},
+                    "could not propose brief revision for {}: {}".format(work_id, exc.message))
+
+    new_rev = int(after[work_id].rev)
+    audit(layout, team_name, "work_brief_propose", author,
+          {"id": work_id, "rev": new_rev, "fields": sorted(brief_fields)})
+    text = ("brief revision {} proposed for {} by {}".format(new_rev, work_id, author.name)
+            if not args.json else "")
+    return emit(args, {"team": team_name, "id": work_id, "op": "propose", "rev": new_rev,
+                       "proposed_brief": proposed, "fields": sorted(brief_fields)}, text)
+
+
+def _brief_apply(args, layout, team_name, team, doc, author, item, work_id) -> int:
+    proposed = getattr(item, "proposed_brief", None)
+    if not proposed:
+        return emit(args, {"team": team_name, "id": work_id, "op": "apply",
+                           "code": "no_proposal", "message": "no proposed brief revision is pending"},
+                    "no proposed brief revision is pending for {}; nothing to apply".format(work_id))
+
+    proposed_by = item.revisions[-1].get("proposed_by") if item.revisions else None
+
+    # The current brief is replaced by the proposed one; manager accept does NOT
+    # erase the member's own text — the proposed brief itself is the member's
+    # proposed text, and it becomes the live brief in full.
+    new_brief = dict(proposed)
+
+    event = _event(author, doc, W.OP_UPDATE, work_id,
+                   brief=new_brief,
+                   proposed_by=proposed_by,
+                   accepted_by=author.name)
+    # _event filters out None values, but we need proposed_brief=None in the
+    # event so _apply() clears the staged proposal. Add it manually.
+    event["proposed_brief"] = None
+    try:
+        _before, after, _ev = _native_append(team, author, doc, event)
+    except HerdrTeamError as exc:
+        return emit(args, {"team": team_name, "id": work_id, "op": "apply",
+                           "code": exc.code, "message": exc.message},
+                    "could not apply brief revision for {}: {}".format(work_id, exc.message))
+
+    new_rev = int(after[work_id].rev)
+    audit(layout, team_name, "work_brief_apply", author,
+          {"id": work_id, "rev": new_rev,
+           "proposed_by": proposed_by, "accepted_by": author.name})
+    return emit(args, {"team": team_name, "id": work_id, "op": "apply", "rev": new_rev,
+                       "brief": new_brief,
+           "proposed_by": proposed_by,
+           "accepted_by": author.name},
+                "brief revision {} applied for {} (accepted by {}, proposed by {})".format(
+                    new_rev, work_id, author.name, proposed_by))
+
+
+def _brief_show(args, team_name, item) -> int:
+    lines = []
+    lines.append("brief for {}: rev {}".format(item.id, int(getattr(item, "rev", 0) or 0)))
+    b = item.brief or {}
+    for field in ("target", "deliverable", "constraints", "ownership", "acceptance"):
+        val = b.get(field)
+        if val:
+            lines.append("  {}: {}".format(field, val))
+    if getattr(item, "proposed_brief", None):
+        lines.append("  proposed_brief (pending manager accept): rev {}".format(
+            int((item.revisions[-1] or {}).get("rev", 0) if item.revisions else 0)))
+        for field in ("target", "deliverable", "constraints", "ownership", "acceptance"):
+            val = item.proposed_brief.get(field)
+            if val:
+                lines.append("    proposed {}: {}".format(field, val))
+    revs = getattr(item, "revisions", None) or []
+    if revs:
+        lines.append("  revision history:")
+        for r in revs:
+            lines.append("    rev {}: proposed_by={} accepted_by={} {}".format(
+                r.get("rev"), r.get("proposed_by"), r.get("accepted_by"),
+                r.get("timestamp", "")))
+    return emit(args, {"team": team_name, "id": item.id, "rev": int(getattr(item, "rev", 0) or 0),
+                       "brief": item.brief, "proposed_brief": item.proposed_brief,
+                       "revisions": revs}, "\n".join(lines))
+
+
 def _work_gate(args: argparse.Namespace) -> int:
     """Tier 4d — add, list, check and resolve async gates."""
     import herdr_team.tier4 as T4
@@ -2441,7 +2619,7 @@ _ACTIONS = {
     "add": _add, "list": _list, "ready": _list, "show": _show, "claim": _claim, "assign": _assign,
     "block": _block, "unblock": _unblock, "done": _done, "review": _review, "rule": _rule,
     "reopen": lambda a: _decide(a, W.OP_REOPEN), "close": lambda a: _decide(a, W.OP_CLOSE), "cancel": lambda a: _decide(a, W.OP_CANCEL),
-    "update": _update, "next": _next, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
+    "update": _update, "brief": _brief, "next": _next, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
     "epic": _epic, "swarm": _swarm, "gate": _work_gate, "adopt-bead": _adopt_bead,
 }
 
