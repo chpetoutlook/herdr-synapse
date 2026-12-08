@@ -1634,5 +1634,172 @@ class DisplayReadStrictnessTests(unittest.TestCase):
         load.assert_called_once()
 
 
+class ProposeBriefRoundTripTests(unittest.TestCase):
+    """`work brief --propose` must write a lifecycle comment the reader can read back.
+
+    Live defect (W-60, 2026-12-08): the native mirror wrote the UPDATE comment
+    with the new brief fields but dropped `proposed_brief` and `rev`. A fresh
+    process reading the bead saw rev=1 and no proposed_brief -- the staged
+    proposal was invisible. The UPDATE comment now carries `proposed_brief`
+    (JSON) and `rev` so the round trip works.
+    """
+
+    def test_propose_writes_update_comment_with_proposed_brief_and_rev(self):
+        """The native write emits an UPDATE comment that includes proposed_brief and rev."""
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        WS._native_bead = lambda _team, _bead: {
+            "description": "synapse-work-id: W-1\nTarget: old target",
+            "labels": ["synapse-work-id:W-1"],
+            "status": "in_progress",
+            "assignee": "alice",
+        }
+        W.load = lambda _team: {
+            "W-1": W.Item(id="W-1", title="t", requester="r", created_at="c",
+                          brief={"target": "old target"},
+                          rev=1, owner="alice")
+        }
+        try:
+            proposed = {"target": "new target", "acceptance": "all green"}
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-1",
+                                     "proposed_brief": proposed, "rev": 2}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        writes = [a for a in calls if a and a[0] == "comments" and "add" in a]
+        self.assertEqual(len(writes), 1, "the update wrote no lifecycle comment")
+        # bd comments add takes the comment text as the 4th positional argument (index 3)
+        comment_text = writes[0][3]
+        self.assertIn("UPDATE:", comment_text)
+        self.assertIn("proposed_brief=", comment_text)
+        self.assertIn("rev=2", comment_text)
+        # Verify proposed_brief is valid JSON
+        import re
+        m = re.search(r'proposed_brief=(\{.*?\})', comment_text)
+        self.assertIsNotNone(m, "proposed_brief JSON not found in comment")
+        import json
+        parsed_pb = json.loads(m.group(1))
+        self.assertEqual(parsed_pb, proposed)
+
+    def test_parse_native_comments_reads_proposed_brief_and_rev_from_update(self):
+        """parse_native_comments extracts proposed_brief and rev from an UPDATE comment."""
+        comment = {
+            "created_at": "2026-12-08T10:00:00Z",
+            "text": "UPDATE: fields=brief title=- by=alice at=2026-12-08T10:00:00Z proposed_brief={\"target\":\"new target\",\"acceptance\":\"all green\"} rev=2"
+        }
+        parsed = WS.parse_native_comments([comment])
+        self.assertIsNotNone(parsed.get("proposed_brief"))
+        self.assertEqual(parsed["proposed_brief"], {"target": "new target", "acceptance": "all green"})
+        self.assertEqual(parsed.get("rev"), 2)
+
+    def test_bead_to_item_reconstructs_proposed_brief_and_rev(self):
+        """bead_to_item applies parsed proposed_brief and rev to the reconstructed item."""
+        bead = {
+            "id": "bd-1",
+            "title": "Test Work",
+            "description": "synapse-work-id: W-1\nTarget: old target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-1"],
+            "comments": [
+                {"author": "alice", "created_at": "2026-12-08T10:00:00Z",
+                 "text": "UPDATE: fields=brief title=- by=alice at=2026-12-08T10:00:00Z proposed_brief={\"target\":\"new target\",\"acceptance\":\"all green\"} rev=2"}
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual(item.id, "W-1")
+        self.assertEqual(item.rev, 2, "rev should be 2 from the UPDATE comment")
+        self.assertIsNotNone(item.proposed_brief, "proposed_brief should be reconstructed from the UPDATE comment")
+        self.assertEqual(item.proposed_brief.get("target"), "new target")
+        self.assertEqual(item.proposed_brief.get("acceptance"), "all green")
+
+    def test_propose_round_trip_fresh_process_shows_rev_plus_one(self):
+        """End-to-end: propose then read back in a fresh process shows rev+1 and proposed_brief.
+
+        This is the acceptance probe for W-60: work brief --propose on a native
+        team then work show in a new process reports rev+1 and the proposed field,
+        with the bead comment carrying it.
+        """
+        # Step 1: Write the proposed brief via native_write (simulates work brief --propose)
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-1"
+        WS._native_bead = lambda _team, _bead: {
+            "description": "synapse-work-id: W-60\nTarget: original target",
+            "labels": ["synapse-work-id:W-60"],
+            "status": "in_progress",
+            "assignee": "alice",
+        }
+        W.load = lambda _team: {
+            "W-60": W.Item(id="W-60", title="Test", requester="r", created_at="c",
+                          brief={"target": "original target"},
+                          rev=1, owner="alice")
+        }
+        try:
+            proposed = {"target": "proposed target", "deliverable": "proposed deliverable"}
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-60",
+                                     "proposed_brief": proposed, "rev": 2}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        # Step 2: Simulate a fresh process reading the bead (bead_to_item with snapshot)
+        # First, get the comment that was written
+        write_calls = [a for a in calls if a and a[0] == "comments" and "add" in a]
+        self.assertEqual(len(write_calls), 1)
+        # bd comments add takes the comment text as the 4th positional argument (index 3)
+        comment_text = write_calls[0][3]
+
+        # Now simulate the fresh process reading this bead
+        bead = {
+            "id": "bd-1",
+            "title": "Test",
+            "description": "synapse-work-id: W-60\nTarget: original target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-60"],
+            "comments": [
+                {"author": "alice", "created_at": "2026-12-08T10:00:00Z",
+                 "text": comment_text}
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-60"}, snapshot=True, wid_counts={"W-60": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual(item.id, "W-60")
+        self.assertEqual(item.rev, 2, "fresh process should see rev=2 (rev+1 from original rev=1)")
+        self.assertIsNotNone(item.proposed_brief, "fresh process should reconstruct proposed_brief")
+        self.assertEqual(item.proposed_brief.get("target"), "proposed target")
+        self.assertEqual(item.proposed_brief.get("deliverable"), "proposed deliverable")
+
+
 if __name__ == "__main__":
     unittest.main()

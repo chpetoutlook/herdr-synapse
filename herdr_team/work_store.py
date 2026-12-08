@@ -2267,7 +2267,7 @@ def _native_bead_id(team, wid: str) -> str:
 
 def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
     """Build the §4.2 structured comment for one event. None means no comment token exists."""
-    op = str(event.get("op") or "")
+    op = str(event.get("op") or "").lower()
     at = _nf(event, "at") or ""
     by = _nf(event, "by") or actor or "human"
     if op == W.OP_CLAIM:
@@ -2281,9 +2281,19 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
     if op == W.OP_UPDATE:
         # runner3 A13: title/brief/deps/reviewer edits must reach beads. Include
         # the new title value so the event is observably reconstructable.
+        # W-60: also carry proposed_brief and rev so a native read can reconstruct
+        # a staged proposal (work brief --propose) and show rev+1 with the
+        # proposed field.
         fields = sorted(k for k in ("title", "brief", "deps", "review_by") if event.get(k) is not None)
-        return "UPDATE: fields={} title={} by={} at={}".format(
-            _nlist(fields) or "-", _nf(event, "title") or "-", by, at)
+        parts = ["UPDATE: fields={} title={} by={} at={}".format(
+            _nlist(fields) or "-", _nf(event, "title") or "-", by, at)]
+        if event.get("proposed_brief") is not None:
+            # proposed_brief is a dict; serialize compactly for the comment.
+            import json
+            parts.append("proposed_brief={}".format(json.dumps(event["proposed_brief"], separators=(",", ":"))))
+        if event.get("rev") is not None:
+            parts.append("rev={}".format(event["rev"]))
+        return " ".join(parts)
     if op == W.OP_SETTLE:
         # ATTEMPT #<n> must use the attempt number (event["n"]), not the member
         # generation (event["gen"]). The parser keys attempts by this n; using
@@ -2753,6 +2763,22 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                 # runner3 A13: record that an edit happened (fields named).
                 out["history"].append({"op": "updated", "fields": _split_value(line, "fields"),
                                        "at": at, "by": by})
+                # W-60: parse proposed_brief and rev from the UPDATE comment so a
+                # native read can reconstruct a staged proposal (work brief --propose).
+                # proposed_brief is a JSON object; extract it by matching braces.
+                pb_match = re.search(r"(?:^|[\s;])proposed_brief=(\{.*?\})(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", line)
+                if pb_match:
+                    import json
+                    try:
+                        out["proposed_brief"] = json.loads(pb_match.group(1))
+                    except Exception:
+                        out["proposed_brief"] = None
+                rv = _split_value(line, "rev")
+                if rv:
+                    try:
+                        out["rev"] = int(rv)
+                    except Exception:
+                        out["rev"] = 0
             elif line.startswith("CLAIM:"):
                 gen = int(_split_value(line, "gen") or 0)
                 # ATTEMPT #N is keyed by the attempt number (n), not the member
@@ -3039,6 +3065,12 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     base.review_by = parsed["review_by"] or reviewers
     base.block_reason = parsed["block_reason"]
     base.blocked_from = parsed["blocked_from"]
+    # W-60: apply proposed_brief and rev from parsed UPDATE comments so a native
+    # read reconstructs a staged proposal (work brief --propose) with rev+1.
+    if parsed.get("proposed_brief"):
+        base.proposed_brief = parsed["proposed_brief"]
+    if parsed.get("rev") is not None:
+        base.rev = parsed["rev"]
     attempts = []
     for row in parsed["attempts"]:
         attempts.append(W.Attempt(
