@@ -154,6 +154,89 @@ class NativeWriteTests(unittest.TestCase):
             WS._native_bead_id = original_bead_id
 
 
+class UnblockRestoresTheInterruptedStandingTests(unittest.TestCase):
+    """An unblock restores the standing the block interrupted.
+
+    Live defect (2026-12-08, surfaced by the lead's own `work unblock W-51`
+    and `W-54`): native_write sent every unblock to `in_progress` while
+    W._apply restored `blocked_from`. A row blocked before anyone claimed it
+    (cache `assigned`) came back as `in_progress` on the bead and `assigned` in
+    the cache - a permanent status_mismatch that no verb could repair, because
+    the BLOCKED comment recorded `blocked_from=-` and so knew nothing to
+    restore.
+    """
+
+    def _write(self, event):
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+
+        def fake_bd(args, **kwargs):
+            calls.append(args)
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        try:
+            WS.native_write(team(), event, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+        return calls
+
+    def test_an_unblock_of_an_unclaimed_row_leaves_the_bead_assigned(self):
+        calls = self._write({"op": W.OP_UNBLOCK, "id": "W-1", "by": "alice",
+                             "blocked_from": W.STATUS_ASSIGNED})
+        updates = [a for a in calls if a and a[0] == "update"]
+        status = [a[a.index("--status") + 1] for a in updates if "--status" in a]
+        self.assertEqual(status, ["open"], "assigned is beads' open + assignee")
+
+    def test_an_unblock_of_a_started_row_leaves_the_bead_in_progress(self):
+        calls = self._write({"op": W.OP_UNBLOCK, "id": "W-1", "by": "alice",
+                             "blocked_from": W.STATUS_IN_PROGRESS})
+        updates = [a for a in calls if a and a[0] == "update"]
+        status = [a[a.index("--status") + 1] for a in updates if "--status" in a]
+        self.assertEqual(status, ["in_progress"])
+
+    def test_an_unblock_with_no_recorded_standing_still_moves_forward(self):
+        calls = self._write({"op": W.OP_UNBLOCK, "id": "W-1", "by": "alice"})
+        updates = [a for a in calls if a and a[0] == "update"]
+        status = [a[a.index("--status") + 1] for a in updates if "--status" in a]
+        self.assertEqual(status, ["in_progress"])
+
+    def test_the_block_comment_carries_the_standing_it_interrupted(self):
+        # The comment is the only view a native read has, so a block that omits
+        # the field leaves the bead with nothing to restore from.
+        comment = WS._native_comment(
+            {"op": W.OP_BLOCK, "id": "W-1", "by": "alice", "at": "t",
+             "reason": "waiting", "blocked_from": W.STATUS_ASSIGNED}, "alice")
+        self.assertIn("blocked_from=assigned", comment)
+
+    def test_the_round_trip_through_the_comment_and_back_agrees(self):
+        # block -> comment -> parse -> unblock event -> replay is the whole
+        # native path for this transition. It must end where the cache began.
+        items = {}
+        W._apply(items, {"op": W.OP_CREATE, "id": "W-1", "title": "t",
+                         "owner": "alice", "by": "human", "at": "2026-12-08T00:00:00Z"})
+        self.assertEqual(items["W-1"].status, W.STATUS_ASSIGNED)
+        parsed = WS.parse_native_comments([{
+            "created_at": "2026-12-08T00:01:00Z",
+            "text": WS._native_comment(
+                {"op": W.OP_BLOCK, "id": "W-1", "by": "alice",
+                 "at": "2026-12-08T00:01:00Z", "reason": "waiting",
+                 "blocked_from": W.STATUS_ASSIGNED}, "alice"),
+        }])
+        self.assertEqual(parsed["blocked_from"], W.STATUS_ASSIGNED)
+        W._apply(items, {"op": W.OP_BLOCK, "id": "W-1", "by": "alice",
+                         "at": "2026-12-08T00:01:00Z", "reason": "waiting",
+                         "blocked_from": parsed["blocked_from"]})
+        self.assertEqual(items["W-1"].status, W.STATUS_BLOCKED)
+        W._apply(items, {"op": W.OP_UNBLOCK, "id": "W-1", "by": "alice",
+                         "at": "2026-12-08T00:02:00Z",
+                         "blocked_from": parsed["blocked_from"]})
+        self.assertEqual(items["W-1"].status, W.STATUS_ASSIGNED)
+
+
 class UpdateBriefRoundTripTests(unittest.TestCase):
     """`work update` must write a brief the reader can read back.
 

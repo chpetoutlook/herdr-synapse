@@ -2313,7 +2313,8 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
         return "BLOCKED: reason={} by={} at={} blocked_from={}".format(
             _nf(event, "reason") or "-", by, at, _nf(event, "blocked_from") or "-")
     if op == W.OP_UNBLOCK:
-        return "UNBLOCKED: by={} at={}".format(by, at)
+        return "UNBLOCKED: by={} at={} blocked_from={}".format(
+            by, at, _nf(event, "blocked_from") or "-")
     return None
 
 
@@ -2539,7 +2540,17 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
     elif op == W.OP_BLOCK:
         rc, out, err = _run_bd(["update", bead_id, "--status", "blocked"], db_path=db)
     elif op == W.OP_UNBLOCK:
-        rc, out, err = _run_bd(["update", bead_id, "--status", "in_progress"], db_path=db)
+        # Restore the standing the block interrupted, not a guess. `in_progress`
+        # was hardcoded here while W._apply restored `blocked_from`; a row
+        # blocked before any attempt (cache `assigned`, e.g. W-51/W-54) came
+        # back as in_progress on the bead and assigned in the cache, which is a
+        # permanent status_mismatch that no verb could fix.
+        target = _nf(event, "blocked_from")
+        if target in (W.STATUS_IN_PROGRESS, W.STATUS_ASSIGNED, W.STATUS_CHANGES):
+            bead_status = _status_to_beads(target)
+        else:
+            bead_status = "in_progress"
+        rc, out, err = _run_bd(["update", bead_id, "--status", bead_status], db_path=db)
     elif op == W.OP_ASSIGN:
         rc, out, err = _run_bd(["update", bead_id, "--assignee", str(event.get("owner") or "")], db_path=db)
     elif op == W.OP_UPDATE:
@@ -2831,12 +2842,19 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                 out["block_reason"] = _split_tail(line, "reason") or ""
                 out["blocked_from"] = _split_value(line, "blocked_from")
                 out["status"] = W.STATUS_BLOCKED
-                out["history"].append({"op": "blocked", "reason": out["block_reason"], "at": at, "by": by})
+                out["history"].append({"op": "blocked", "reason": out["block_reason"], "at": at, "by": by,
+                                       "blocked_from": out["blocked_from"]})
             elif line.startswith("UNBLOCKED:"):
                 out["block_reason"] = None
-                out["blocked_from"] = None
+                # Preserve blocked_from from the comment so a native read knows
+                # what standing the unblock restored. The BLOCKED comment recorded
+                # it; the UNBLOCKED comment now echoes it (W-59, 2026-12-08).
+                bf = _split_value(line, "blocked_from")
+                if bf:
+                    out["blocked_from"] = bf
                 out["status"] = None  # the bead's own status is authoritative again
-                out["history"].append({"op": "unblocked", "at": at, "by": by})
+                out["history"].append({"op": "unblocked", "at": at, "by": by,
+                                       "blocked_from": bf})
             elif line.startswith(("CLOSED:", "REOPENED:", "CANCELLED:")):
                 op_name = line.split(":")[0].lower()
                 if op_name == "closed":
@@ -3078,6 +3096,7 @@ def _replay_events(item) -> List[Dict[str, Any]]:
         if h.get("op") == "blocked":
             out.append({"op": W.OP_BLOCK, "id": item.id,
                         "reason": h.get("reason"), "at": h.get("at"),
+                        "blocked_from": h.get("blocked_from"),
                         "by": h.get("by")})
         elif h.get("op") == "unblocked":
             out.append({"op": W.OP_UNBLOCK, "id": item.id,

@@ -297,13 +297,30 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         event["n"] = n
         entry.update({"attempt": n, "gen": event.get("gen")})
     elif op == OP_BLOCK:
+        # The standing a block interrupts is what the later unblock must
+        # restore. Record it on the item AND carry it on the event: the event
+        # is what the native BLOCKED comment is built from, and that comment is
+        # the only place a native read can learn the target from. Without the
+        # field the comment said `blocked_from=-`, so nothing -- neither the
+        # cache replay nor the bead -- knew that an unclaimed `assigned` row had
+        # been blocked, and every unblock guessed `in_progress` (W-51/W-54
+        # straddled bead in_progress vs cache assigned, 2026-12-08).
         item.blocked_from = item.status if item.status != STATUS_BLOCKED else item.blocked_from
+        event.setdefault("blocked_from", item.blocked_from)
         item.status = STATUS_BLOCKED
         item.block_reason = str(event.get("reason") or "")
         entry["reason"] = item.block_reason
     elif op == OP_UNBLOCK:
-        fallback = STATUS_IN_PROGRESS if current is not None else (STATUS_ASSIGNED if item.owner else STATUS_OPEN)
-        item.status = item.blocked_from if item.blocked_from in (STATUS_IN_PROGRESS, STATUS_ASSIGNED, STATUS_CHANGES) else fallback
+        # Prefer the target the block actually recorded (from the event, which
+        # a native read reconstructs from the BLOCKED comment); fall back to
+        # what the item itself remembers. `current` is only a hint about
+        # whether an attempt is open -- it must not outvote a known standing.
+        recorded = event.get("blocked_from") or item.blocked_from
+        if recorded in (STATUS_IN_PROGRESS, STATUS_ASSIGNED, STATUS_CHANGES):
+            item.status = recorded
+        else:
+            item.status = STATUS_IN_PROGRESS if current is not None else (
+                STATUS_ASSIGNED if item.owner else STATUS_OPEN)
         item.blocked_from = None
         item.block_reason = None
     elif op == OP_SETTLE:
