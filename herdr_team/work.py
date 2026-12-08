@@ -785,16 +785,22 @@ def _hint(code: str, who: str, argv: List[str], why: str, name: Optional[str] = 
     return {"attention": code, "for": who, "name": name, "argv": argv, "why": why}
 
 
-def hints(item: Item, items: Dict[str, Item], members: Dict[str, Dict[str, Any]], manager: Optional[str], now: Optional[float] = None) -> List[Dict[str, Any]]:
+def hints(item: Item, items: Dict[str, Item], members: Dict[str, Dict[str, Any]], manager: Optional[Any], now: Optional[float] = None) -> List[Dict[str, Any]]:
     """The actionable next steps for one item, each a literal ``argv`` and who should run it.
 
     ``members`` maps a member name to its roster record (status, generation).
     A manager agent can follow these rows mechanically instead of re-reading
     the board to decide what is stuck; the human sees the same rows.
+
+    ``manager`` is either one name or the whole set of managers, because a team
+    may be co-managed. Authority is membership in that set, but a hint still
+    names exactly one seat to act: the primary, the first in roster order. The
+    set is never handed on as the ``name`` -- a caller renders that into text.
     """
     now = time.time() if now is None else now
-    decider = manager or "human"
-    decider_role = "manager" if manager else "human"
+    holders = [manager] if isinstance(manager, str) else [name for name in (manager or []) if name]
+    decider = holders[0] if holders else "human"
+    decider_role = "manager" if holders else "human"
     cli = "herdr-synapse"
     out: List[Dict[str, Any]] = []
     current = item.attempt
