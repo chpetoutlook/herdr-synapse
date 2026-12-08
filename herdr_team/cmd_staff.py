@@ -218,7 +218,7 @@ def _add(args: argparse.Namespace, layout: Any, api: Any, author: Any, paths: An
                 else:
                     event = {"op": work.OP_CREATE, "id": None, "by": author.name, "by_via": author.via, "title": role + ": " + mission.splitlines()[0][:150],
                              "brief": {"target": mission[:1000], "acceptance": acceptance, "ownership": name}, "owner": name,
-                             "deps": [], "review_by": [team.manager().name] if team.manager() else ["human"]}
+                             "deps": [], "review_by": [m.name for m in team.managers()] or ["human"]}
                     _before, _after, saved = work.append(paths, event)
                     work_id = saved["id"]
                     S.phase(paths, args.request_id, "active", work_id=work_id)

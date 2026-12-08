@@ -4102,7 +4102,9 @@ ACTION_OPTIONS = (
 def action_label(action: str, member: Optional[Dict[str, Any]]) -> Optional[str]:
     """A label that depends on the member, or None to use the static one."""
     if action == "manager" and member is not None and member.get("manager"):
-        return "it is the team manager (this clears that)"
+        # A team may have co-managers, so this drops this member's own flag; it
+        # does not clear everybody's.
+        return "it is a team manager (this drops its own)"
     return None
 
 
@@ -4182,9 +4184,11 @@ def _start_action(model: PickerModel, action: str) -> Optional[Intent]:
     if action == "resume":
         return Intent("member_resume", dict(base))
     if action == "manager":
-        # A toggle: the same row sets it and clears it, so the operator never
-        # has to remember which of two commands they want.
-        return Intent("member_manager", dict(base, clear=bool(member.get("manager"))))
+        # A toggle on this member's own flag: a co-managed team must not lose the
+        # other managers because one row was clicked.
+        if member.get("manager"):
+            return Intent("member_manager", dict(base, remove=True))
+        return Intent("member_manager", dict(base, add=True))
     if action in ("remove", "remove_keep"):
         intent = Intent("member_remove", dict(base, keep_name=action == "remove_keep"))
         model.pending_action = intent

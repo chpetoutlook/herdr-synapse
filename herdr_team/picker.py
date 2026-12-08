@@ -612,7 +612,13 @@ def action_args(intent: Any) -> List[str]:
     if intent.kind == "member_resume":
         return ["--team", team, "resume", member, "--print"]
     if intent.kind == "member_manager":
-        return ["--team", team, "manager", "--clear"] if args.get("clear") else ["--team", team, "manager", member]
+        if args.get("clear"):
+            return ["--team", team, "manager", "--clear"]
+        if args.get("remove"):
+            # A team may have co-managers: the same row drops this member's own
+            # designation, not everyone's.
+            return ["--team", team, "manager", "remove", member]
+        return ["--team", team, "manager", "add", member] if args.get("add") else ["--team", team, "manager", member]
     if intent.kind == "member_model":
         return ["--team", team, "model", member, str(args.get("setting") or "")]
     if intent.kind == "member_model_check":
@@ -698,9 +704,12 @@ def action_success_status(intent: Any, out: Any) -> str:
         return "model check: {} (requested {}; observed {})".format((out or {}).get("status", "unknown"), args.get("model"), (out or {}).get("observed_model") or "unconfirmed")
     if intent.kind == "member_manager":
         if args.get("clear"):
-            return "{} is no longer the team manager; the team was told".format(member)
+            return "{} is no longer a team manager and every other designation was cleared; the team was told".format(member)
+        if args.get("remove"):
+            return "{} is no longer a team manager; the team was told".format(member)
         previous = (out or {}).get("previous") if isinstance(out, dict) else None
-        return "{} is the team manager{}; every member was told".format(member, " (was {})".format(previous) if previous else "")
+        extra = " (was {})".format(previous) if previous else ""
+        return "{} is a team manager{}; every member was told".format(member, extra)
     if intent.kind == "member_remove":
         kept = " (its Herdr agent name was kept)" if args.get("keep_name") else ""
         return "{} removed from {}{}".format(member, args.get("team"), kept)

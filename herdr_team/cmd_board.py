@@ -1354,12 +1354,12 @@ def _post_across_link(args: argparse.Namespace, layout: Layout, author: Author, 
     if other == team_name:
         raise UsageError("that is this team; a link is to another team")
     link, mine, theirs = _links.require_endpoint(layout.session, team_name, other)
-    if not (author.trusted_human or getattr(author, "operator", False) or (author.is_member and author.name == mine)):
-        _identity.audit(layout, team_name, "author_mismatch", author, {"action": "post --to team:", "other": other, "manager": mine})
+    if not (author.trusted_human or getattr(author, "operator", False) or (author.is_member and author.name in mine)):
+        _identity.audit(layout, team_name, "author_mismatch", author, {"action": "post --to team:", "other": other, "managers": mine})
         raise HerdrTeamError(
             "author_mismatch",
-            "only the manager speaks for the team across a link; post to {} and ask it to relay".format(mine),
-            EXIT_REFUSED, {"manager": mine, "other": other, "author": author.name},
+            "only a manager of {} speaks for it across a link ({}); post here and ask one to relay".format(team_name, ", ".join(mine)),
+            EXIT_REFUSED, {"managers": mine, "other": other, "author": author.name},
         )
     other_paths = layout.team(other)
     message = {"id": _links.new_message_id(), "from_team": team_name, "to_team": other, "reply_to_id": None}
@@ -1371,7 +1371,7 @@ def _post_across_link(args: argparse.Namespace, layout: Layout, author: Author, 
             message["reply_to_id"] = local_link["id"]
             remote_reply = _seq_of_link_message(other_paths, local_link["id"])
     delivered = dict(record)
-    delivered.update({"to": [theirs], "to_role": None, "from_team": team_name, "reply_to": remote_reply, "link": dict(message)})
+    delivered.update({"to": list(theirs), "to_role": None, "from_team": team_name, "reply_to": remote_reply, "link": dict(message)})
     mirror = dict(record)
     mirror.update({"to": [link_target], "to_role": None, "from_team": team_name, "link": dict(message, mirror=True)})
     _links.flush_outbox(layout.session)
@@ -1393,13 +1393,16 @@ def _post_across_link(args: argparse.Namespace, layout: Layout, author: Author, 
         "author": {"name": author.name, "via": author.via, "verified": bool(author.verified)},
         "spilled": False, "attached": [], "refs": list(record.get("refs") or []), "urgent": bool(record.get("urgent")), "interrupt": False,
         "waited": False, "answer": None,
-        "link": {"id": message["id"], "other_team": other, "other_manager": theirs, "delivered_seq": seqs.get(other), "mirror_seq": seqs.get(team_name),
+        "link": {"id": message["id"], "other_team": other, "other_manager": theirs[0] if theirs else None,
+                 "other_managers": list(theirs), "delivered_seq": seqs.get(other), "mirror_seq": seqs.get(team_name),
                  "reply_to_id": message["reply_to_id"], "queued": failed},
     }
     if failed is not None:
         text = "#{} posted to {}; the copy for {} is queued".format(seqs.get(team_name) or seqs.get(other), other, failed)
     else:
-        text = "#{} posted to {} (its manager {} is nudged; their copy is #{})".format(seqs[team_name], other, theirs, seqs[other])
+        text = "#{} posted to {} (its manager{} {} {} nudged; their copy is #{})".format(
+            seqs[team_name], other, "s" if len(theirs) > 1 else "", ", ".join(theirs),
+            "are" if len(theirs) > 1 else "is", seqs[other])
     return emit(args, payload, text)
 
 
@@ -2297,13 +2300,9 @@ def _wipe_authority(layout: Any, team_name: str, author: Author, doc: Dict[str, 
                         {"action": action, "resolved": author.name, "via": author.via})
         return
 
-    manager = None
-    for member in agent_members(doc):
-        if member.get("manager"):
-            manager = str(member.get("name"))
-            break
+    managers = [str(member.get("name")) for member in agent_members(doc) if member.get("manager")]
 
-    if manager and author.is_member and author.verified and author.name == manager:
+    if author.is_member and author.verified and author.name in managers:
         _identity.audit(layout, team_name, "manager_action", author,
                         {"action": action, "resolved": author.name, "via": author.via})
         return
@@ -2312,7 +2311,7 @@ def _wipe_authority(layout: Any, team_name: str, author: Author, doc: Dict[str, 
                     {"action": action, "resolved": author.name, "via": author.via})
     raise HerdrTeamError(
         "author_mismatch",
-        "{} is for the operator, a delegate, a superuser or the team manager "
+        "{} is for the operator, a delegate, a superuser or a team manager "
         "(--purge is operator only)".format(action),
         EXIT_REFUSED,
         {"action": action, "author": author.name, "via": author.via, "pane_id": author.pane_id},

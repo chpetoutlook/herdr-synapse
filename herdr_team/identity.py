@@ -1215,6 +1215,162 @@ def _designated_pane_author_for(designated: Optional[Author], pane_id: Optional[
     return designated if confirmed and confirmed == pane_id else None
 
 
+def _state_root_owner() -> Optional[str]:
+    """The OS account that owns this session's state root, as a principal slug.
+
+    The design's confinement for a principal designation (DESIGN §10.2b/§10.3):
+    scope is *processes running as the same OS user as the state-root owner*,
+    server-confirmed where the platform can answer, never a caller-supplied
+    env var alone. This function is the "same OS user" half of that predicate.
+
+    Returns ``None`` when the platform cannot answer, in which case the caller
+    must fall through to the normal outside gates rather than grant on an
+    unconfirmed fact.
+
+    Honest limits, stated so this is not over-read:
+
+    * On Windows ``getpass.getuser()`` reads ``USERNAME``/``LOGNAME``/``LNAME``
+      from the ENVIRONMENT, so a caller can set it. On POSIX ``getuid()`` is a
+      kernel fact, but this port has no OS-user primitive beyond the name, so
+      the returned value is advisory on both platforms.
+    * That is exactly why the principal branch does NOT let this fact stand
+      alone: it also requires a server-attributed session id, and it is refused
+      when the pane is designated by neither. See
+      ``_principal_designation_author``.
+    """
+    try:
+        import getpass as _getpass
+
+        return _getpass.getuser()
+    except Exception:
+        return None
+
+
+def _audit_principal(layout: Layout, team: Optional[str], action: str, author: Optional[Author],
+                     details: Dict[str, Any]) -> None:
+    """Record a principal act, including a REFUSAL that belongs to no team.
+
+    ``audit()`` writes to ``<team>/audit.jsonl`` and silently writes nothing
+    when there is no team - which is the common case that matters here: a
+    principal act is most likely to be attempted while the caller is in NO team
+    (that is the whole reason the branch exists). DESIGN §10.3 requires that a
+    refused outside act leave a row, because once same-OS-user cannot
+    discriminate, attribution is the surviving control and a silent refusal is a
+    blind spot in it. So a team-less act falls back to a session-level file
+    rather than vanishing.
+
+    ``author`` is None on a refusal, and that is deliberate: a refused caller
+    never resolved to an ``Author``. The row records the CLAIMED principal from
+    ``details`` with ``via="outside-denied"``, because writing a fabricated
+    identity there would be worse than writing none.
+    """
+    if team:
+        written = audit(layout, team, action, author, details) if author is not None else None
+        if written:
+            return
+    path = layout.session.root / "superuser_audit.jsonl"
+    entry = {
+        "ts": _roster.now_iso(),
+        "event": action,
+        "author": (details or {}).get("principal", "") if author is None else author.name,
+        "via": "outside-denied" if author is None else author.via,
+        "verified": False if author is None else bool(author.verified),
+        "team": team or "",
+        "details": dict(details or {}),
+    }
+    store.append_line(path, json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                      fsync=False)
+
+
+def _principal_designation_author(
+    env: Dict[str, str],
+    layout: Layout,
+    api: Any,
+    resolved_team: Optional[str],
+) -> Optional[Author]:
+    """The W-51 ``--principal`` designation, if the caller IS one.
+
+    A principal designation is the re-pane-surviving form of the W-16 pane
+    designation: the registry row names a principal slug instead of only a pane
+    or a session, so an agent moved to a new pane keeps its authority
+    (DESIGN §10.2b). It is resolved here on the outside tier and is DELIBERATELY
+    NOT a second copy of ``_designated_superuser_author``: that path requires
+    ``pane.list`` to place the process in a designated pane, which is exactly
+    what a re-paned or pane-less principal cannot satisfy.
+
+    Three facts are required, and the first is the one W-44 exists for:
+
+    1. an ACTIVE principal row for this team (or global);
+    2. the caller's own environment carries a session id the server attributes
+       to a pane (``pane.list``'s ``agent_session.value``, reported by the
+       PANE, not by the caller);
+    3. the OS account equals the designated principal.
+
+    A caller that fails (2) or (3) is refused ``pane_mismatch`` rather than
+    quietly demoted to "not a member": it is claiming a principal's authority,
+    and the design requires that refusal be audited, not swallowed. A caller
+    with no principal row at all gets ``None`` and falls through to every
+    existing gate unchanged - this branch grants nothing to anyone undesignated.
+    """
+    try:
+        if not (layout.session and layout.session.root.exists()):
+            return None
+        principal = env.get("HERDR_TEAM_PRINCIPAL") or env.get("HERDR_PRINCIPAL")
+        if not principal:
+            return None
+        registry = _superuser_designations.DesignationRegistry(layout.session)
+        designations = registry.find_active(principal=principal, team=resolved_team or "")
+        if not designations:
+            return None
+    except Exception:
+        # Fail closed: an unreadable registry grants nothing (same posture as
+        # the pane designation).
+        return None
+    # Fact 2: the server's own attribution. An agent's commands carry the
+    # harness session id, and pane.list reports which pane owns that id.
+    panes = _pane_rows(api)
+    session_ids = _compat.session_ids_in_env(env)
+    attributed = _compat.panes_for_session_ids(panes, session_ids) if session_ids else []
+    if not attributed:
+        _audit_principal(layout, resolved_team, "refused_principal_unconfirmed", None,
+                         {"principal": principal, "action": "refused_principal_unconfirmed",
+                          "reason": "no server-attributed session id"})
+        raise HerdrTeamError(
+            "pane_mismatch",
+            "a principal designation matches {!r}, but this process carries no session id the "
+            "server attributes to a pane, so it cannot be confirmed".format(principal),
+            EXIT_REFUSED,
+            {"principal": principal},
+        )
+    # Fact 3: same OS user as the designated principal.
+    owner = _state_root_owner()
+    if owner is None or owner != principal:
+        _audit_principal(layout, resolved_team, "refused_principal_account", None,
+                         {"principal": principal, "action": "refused_principal_account",
+                          "owner": owner or ""})
+        raise HerdrTeamError(
+            "pane_mismatch",
+            "a principal designation matches {!r}, but this process runs as {!r}, not the "
+            "designated principal".format(principal, owner),
+            EXIT_REFUSED,
+            {"principal": principal, "owner": owner or ""},
+        )
+    author = Author(AUTHOR_HUMAN, "superuser", VIA_OUTSIDE, False, team=resolved_team,
+                    tier=TIER_OUTSIDE, superuser=True)
+    author.origin = _base_origin(VIA_OUTSIDE, False, layout)
+    origin_extra = dict(author.origin or {})
+    origin_extra["designation_source"] = "principal"
+    origin_extra["principal"] = principal
+    origin_extra["pane_id"] = attributed[0] if len(attributed) == 1 else attributed
+    author.origin = origin_extra
+    author.reason = "designated superuser principal"
+    # An allowed act leaves a row too, at the same place a refusal does.
+    _audit_principal(layout, resolved_team, "designated_superuser_principal", author,
+                     {"action": "designated_superuser_principal", "principal": principal,
+                      "panes": attributed, "origin": "principal_designation"})
+    return author
+
+
 def _tier_outside(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str], as_human: bool = False) -> Author:
     resolved_team = _env_team(env, team)
     # W-16: the DESIGNATION is asked FIRST - before ``team_required``, before
@@ -1239,6 +1395,13 @@ def _tier_outside(env: Dict[str, str], layout: Layout, api: Any, team: Optional[
     designated = _designated_superuser_author(env, layout, api, resolved_team)
     if designated is not None:
         return designated
+    # W-51: a re-pane-surviving principal designation. Checked AFTER the pane
+    # designation (a live designated pane is the stronger, more specific fact)
+    # and BEFORE ``team_required``, for the same reason the pane designation
+    # moved there: a teamless principal must reach its own authority check.
+    principal_author = _principal_designation_author(env, layout, api, resolved_team)
+    if principal_author is not None:
+        return principal_author
     if resolved_team is None and not layout.env_socket.explicit and layout.state_root.team_dir is None:
         raise HerdrTeamError(
             "team_required",

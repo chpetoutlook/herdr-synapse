@@ -131,13 +131,13 @@ def _target(args: argparse.Namespace, author: Author, doc: Dict[str, Any], team_
         if layout is None:
             raise HerdrTeamError("cross_team_not_linked", "prompting team:{} needs an active link".format(other), EXIT_REFUSED, {"teams": [team_name, other]})
         _link, mine, _theirs = _links.require_endpoint(layout.session, team_name, other)
-        # Same rule as a board post across a link: the manager speaks for the
+        # Same rule as a board post across a link: a manager speaks for the
         # team; the operator, an operator delegation and a superuser always may.
         privileged = author.is_human or author.operator or author.superuser
-        if not (privileged or (author.is_member and author.name == mine)):
+        if not (privileged or (author.is_member and author.name in mine)):
             raise HerdrTeamError("queue_not_authorized",
-                                 "only {} speaks for {} across a link; ask it to relay".format(mine, team_name),
-                                 EXIT_REFUSED, {"manager": mine, "other": other, "author": author.name})
+                                 "only a manager of {} speaks for it across a link ({}); ask one to relay".format(team_name, ", ".join(mine)),
+                                 EXIT_REFUSED, {"managers": mine, "other": other, "author": author.name})
         return None, other
     member_or_raise(doc, name, team_name)
     return name, None

@@ -39,11 +39,14 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--context", type=int, default=_transcripts.DEFAULT_CONTEXT, metavar="CHARS", help="excerpt length around the match (default {})".format(_transcripts.DEFAULT_CONTEXT))
 
 
+def _manager_names(members: Sequence[Mapping[str, Any]]) -> List[str]:
+    return [str(member.get("name")) for member in members
+            if member.get("manager") and member.get("status") != "left" and member.get("kind") != "human"]
+
+
 def _manager_name(members: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    for member in members:
-        if member.get("manager") and member.get("status") != "left" and member.get("kind") != "human":
-            return str(member.get("name"))
-    return None
+    holders = _manager_names(members)
+    return holders[0] if holders else None
 
 
 def _agents(members: Sequence[Mapping[str, Any]]) -> Dict[str, Mapping[str, Any]]:
@@ -64,7 +67,7 @@ def scope(layout: Any, team_name: str, members: Sequence[Mapping[str, Any]], aut
         authority = "operator"
     elif own and getattr(author, "operator", False):
         authority = "delegate"
-    elif own and author.name == _manager_name(members):
+    elif own and author.name in _manager_names(members):
         authority = "manager"
     elif own:
         authority = "self"
@@ -75,7 +78,7 @@ def scope(layout: Any, team_name: str, members: Sequence[Mapping[str, Any]], aut
             raise HerdrTeamError(
                 "author_mismatch",
                 "a member searches only its own conversations; {} may search {}. Ask on the board instead.".format(
-                    "the operator or the manager ({})".format(manager) if manager else "the operator", ", ".join(others)),
+                    "the operator or a manager ({})".format(manager) if manager else "the operator", ", ".join(others)),
                 EXIT_REFUSED, {"action": "search", "author": author.name, "members": others, "manager": manager})
         wanted = [author.name]
     else:

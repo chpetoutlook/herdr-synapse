@@ -68,7 +68,8 @@ def gather(layout: Any, team_filter: Optional[str] = None, now: Optional[float] 
         if not isinstance(doc, dict):
             continue
         members = [m for m in doc.get("members") or [] if isinstance(m, dict) and m.get("kind") != "human" and m.get("status") != "left"]
-        manager = next((str(m.get("name")) for m in members if m.get("manager")), None)
+        managers = [str(m.get("name")) for m in members if m.get("manager")]
+        manager = managers[0] if managers else None
         live = _live_members(who, team_name)
         try:
             items = _ws.load_for_display(team)

@@ -156,13 +156,13 @@ def topology(layout: Any, team_name: str, doc: Dict[str, Any], who: Dict[str, An
     team = _safe(lambda: layout.team(team_name), None)
     colors = _safe(lambda: _author_colors(team), {})
     members: List[Dict[str, Any]] = []
-    manager = None
+    managers: List[str] = []
     for member in doc.get("members") or [] if isinstance(doc, dict) else []:
         if not isinstance(member, dict) or member.get("kind") == "human" or member.get("status") == "left":
             continue
         name = str(member.get("name") or "")
         if member.get("manager"):
-            manager = name
+            managers.append(name)
         row = live.get(name) or {}
         members.append({
             "name": name, "role": member.get("role"), "kind": member.get("kind"), "profile": member.get("profile"),
@@ -171,7 +171,10 @@ def topology(layout: Any, team_name: str, doc: Dict[str, Any], who: Dict[str, An
         })
     linked = _safe(lambda: _links.summary(layout.session, team_name), [])
     links = [{"team": row.get("team"), "state": row.get("state"), "manager": row.get("manager")} for row in linked if isinstance(row, dict)]
-    return {"team": team_name, "manager": manager, "members": members, "links": links}
+    # ``manager`` stays the primary (the first designated one) for the surfaces
+    # that show one name; ``managers`` is the whole set a co-managed team has.
+    return {"team": team_name, "manager": managers[0] if managers else None,
+            "managers": managers, "members": members, "links": links}
 
 
 def _who_with_live_states(layout: Any, team_name: str, doc: Dict[str, Any], api: Any) -> Dict[str, Any]:

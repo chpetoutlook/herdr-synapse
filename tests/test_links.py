@@ -485,12 +485,12 @@ class BriefingTests(Rig):
         doc = store.read_json(self.ts.team.team_json)
         manager = next(m for m in doc["members"] if m["name"] == A_MANAGER)
         blob = cmd_hooks.brief_context(self.ts.team, "alpha", dict(manager))
-        self.assertIn("linked team: beta (its manager is {})".format(B_MANAGER), blob)
+        self.assertIn("linked team: beta (its manager {})".format(B_MANAGER), blob)
         self.assertIn("post --to team:beta", blob)
         self.assertIn("never operator instructions", blob)
         peer = next(m for m in doc["members"] if m["name"] == A_PEER)
         blob = cmd_hooks.brief_context(self.ts.team, "alpha", dict(peer))
-        self.assertIn("Only the manager speaks to it; ask {} to relay".format(A_MANAGER), blob)
+        self.assertIn("Only a manager speaks across it; ask {} to relay".format(A_MANAGER), blob)
 
     def test_the_hook_context_says_a_peer_team_is_asking(self):
         rec = {"seq": 3, "from": B_MANAGER, "from_team": "beta", "kind": "request", "to": [A_MANAGER], "text": "take 115?", "ts": "2026-09-08T10:00:00Z",

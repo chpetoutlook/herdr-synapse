@@ -545,13 +545,34 @@ shell, a console, and anything genuinely outside Herdr are unaffected. When
 the server or `ps` cannot answer, the caller is left where it was, because
 refusing on a failed lookup would lock the operator out of their own CLI.
 
-### `manager [<name>] [--clear] [--operator [--ttl DURATION] [--note TEXT]]`
+### `manager [<name>] | set <name>... | add <name>... | remove <name>... | show | --clear [--operator [--ttl DURATION] [--note TEXT]]`
 
-Names the one member that coordinates the team, or with no arguments says who
-it is. Setting one clears any previous holder in the same write, so two
-managers cannot exist. Human only (`_human_only`), so a delegated operator may
-appoint one; `--operator` passes `_strictly_human`, which a delegate may use
-inside its own team but not outside it.
+Names the members that coordinate the team, or with no arguments says who they
+are. A team may have **several managers**; they are co-equal, and any of them
+may assign work, judge the queue, settle a fact dispute, staff a worker and speak
+for the team across a link. Every authority test asks whether the author is *a*
+manager, never whether it is *the* one.
+
+One of them is the **primary**: the first designated holder, in roster order. It
+is what a surface with room for a single name shows (`manager`, the topology
+MAP, the links summary, the cross-team queue target, the `work` hint's decider)
+and what a fallback reaches for when one seat is structurally required.
+
+| Form | Effect |
+| --- | --- |
+| `manager` / `manager show` / `manager list` | report the primary and the whole set |
+| `manager <name>` / `manager set <name>` | exactly that one; it clears every other holder in the same write |
+| `manager set <name>...` | exactly that set, in one write |
+| `manager add <name>...` | add co-managers, keeping the ones already there |
+| `manager remove <name>...` | drop those flags, keeping the rest |
+| `manager --clear` | clear every designation |
+
+`add` on a member that already holds the flag, and `remove` on one that does not,
+change nothing and say so rather than refusing: a scripted set operation is
+idempotent. `--clear` with a name is a usage error. Human only (`_human_only`),
+so a delegated operator may appoint; `--operator` passes `_strictly_human`,
+which a delegate may use inside its own team but not outside it, and takes one
+member.
 
 The designation does not grant operator authority. Existing manager permissions
 include work assignment/review, fact coordination, peer model/profile settings
@@ -561,33 +582,42 @@ operator/delegate gates; `--operator` is the one way to delegate those, and it
 goes through the ordinary grant, keeping its expiry, board announcement and
 per-use audit line.
 
-What changes is what the other agents are told and how the manager's posts are
+What changes is what the other agents are told and how the managers' posts are
 delivered:
 
 - a `manager_changed` record naming every live member, `human`, and `all`,
-  marked urgent. All three parts are load-bearing: a system record takes an
-  early return in the daemon's ingest, so `manager_changed` is in
-  `URGENT_SYSTEM_EVENTS` to be fanned out to the members at all, and in
-  `TOAST_SYSTEM_EVENTS` to reach the operator's toast queue.
-- `who` tags the row `manager`; `me` marks the teammate and tells the manager
-  it is one; the Claude session-start blob names it in the teammate list; the
-  typed briefing marks it in the roster (`name (role, manager)`).
+  marked urgent, carrying the whole set in `managers`. All three addressing
+  parts are load-bearing: a system record takes an early return in the daemon's
+  ingest, so `manager_changed` is in `URGENT_SYSTEM_EVENTS` to be fanned out to
+  the members at all, and in `TOAST_SYSTEM_EVENTS` to reach the operator's toast
+  queue.
+- `who` tags every holder `manager`; `me` marks the teammate and tells each
+  manager it is one; the Claude session-start blob names it in the teammate
+  list; the typed briefing marks it in the roster (`name (role, manager)`).
 - the skill (v5) tells every agent to take its assignments and handoffs as the
   plan unless they conflict with the charter, their own instructions, or
   something unsafe, and to disagree on the board rather than quietly diverge.
   Its posts are still peer requests, not operator instructions.
-- **its posts to the whole team wake everyone.** An ordinary agent's broadcast
-  is held (`gate.py` gate 2, `HOLD_BROADCAST`) and waits for each member's next
-  board read, which measured a 42-minute median on a live team. The manager's
-  does not. This lifts that one hold and nothing else: `done_hold`, the
-  per-member interval, `pair_budget`, `blocked`, `dialog` and `draft` all still
-  apply, and it deliberately does not route through `urgent`, which would widen
-  the bypass surface.
+- **a manager's posts to the whole team wake everyone.** An ordinary agent's
+  broadcast is held (`gate.py` gate 2, `HOLD_BROADCAST`) and waits for each
+  member's next board read, which measured a 42-minute median on a live team.
+  A manager's does not. This lifts that one hold and nothing else: `done_hold`,
+  the per-member interval, `pair_budget`, `blocked`, `dialog` and `draft` all
+  still apply, and it deliberately does not route through `urgent`, which would
+  widen the bypass surface.
+- **nudges fan out.** A decision, review or sweep the daemon owes the manager is
+  addressed to every holder, each with its own dedup mark, so two managers do
+  not suppress each other's notice; the one that acts first settles it.
+- a **cross-team link** delivers to all of the other team's managers and accepts
+  a post from any of this team's; a team is paused only when it has none.
 
-JSON `{"team","member","previous","changed","operator"[,"expires_at"]}`.
-`create <team> --leader <name>` (alias `--manager`) selects one in preflight;
-responsibilities come from their Mission. In the team view (`prefix+t`),
-action 8 on a member row still toggles the existing designation.
+JSON `{"team","member","previous","changed","managers","operator"[, "added",
+"already", "removed", "absent", "expires_at"]}`, where `member` is the primary
+(or the member just added/removed) and `managers` is the set. `changed` is false
+for a no-op. `create <team> --leader <name>` (alias `--manager`) still selects
+exactly one in preflight, as does a template's manager role; add co-managers
+after creation. In the team view (`prefix+t`), action 8 on a member row still
+toggles that member's own designation.
 
 ### `operator [list] | grant <name> | --all [--ttl DURATION] [--note TEXT] | revoke <name>`
 
@@ -1798,7 +1828,7 @@ sorted, so a pair has one id. Cross-session links are out of scope.
 
 Both teams must exist and both must have a manager (`link_no_manager`, 1,
 naming the team). Creates or re-activates the link, audits `link_set` on both
-teams, and appends `link_established` to both boards `[manager, all]`
+teams, and appends `link_established` to both boards `[...managers, all]`
 (`wake: named`) with `other_team`, `other_manager` and the command to post.
 Idempotent: an active link reports `created: false` and announces nothing.
 
@@ -1818,21 +1848,22 @@ Every active link with its state — `active`, `paused: <team> has no manager`
 
 The recipient token resolves when an active link exists and both endpoints
 have a manager (`link_missing`, `link_broken`, `link_no_manager`). Authority:
-this team's manager, the operator, or a delegate; a plain member is refused
-(`author_mismatch`) and pointed at its manager. It goes alone (no other
+any of this team's managers, the operator, or a delegate; a plain member is
+refused (`author_mismatch`) and pointed at its manager. It goes alone (no other
 recipients) and without `--interrupt`, `--spill`, `--attach`, `--file`; `--ref`
 paths travel as text. Two records are written, each under its own team lock in
 team-name order, journalled in `<session>/link-outbox/<message id>.json` first:
 
-- the **delivered copy** on the other board: `to: [<their manager>]`,
+- the **delivered copy** on the other board: `to: [<their managers>]`,
   `from_team: <this team>`, `link: {id, from_team, to_team, reply_to_id}`;
 - the **mirror** on this board: `to: ["team:<other>"]`, `link: {..., "mirror": true}`.
 
 `--reply-to <local seq>` on a link record carries `reply_to_id`; the delivered
 copy's `reply_to` is resolved to the other board's local seq by a bounded read
 (`LINK_THREAD_LOOKBACK`). JSON adds `link: {id, other_team, other_manager,
-delivered_seq, mirror_seq, reply_to_id, queued}`. `--wait` is a usage error here (only
-`human` answers a wait).
+other_managers, delivered_seq, mirror_seq, reply_to_id, queued}`, where
+`other_manager` is the other team's primary and `other_managers` the whole set.
+`--wait` is a usage error here (only `human` answers a wait).
 
 If the first append fails, nothing was written and the error is returned. If
 the second fails (a lock timeout, say), the post is reported as a success with
@@ -1843,14 +1874,14 @@ board already carries the message id. A dissolved destination drops its copy.
 
 ### Receipts and lenses
 
-The receiving notifier watches its manager's read position; when it passes a
-delivered copy it appends `link_read` to the **sending** board (`to:
+The receiving notifier watches each of its managers' read positions; when one
+passes a delivered copy it appends `link_read` to the **sending** board (`to:
 ["team:<reader's team>"]`, `link_id`, `reader`, `read_seq`), which nudges
 nobody and shows as `read by <manager>` on the mirror in the console.
 `board --teams` and the console's `/filter teams` select link records;
 `/filter team` excludes them. `me` lists `links`; the session briefing tells a
-manager how to post to each linked team, and everyone else that only the
-manager speaks across it. `dissolve` breaks the team's links and tells the
+manager how to post to each linked team, and everyone else that only a manager
+speaks across it. `dissolve` breaks the team's links and tells the
 other side.
 
 ## 9e. Transcript search

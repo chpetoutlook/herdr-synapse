@@ -71,7 +71,11 @@ def lines(
     teams = sorted(rosters)
     for team_index, team in enumerate(teams):
         members = _active_members(rosters, team)
-        manager = managers.get(team)
+        holders = [str(member.get("name")) for member in members
+                   if member.get("name") and member.get("manager")]
+        # ``managers`` carries the primary (the single name the link rows show);
+        # a co-managed team has more than one, and every one of them is a manager.
+        manager = managers.get(team) or (holders[0] if holders else None)
         by_name = {str(member.get("name")): member for member in members if member.get("name")}
         out.append("+-- TEAM {}".format(team))
         if manager:
@@ -79,12 +83,17 @@ def lines(
             out.append("|   * MANAGER {}{}".format(manager, _member_suffix(member, (live_by_team.get(team) or {}).get(str(manager)))))
         else:
             out.append("|   ! MANAGER not set")
-        peers = [member for member in members if str(member.get("name") or "") != str(manager or "")]
-        for index, member in enumerate(peers):
-            branch = "`--" if index == len(peers) - 1 else "+--"
+        rows: List[Any] = [("MANAGER", str(name), by_name.get(str(name)) or {"name": name})
+                           for name in holders if str(name) != str(manager or "")]
+        for member in members:
             name = str(member.get("name") or "?")
-            out.append("|   {} MEMBER {}{}".format(branch, name, _member_suffix(member, (live_by_team.get(team) or {}).get(name))))
-        if not peers:
+            if name in holders:
+                continue
+            rows.append(("MEMBER", name, member))
+        for index, (kind, name, member) in enumerate(rows):
+            branch = "`--" if index == len(rows) - 1 else "+--"
+            out.append("|   {} {} {}{}".format(branch, kind, name, _member_suffix(member, (live_by_team.get(team) or {}).get(name))))
+        if not rows:
             out.append("|   `-- (no other members)")
         if team_index != len(teams) - 1:
             out.append("|")

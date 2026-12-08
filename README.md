@@ -1384,20 +1384,26 @@ route and makes the sanctioned one explicit and revocable.
 
 ## The team manager
 
-The leader uses the existing manager designation, one per team. Every new
-team requires a choice: the wizard asks after the team folder, and fresh CLI
-creation requires `--leader NAME` (alias `--manager`) or a template with a
-uniquely matching manager role. `role:ROLE` selects a unique role; a bare
-name must be the member's final name, not its role. This also applies when
-`create --reuse` names a team that does not exist yet.
+The leader uses the existing manager designation. Every new team requires a
+choice: the wizard asks after the team folder, and fresh CLI creation requires
+`--leader NAME` (alias `--manager`) or a template with a uniquely matching
+manager role. `role:ROLE` selects a unique role; a bare name must be the
+member's final name, not its role. This also applies when `create --reuse` names
+a team that does not exist yet.
 
-Configure the leader's responsibilities per team through its canonical
-Mission: edit it in the wizard, pass `--brief NAME="..."`, or supply a full
+A team may have **more than one manager**. They are co-equal: any of them may
+assign work, rule on it, judge the queue, settle a fact dispute, staff a worker,
+and speak for the team across a link. There is still a *primary* — the first
+designated one, in roster order — for the surfaces with room for a single name
+(`manager`, the topology map, the links summary, the `work` hint's decider).
+
+Configure a leader's responsibilities per team through its canonical Mission:
+edit it in the wizard, pass `--brief NAME="..."`, or supply a full
 `--instructions NAME=TEXT` document with a `## Mission` section. Explicit
 instructions take precedence over a short brief. The wizard prefills an
 empty leader Mission with “Coordinate work, track blockers and evidence,
 and report progress to the operator.” These duties are guidance, not
-enforced permission limits: the leader keeps existing manager coordination
+enforced permission limits: a manager keeps existing manager coordination
 permissions, but selection grants no operator delegation and injects no native
 goal command. Model and profile selection remain the usual member controls.
 
@@ -1407,32 +1413,37 @@ and swapping preserve its designation, including none. You can still change
 or clear it explicitly; a failed or unavailable leader is not silently replaced.
 
 ```bash
-herdr-synapse manager                       # who is it
-herdr-synapse manager vuln-hunt-manager     # set it; the team is told
+herdr-synapse manager                       # who is it: the primary and the whole set
+herdr-synapse manager vuln-hunt-manager     # set exactly one; the team is told
+herdr-synapse manager add vuln-hunt-coord   # a co-manager, beside the ones already there
+herdr-synapse manager remove vuln-hunt-coord  # drop that one, keep the rest
 herdr-synapse manager --clear               # explicitly leave an existing team without a leader
 herdr-synapse manager vuln-hunt-manager --operator --ttl 12h
 ```
 
-`prefix+t`, Enter on a member, action 8 toggles it. Setting one clears any
-previous holder in the same write.
+`prefix+t`, Enter on a member, action 8 adds that member as a co-manager or
+drops its own flag — it never clears everybody's. `manager NAME` (and
+`manager set NAME`) still sets exactly one and clears the rest in the same
+write.
 
 Every member gets a board record naming it, and you get a toast. From then on
-`who` shows a `manager` tag, `me` marks it in the teammate list, the teams
-view marks it `★`, and each agent's briefing carries it. The skill tells them:
-take its assignments and handoffs as the plan unless they conflict with the
-charter, their own instructions, or something unsafe, and if they disagree,
-say so on the board rather than quietly doing something else.
+`who` shows a `manager` tag on every holder, `me` marks them in the teammate
+list, the teams view marks them `★`, and each agent's briefing carries them. The
+skill tells them: take a manager's assignments and handoffs as the plan unless
+they conflict with the charter, their own instructions, or something unsafe,
+and if they disagree, say so on the board rather than quietly doing something
+else.
 
 Two things it is not. It is **not the operator**: the charter, the team rules
 and anyone's instructions stay yours, and `--operator` is the separate,
-expiring, audited way to lend those. And its posts are **still peer requests**,
-not commands. Alongside its existing coordination permissions, a post it
-addresses to the whole team queues every teammate for an idle-gated nudge,
-just as a human broadcast does, while an ordinary peer's broadcast waits for
-the next read; it is also
-the team's voice across a link to another team. Nothing
-else about delivery changes: a blocked agent, an open dialog, a draft on the
-prompt line and every rate limit still hold it.
+expiring, audited way to lend those. And a manager's posts are **still peer
+requests**, not commands. Alongside its existing coordination permissions, a post
+a manager addresses to the whole team queues every teammate for an idle-gated
+nudge, just as a human broadcast does, while an ordinary peer's broadcast waits
+for the next read; the managers are also the team's voice across a link to
+another team (any of them may speak, and a delivered copy wakes all of them).
+Nothing else about delivery changes: a blocked agent, an open dialog, a draft on
+the prompt line and every rate limit still hold it.
 
 ## Work items
 

@@ -434,6 +434,11 @@ SYSTEM_EVENTS = (
     # same entry was missing for ``document_sync_error`` until 0.22.1 for the
     # same reason: an event is not postable because a caller posts it.
     "work_cache_diverged",
+    # 0.24.1: direct_prompt delivery receipt -- the fallback path's notice that
+    # a prompt was delivered directly to a pane. Without this entry the record
+    # was refused ("system record needs a known event") and the delivery audit
+    # trail was lost (opencode-1-7vi).
+    "direct_prompt",
 )
 #: Every key of a stored record in file order (docs/cli.md section 10).
 RECORD_KEYS = (

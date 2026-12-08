@@ -57,10 +57,13 @@ def require_manager(team: roster.Team, author: Any) -> None:
         if row is not None and row.status not in ("left", "missing"):
             return
     manager = team.manager()
-    if (manager is None or not author.verified or author.team != team.team or author.name != manager.name
-            or author.terminal_id != manager.terminal_id or author.generation != manager.generation
-            or manager.status not in ("active", "starting")):
-        raise HerdrTeamError("staffing_authority", "staffing needs the current verified manager or the operator", EXIT_REFUSED)
+    verified = (author.verified and author.team == team.team
+                and any(author.name == holder.name and author.terminal_id == holder.terminal_id
+                        and author.generation == holder.generation
+                        and holder.status in ("active", "starting")
+                        for holder in team.managers()))
+    if manager is None or not verified:
+        raise HerdrTeamError("staffing_authority", "staffing needs a current verified manager of this team, or the operator", EXIT_REFUSED)
 
 
 def routes(values: Sequence[str]) -> List[str]:
@@ -183,7 +186,9 @@ def reserve(paths: Any, author: Any, request_id: str, name: str, role: str, chos
             raise HerdrTeamError("staffing_capacity", "autonomous worker capacity is full (ambiguous starts also count)", EXIT_REFUSED)
         if team.find(name):
             raise HerdrTeamError("name_taken", "worker name is already in the roster; existing agents are not adopted", EXIT_REFUSED)
-        manager = team.manager()
+        holders = team.managers()
+        acting = next((holder for holder in holders if holder.name == getattr(author, "name", None)), None)
+        manager = acting or (holders[0] if holders else None)
         record = {"request_id": request_id, "signature": signature, "name": name, "role": role,
                   "selection": copy.deepcopy(chosen), "mission": mission, "acceptance": acceptance, "work_id": work_id,
                   "manager": {"name": manager.name, "terminal_id": manager.terminal_id, "generation": manager.generation} if manager else None,
@@ -277,12 +282,13 @@ def control_guard(doc: Dict[str, Any], member: Dict[str, Any], record: Dict[str,
     team = roster.Team.from_json(doc)
     launch_guard(team, member, starting=starting)
     if record.get("from") != "human":
-        manager = team.manager()
         actor = (record.get("from"), record.get("from_terminal"), record.get("from_gen"))
         self_change = member.get("status") not in ("left", "missing") and actor == (member.get("name"), member.get("terminal_id"), member.get("generation"))
-        manager_change = bool(manager and manager.status in ("active", "starting") and actor == (manager.name, manager.terminal_id, manager.generation))
+        manager_change = any(holder.status in ("active", "starting")
+                             and actor == (holder.name, holder.terminal_id, holder.generation)
+                             for holder in team.managers())
         if not (manager_change or self_change):
-            raise HerdrTeamError("staffing_authority", "queued control is not from the current manager", EXIT_REFUSED)
+            raise HerdrTeamError("staffing_authority", "queued control is not from a current manager", EXIT_REFUSED)
     selected = attempts(team)[member["staffing"]["request_id"]]["selection"]
     for key in ("kind", "model", "effort", "profile"):
         if control.get(key) is not None and control.get(key) != selected.get(key):

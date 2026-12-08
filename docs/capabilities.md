@@ -532,11 +532,39 @@ One leader is required when creating a fresh team, using `create --leader`
 (alias `--manager`) or a uniquely matching template manager role. The wizard
 asks which member and uses their editable Mission for responsibilities.
 Existing/cleared teams may still have none; add/reuse omission/restore do not
-elect or migrate one. Identity remains `Member.manager`, set by `herdr-synapse manager
-<name>` and toggled by action 8 in the team view. At most
-one holder, enforced by the setter: the write that sets one clears every other.
-A boolean on the member rather than a name in team config, so a rename carries
-it and a removal drops it with no stale name to clean up.
+elect or migrate one. Identity remains `Member.manager`, set by `herdr-synapse
+manager <name>` and toggled by action 8 in the team view. A boolean on the member
+rather than a name in team config, so a rename carries it and a removal drops it
+with no stale name to clean up.
+
+**A team may have several managers.** The flag has always been per member; what
+changed is that the code stopped assuming at most one of them is true. A team is
+coordinated jointly: any manager may assign work, rule on it, judge its queue,
+answer a fact dispute, staff a worker and speak for the team across a link. That
+is the authority test everywhere — membership in the set, never equality with a
+single name.
+
+There is still one *primary*: the first designated holder, in roster order. It
+is what the surfaces that have room for one name show (`manager()`, the topology
+MAP, the links summary, the cross-team queue target, the `work` hint's decider
+name) and what a fallback reaches for when a single seat is structurally
+required.
+
+```bash
+herdr-synapse manager <name>          # exactly one (the older meaning: sets, clears the rest)
+herdr-synapse manager set <name>...   # the whole set, in one write
+herdr-synapse manager add <name>...   # co-managers, keeping the ones already there
+herdr-synapse manager remove <name>...  # drop the flag, keep the rest
+herdr-synapse manager --clear         # nobody coordinates
+herdr-synapse manager                 # show: the primary and the whole set
+```
+
+`manager add` on someone who is already a manager changes nothing and announces
+nothing; `manager remove` on someone who is not one reports the name rather than
+refusing. Both are `_human_only`, like `set`; `--operator` still passes
+`_strictly_human`, one member at a time. The `manager_changed` record names every
+manager, every member, `human` and `all`, and carries the whole set in `managers`
+so nothing has to re-derive it from the roster.
 
 Responsibilities are guidance, not enforced permission profiles. Existing
 manager coordination rights remain; it confers no operator authority.
@@ -550,12 +578,13 @@ What it changes:
 
 | Surface | What it shows |
 | --- | --- |
-| Board | one urgent `manager_changed` naming every member, `human` and `all` |
-| `who` | a `manager` tag beside `acts as operator` |
-| `me` | the teammate is marked; the manager is told it is one |
+| Board | one urgent `manager_changed` naming every member, `human` and `all`, carrying the whole manager set |
+| `who` | a `manager` tag beside `acts as operator`, on every holder |
+| `me` | the teammate is marked; each manager is told it is one |
 | Session-start (Claude) | `name (role, kind, team manager)` in the teammate list |
 | Typed briefing | `name (role, manager)` in the roster, dropped first if the 400-char budget bites |
 | Skill v5 | take its assignments as the plan; disagree on the board; it is not the operator |
+| Nudges | fanned out to every manager, each with its own dedup mark, so a decision waiting on one is seen by all |
 
 **Delivery.** A post addressed to the whole team is held by gate 2
 (`HOLD_BROADCAST`) unless urgent, so an ordinary agent's broadcast waits for
@@ -571,10 +600,14 @@ fans it out to the members, and `TOAST_SYSTEM_EVENTS` puts it in the operator's
 toast queue. Both were missing on the first cut, and the result was a record
 that existed on the board and reached nobody.
 
-**Verified**: `tests/test_manager.py` (model round-trip, the single-holder
-invariant, the authority split, the record's addressing and urgency, both
-delivery halves, the gate lifting only the broadcast hold, the briefing budget,
-`who`/`me`/hooks/picker). Live on `clickhouse-hunt`.
+**Verified**: `tests/test_manager.py` (model round-trip, the authority split, the
+record's addressing and urgency, both delivery halves, the gate lifting only the
+broadcast hold, the briefing budget, `who`/`me`/hooks/picker) and
+`tests/test_multi_manager.py` (the set: add/remove/set/clear, the primary versus
+`managers()`, a co-manager assigning, ruling, reviewing and staffing, the verdict
+holder skipping the owner, link endpoints, the daemon's fan-out). Live on
+`clickhouse-hunt` (one manager) and `git` (co-managed: `git-deep3` and
+`git-deep4`).
 
 ## 5c. Coming back from a compaction
 

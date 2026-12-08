@@ -38,18 +38,20 @@ from herdr_team.identity import Author, audit
 CLI = "herdr-synapse"
 
 
+def _managers(doc: Dict[str, Any]) -> List[str]:
+    return [str(member.get("name")) for member in agent_members(doc) if member.get("manager")]
+
+
 def _manager(doc: Dict[str, Any]) -> Optional[str]:
-    for member in agent_members(doc):
-        if member.get("manager"):
-            return str(member.get("name"))
-    return None
+    holders = _managers(doc)
+    return holders[0] if holders else None
 
 
 def _may_override(author: Author, doc: Dict[str, Any], state: Optional[F.State] = None, fact_id: Optional[str] = None) -> bool:
-    """The operator, a delegate, or the manager; but never a manager overriding the other side of its own dispute."""
+    """The operator, a delegate, or a manager; but never a manager overriding the other side of its own dispute."""
     if author.trusted_human or getattr(author, "operator", False):
         return True
-    if not (author.is_member and author.verified and _manager(doc) == author.name):
+    if not (author.is_member and author.verified and author.name in _managers(doc)):
         return False
     if state is not None and fact_id is not None and fact_id in state.facts:
         for dispute_id in state.facts[fact_id].disputes:
@@ -116,8 +118,8 @@ def dispute_notice(layout: Any, team: Any, doc: Dict[str, Any], state: F.State, 
     extra = {"dispute": dispute.id, "facts": list(dispute.facts), "mode": dispute.mode}
     if dispute.mode == F.MODE_OBSERVE:
         return _announce(layout, team, "fact_disputed", "{}: members disagree about {}: {}. Resolve with: {} fact resolve {} --keep <fact>".format(dispute.id, subject, claims, CLI, dispute.id), ["human"], extra)
-    manager = _manager(doc)
-    decider = manager if manager and manager not in authors else "human"
+    manager = next((name for name in _managers(doc) if name not in authors), None)
+    decider = manager or "human"
     if dispute.mode == F.MODE_DEBATE:
         text = ("{}: you disagree about {}: {}. Settle it between you on the board: concede with {} fact retire <your fact>, "
                 "or refine yours with {} fact add \"...\" --about \"{}\" --attribute \"{}\" --supersedes <your fact>. "
@@ -215,7 +217,7 @@ def _retire(args: argparse.Namespace) -> int:
     for dispute in settled:
         how = "conceded" if dispute.resolved_by == "concession" else "was retired by {}".format(dispute.resolved_by)
         _announce(layout, team, "fact_resolved", "{} settled: {} {}; {} stands".format(dispute.id, fact.id, how, ", ".join(dispute.keep) or "nothing"),
-                  [state.facts[f].author for f in dispute.facts if f in state.facts] + [_manager(doc)], {"dispute": dispute.id, "keep": dispute.keep})
+                  [state.facts[f].author for f in dispute.facts if f in state.facts] + _managers(doc), {"dispute": dispute.id, "keep": dispute.keep})
     return emit(args, {"team": team_name, "fact": fact.to_json(state.disputes), "record_seq": seq, "settled": [d.id for d in settled]}, "{} retired".format(fact.id))
 
 
@@ -227,12 +229,17 @@ def _resolve(args: argparse.Namespace) -> int:
     if dispute is None:
         raise HerdrTeamError("dispute_not_found", "no dispute {}".format(dispute_id), EXIT_REFUSED, {"id": dispute_id})
     parties = {state.facts[f].author for f in dispute.facts if f in state.facts}
-    manager = _manager(doc)
-    allowed = author.trusted_human or getattr(author, "operator", False) or (author.is_member and author.verified and author.name == manager and author.name not in parties)
+    managers = _managers(doc)
+    # Any manager who is not a party may settle it: a co-manager is as much the
+    # team's decider as the primary one, and the party rule is what keeps a
+    # dispute from being decided by the member who is in it.
+    decider = next((name for name in managers if name not in parties), None)
+    allowed = author.trusted_human or getattr(author, "operator", False) or (
+        author.is_member and author.verified and author.name in managers and author.name not in parties)
     if not allowed:
         audit(layout, team_name, "author_mismatch", author, {"action": "fact resolve", "id": dispute_id})
-        raise HerdrTeamError("author_mismatch", "a dispute is settled by the manager (when it is not a party) or the operator; a party concedes with: {} fact retire <its fact>".format(CLI),
-                             EXIT_REFUSED, {"id": dispute_id, "manager": manager, "parties": sorted(parties)})
+        raise HerdrTeamError("author_mismatch", "a dispute is settled by a manager (when it is not a party) or the operator; a party concedes with: {} fact retire <its fact>".format(CLI),
+                             EXIT_REFUSED, {"id": dispute_id, "manager": decider, "managers": managers, "parties": sorted(parties)})
     if args.keep_both:
         keep = list(dispute.facts)
     elif args.retire_all:
@@ -244,7 +251,7 @@ def _resolve(args: argparse.Namespace) -> int:
     audit(layout, team_name, "fact_resolve", author, {"id": dispute_id, "keep": keep})
     seq = _announce(layout, team, "fact_resolved", "{} resolved by {}: {} {}{}".format(
         dispute_id, author.name, "kept " + ", ".join(keep) if keep else "retired every claim", "" if not dispute.facts else "(of {})".format(", ".join(dispute.facts)), "; " + reason if reason else ""),
-        sorted(parties) + [manager], {"dispute": dispute_id, "keep": keep})
+        sorted(parties) + managers, {"dispute": dispute_id, "keep": keep})
     return emit(args, {"team": team_name, "dispute": dispute.to_json(), "record_seq": seq}, "{} resolved: {}".format(dispute_id, "kept " + ", ".join(keep) if keep else "nothing kept"))
 
 

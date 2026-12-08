@@ -82,12 +82,15 @@ def _require_operator(layout: Any, author: Any, action: str, team: Optional[str]
     raise HerdrTeamError("author_mismatch", message, EXIT_REFUSED, {"action": action, "author": author.name, "via": author.via})
 
 
-def _manager_of(layout: Any, team: str) -> Optional[str]:
+def _managers_of(layout: Any, team: str) -> List[str]:
     doc = store.read_json(layout.team(team).team_json, default=None)
-    for member in (doc.get("members") if isinstance(doc, dict) else None) or []:
-        if isinstance(member, dict) and member.get("manager") and member.get("status") != "left" and member.get("kind") != "human":
-            return str(member.get("name"))
-    return None
+    return [str(member.get("name")) for member in ((doc.get("members") if isinstance(doc, dict) else None) or [])
+            if isinstance(member, dict) and member.get("manager") and member.get("status") != "left" and member.get("kind") != "human"]
+
+
+def _manager_of(layout: Any, team: str) -> Optional[str]:
+    holders = _managers_of(layout, team)
+    return holders[0] if holders else None
 
 
 def show_scope(layout: Any, author: Any) -> Tuple[str, Optional[str]]:
@@ -97,7 +100,7 @@ def show_scope(layout: Any, author: Any) -> Tuple[str, Optional[str]]:
     if author.is_member and author.verified and author.team:
         if getattr(author, "operator", False):
             return "delegate", str(author.team)
-        if _manager_of(layout, str(author.team)) == author.name:
+        if author.name in _managers_of(layout, str(author.team)):
             return "manager", str(author.team)
     audit(layout, author.team, "author_mismatch", author, {"action": "watch show"})
     message = authority_refusal("watch show", author) if author.is_human else (

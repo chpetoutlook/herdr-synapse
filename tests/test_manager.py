@@ -324,8 +324,8 @@ class PublishedTests(unittest.TestCase):
         from herdr_team import paths as _paths
 
         text = _paths.skill_file().read_text(encoding="utf-8")
-        self.assertIn("team manager", text)
-        self.assertIn("It is not the operator", text)
+        self.assertIn("team managers", text, "the skill names the seats, plural, since a team may have several")
+        self.assertIn("is not the operator", text, "a manager is not the operator, however many there are")
         self.assertIn("request from a peer", text, "the peer rule still stands")
 
 
@@ -369,13 +369,23 @@ class PickerTests(unittest.TestCase):
         self.assertIn("member_manager", picker.ACTION_INTENTS)
         self.assertIn(("manager", "make it the team manager"), tui_model.ACTION_OPTIONS)
         self.assertIsNone(tui_model.action_label("manager", {"name": "x"}))
-        self.assertIn("clears", tui_model.action_label("manager", {"name": "x", "manager": True}))
+        self.assertIn("drops its own", tui_model.action_label("manager", {"name": "x", "manager": True}))
         set_intent = tui_model.Intent("member_manager", {"team": "alpha", "member": MANAGER, "clear": False})
         self.assertEqual(picker.action_args(set_intent), ["--team", "alpha", "manager", MANAGER])
         clear_intent = tui_model.Intent("member_manager", {"team": "alpha", "member": MANAGER, "clear": True})
         self.assertEqual(picker.action_args(clear_intent), ["--team", "alpha", "manager", "--clear"])
-        self.assertIn("no longer the team manager", picker.action_success_status(clear_intent, {}))
-        self.assertIn("is the team manager", picker.action_success_status(set_intent, {}))
+        self.assertIn("no longer a team manager", picker.action_success_status(clear_intent, {}))
+        self.assertIn("is a team manager", picker.action_success_status(set_intent, {}))
+
+    def test_the_row_toggle_adds_or_drops_that_member_only(self):
+        # A team may be co-managed, so the same row cannot mean "clear everybody":
+        # a holder toggles its own flag off, a non-holder joins as a co-manager.
+        add = tui_model.Intent("member_manager", {"team": "alpha", "member": PEER, "add": True})
+        self.assertEqual(picker.action_args(add), ["--team", "alpha", "manager", "add", PEER])
+        drop = tui_model.Intent("member_manager", {"team": "alpha", "member": MANAGER, "remove": True})
+        self.assertEqual(picker.action_args(drop), ["--team", "alpha", "manager", "remove", MANAGER])
+        self.assertIn("no longer a team manager", picker.action_success_status(drop, {}))
+        self.assertNotIn("every other designation", picker.action_success_status(drop, {}))
 
     def test_the_tree_row_carries_and_shows_it(self):
         member = tui_model.tree_member({"name": MANAGER, "role": "r", "kind": "codex", "manager": True})

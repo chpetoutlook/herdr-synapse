@@ -701,8 +701,8 @@ def _add_create_arguments(parser: argparse.ArgumentParser) -> None:
                         help="turn this team's whiteboard canvas on before its members start (a canvas is per team; the operator or a delegate)")
     parser.add_argument("--member-permissions", action="append", default=[], metavar="NAME|ROLE=MODE", help="per-member yolo/native override; repeat as needed")
     leader = parser.add_mutually_exclusive_group()
-    leader.add_argument("--leader", dest="manager", metavar="NAME|role:ROLE", help="required for a new team unless its template selects one; duties come from this member's Mission (operator/delegate)")
-    leader.add_argument("--manager", dest="manager", metavar="NAME|role:ROLE", help="alias for --leader; existing manager permissions, not operator authority")
+    leader.add_argument("--leader", dest="manager", metavar="NAME|role:ROLE|self", help="required for a new team unless its template selects one; duties come from this member's Mission (operator/delegate); 'self' names the creator (D10)")
+    leader.add_argument("--manager", dest="manager", metavar="NAME|role:ROLE|self", help="alias for --leader; existing manager permissions, not operator authority")
     parser.add_argument("--model", action="append", default=[], metavar="ROLE|KIND=MODEL[@EFFORT]",
                         help="a member's model and effort (by --spawn role), or the team default for a kind (claude=opus@medium, codex=gpt-5.6-luna@high)")
     parser.add_argument("--template", metavar="NAME", help="start from a team template (herdr-synapse template list): charter, rules, roles, missions and settings; your own flags win")
@@ -929,7 +929,41 @@ def _run_create(args: argparse.Namespace) -> int:
     if fresh and not selector and template is not None and template.settings.get("manager"):
         selector = "role:" + template.settings["manager"]
     candidates = planned + [(m.name, m.role) for m in shell.members if not m.is_human and m.status != "left"]
-    args._leader_name = leadership.resolve(selector, candidates, required=fresh)
+    # D10: ``--leader self`` names the creator. The roster rows are passed so a
+    # self-leader already in the roster inherits its role, and a creator that is
+    # not (a designated outside principal) is recorded by name only.
+    candidate_rows = [{"name": n, "role": r} for n, r in planned] + [
+        {"name": m.name, "role": m.role} for m in shell.members if not m.is_human and m.status != "left"
+    ]
+    args._leader_name = leadership.resolve(
+        selector, candidates, required=fresh,
+        self_name=getattr(author, "name", None), candidate_rows=candidate_rows,
+    )
+    # D10 records a leader decision; the leader must then be a REAL member, because
+    # ``manager()`` reads a member flag and a name that is not on the roster is
+    # not a manager (``set_manager`` would refuse it later, after the team dir
+    # exists). ``--leader self`` therefore resolves only when the creator is
+    # among this team's members - a member being joined here, or one already on
+    # the team - which is the ordinary case for an in-roster creator.
+    #
+    # A teamless designated principal resolves to the outside tier, where its
+    # name is a principal identity and not an agent member, so naming itself here
+    # cannot produce a leader. Refusing BEFORE any write keeps that honest: the
+    # remedy is to join first and then take the lead. Joining by pane is not a
+    # substitute, because a principal's pane attribution is a pane that hosts
+    # some other agent - binding it is exactly the A4 hazard.
+    if args._leader_name and args._leader_name == getattr(author, "name", None) \
+            and args._leader_name not in {name for name, _ in candidates}:
+        raise HerdrTeamError(
+            "leader_required",
+            "--leader self names this caller, which is not an agent member of team {!r}. "
+            "Join the team first, then take the lead: herdr-synapse add {team} <this pane> --role lead, "
+            "herdr-synapse manager {name} --team {team}. Or name an existing member with --leader NAME.".format(
+                team_name, team=team_name, name=args._leader_name),
+            EXIT_REFUSED,
+            {"team": team_name, "leader": args._leader_name,
+             "members": sorted({name for name, _ in candidates})},
+        )
     args._staffing_policy = None
     if getattr(args, "autonomous", False):
         staffing.operator(author)
@@ -1335,6 +1369,152 @@ def _record_setting(layout: Layout, team_name: str, member: _roster.Member, sett
     return member
 
 
+#: D9 - the staffing set that may add a member to a team. Role names are
+#: free-form in this product, so this is a ROLE TEST, not a name list, and it is
+#: read from the author's membership in the team being written (never from a
+#: caller-supplied string). ``operator`` is not a roster role here - it is the
+#: ``Author.operator`` grant and is checked as an authority, not a string, so
+#: that a member merely NAMED "operator" cannot impersonate the grant.
+ADD_AUTHORITY_ROLES = frozenset({"lead", "plan", "analysis"})
+
+
+def _add_authority(layout: Layout, team_name: str, author: Author) -> Optional[str]:
+    """Why ``author`` may add a member to ``team_name``, or ``None`` if it may not.
+
+    D9: *self, or manager / requester / operator / lead / a plan or analysis
+    seat*. Each clause is a distinct fact:
+
+    * **self** - NOT decided here. A self-join is recognised by
+      ``_is_self_target`` in ``_add_gate``, because whether it is permitted
+      depends on who the caller is (a designated principal may always add
+      itself), which is gate policy rather than a roster fact.
+    * **manager** - the roster marks the caller a manager of THIS team.
+    * **requester** - the caller requested the work item that names this team.
+    * **operator** - the caller IS the trusted operator (``trusted_human``), or holds
+      the live operator grant (``Author.operator``). ``trusted_human`` is the
+      established "the operator" predicate in this file (``_human_only`` and
+      ``charter.require_human`` both test it first), and D9 does not remove the
+      operator's own ability to staff a team.
+    * **lead / plan / analysis** - the caller's role IN THIS TEAM is one of those.
+
+    Deliberately NOT ``_human_only``: that would break the staffing that already
+    works, and D9 exists to close an open hole, not to narrow a working door.
+    A superuser is refused here: D9 grants ``add`` to the staffing set, and a
+    superuser that is not staffed must use the self-service branch to join,
+    after which it holds a real role like any other member.
+    """
+    name = author.name
+    if not name:
+        return None
+    if author.trusted_human:
+        return "operator:trusted_human"
+    if getattr(author, "operator", False):
+        return "operator"
+    try:
+        team = _roster.load_team(layout.team(team_name))
+    except HerdrTeamError:
+        return None
+    member = team.find(name)
+    if member is not None and member.status != "left":
+        if bool(getattr(member, "manager", False)):
+            return "manager"
+        role = str(member.role or "").strip().lower()
+        if role in ADD_AUTHORITY_ROLES:
+            return "role:{}".format(role)
+    # ``requester`` is a work-item fact, not a roster fact. Items live in the
+    # PER-TEAM work store, so the team is the store we loaded, not a field on the
+    # item; a requester of an item in THIS team's store is the clause. Read-only,
+    # so a refused add cannot mutate anything.
+    try:
+        from herdr_team import work as _work_module
+
+        items = _work_module.load(layout.team(team_name))
+        for item in items.values():
+            if str(getattr(item, "requester", "") or "") == name:
+                return "requester"
+    except Exception:
+        # An unreadable work store grants no requester authority; the roster
+        # clauses above have already been decided, so fail closed here.
+        pass
+    return None
+
+
+def _add_gate(layout: Layout, team_name: str, author: Author, spec: _JoinSpec, args: argparse.Namespace) -> Optional[str]:
+    """D9 + A4: may this caller ``add``, and is this a self-join?
+
+    Returns the authority string (for the audit row and the payload) or raises
+    ``author_mismatch``. A REFUSAL IS AUDITED TOO (DESIGN 10.3): once same-OS-user
+    cannot discriminate, attribution is the surviving control, so a refused add
+    that left no row would be a blind spot in it.
+
+    **A4 - a self-join must not become a pane-bind.** ``add`` runs
+    ``perform_join``, which resolves a pane and supports ``--steal``. If the
+    self-service branch accepted ``--pane`` or ``--steal``, a principal could
+    bind an arbitrary pane and claim another seat's identity with one flag. So on
+    ANY add the pane-stealing options and an explicit foreign target are refused
+    unless the caller holds operator/manager authority on the staffing path.
+    """
+    self_join = _is_self_target(spec, author)
+    authority = _add_authority(layout, team_name, author)
+    if authority is None and self_join and getattr(author, "superuser", False):
+        # A designated principal may add ITSELF to any team (DESIGN 10.2d). This
+        # is membership only: it grants no claim, settle, review, rule, close,
+        # cancel or block authority (DESIGN 10.3, D2/D3 untouched).
+        authority = "self:superuser"
+    if authority is None:
+        _identity.audit(layout, team_name, "author_mismatch", author, {
+            "action": "add", "resolved": author.name, "via": author.via,
+            "target": spec.target, "self_join": self_join,
+        })
+        raise HerdrTeamError(
+            "author_mismatch",
+            "{} may not add a member to {}: D9 requires self, or a manager, requester, "
+            "operator, lead, or a plan or analysis seat".format(author.name or "this caller", team_name),
+            EXIT_REFUSED,
+            {"action": "add", "author": author.name, "via": author.via},
+        )
+    if self_join:
+        # A self-join binds ONLY the caller's own resolved pane. An explicit
+        # --steal or a target the caller cannot be shown to own is a pane-bind
+        # attempt and is refused outright (A4).
+        if getattr(args, "steal", False):
+            _identity.audit(layout, team_name, "author_mismatch", author, {
+                "action": "add", "resolved": author.name, "self_join": True, "refused": "--steal on a self-join",
+            })
+            raise HerdrTeamError(
+                "author_mismatch",
+                "a self-join may not use --steal: it binds only the caller's own pane",
+                EXIT_REFUSED,
+                {"action": "add", "author": author.name},
+            )
+    _identity.audit(layout, team_name, "add_authorized", author, {
+        "action": "add", "resolved": author.name, "via": author.via,
+        "authority": authority, "target": spec.target, "self_join": self_join,
+    })
+    return authority
+
+
+def _is_self_target(spec: _JoinSpec, author: Author) -> bool:
+    """Is ``spec`` the caller adding ITSELF (by name, or by its own pane)?
+
+    The TARGET must be the caller's own identity. ``--as`` (the rename) is
+    deliberately NOT enough: accepting it would let a caller point ``add`` at
+    ANY pane and rename the result to itself, which is precisely the pane-bind
+    A4 forbids ("one flag claims another seat's identity"). A caller whose own
+    pane is unknown cannot self-join by pane; it can still self-join by name,
+    and ``validate_join_batch``/``perform_join`` resolve and bind the real pane
+    afterwards.
+    """
+    name = (author.name or "").strip()
+    if not name:
+        return False
+    target = (spec.target or "").strip()
+    if target == name:
+        return True
+    pane = (author.pane_id or "").strip()
+    return bool(pane) and target == pane
+
+
 def _run_add(args: argparse.Namespace) -> int:
     layout = layout_for(args)
     api = api_for(args, layout)
@@ -1343,6 +1523,9 @@ def _run_add(args: argparse.Namespace) -> int:
     team = _roster.load_team(layout.team(team_name))
     _roster.check_session(layout, team, allow_mismatch=bool(getattr(args, "socket", None)))
     spec = _JoinSpec(args.target, args.role, args.as_name, args.brief)
+    # D9 gate BEFORE any resolution or write: today this seam went straight from
+    # _author into validate_join_batch, so anyone with a team selector could add.
+    add_authority = _add_gate(layout, team_name, author, spec, args)
     validate_join_batch(team, api, [spec], team.naming == "plain", layout=layout, steal=args.steal)
     briefs = {spec.final_name: str(args.brief or "")}
     initial = _initial_member_documents([(spec.final_name, spec.final_role)], briefs, {})
@@ -1604,14 +1787,20 @@ def _add_superuser_arguments(parser: argparse.ArgumentParser) -> None:
     p_list = sub.add_parser("list", help="list designated superuser panes/sessions")
     p_list.set_defaults(action = "list")
 
-    p_designate = sub.add_parser("designate", help="designate a pane/session as superuser")
-    p_designate.add_argument("--pane", required=True, help="pane id, e.g. wF:pJ")
+    p_designate = sub.add_parser("designate", help="designate a pane/session/principal as superuser")
+    # A principal binding is a different axis, so neither --pane nor the
+    # session id is required: exactly one of them must be given, checked in
+    # _run_superuser before anything is written.
+    p_designate.add_argument("--pane", required=False, default=None, help="pane id, e.g. wF:pJ")
+    p_designate.add_argument("--principal", required=False, default=None, help="principal slug (OS account) that survives re-paning; requires the caller's OS account to match")
+    p_designate.add_argument("--team-scope", required=False, default=None, metavar="TEAM", help="with --principal: restrict the designation to one team (default: any team the caller names)")
     p_designate.add_argument("--session", required=False, default=None, help="session id to bind to the pane (optional; defaults to the pane's own)")
     p_designate.add_argument("--global", dest="global_designation", action="store_true", help="write to session root (single global superuser across all teams) instead of per-team")
     p_designate.set_defaults(action = "designate")
 
     p_revoke = sub.add_parser("revoke", help="revoke a superuser designation")
-    p_revoke.add_argument("--pane", required=True, help="pane id to revoke")
+    p_revoke.add_argument("--pane", required=False, default=None, help="pane id to revoke")
+    p_revoke.add_argument("--principal", required=False, default=None, help="principal slug to revoke")
     p_revoke.set_defaults(action = "revoke")
 
 
@@ -1658,6 +1847,30 @@ def _run_superuser(args: argparse.Namespace) -> int:
     mirror_path.parent.mkdir(parents=True, exist_ok=True)
 
     if action == "designate":
+        principal = getattr(args, "principal", None)
+        if principal:
+            # W-51: a principal row is a different axis from a pane row, so the
+            # pane/session arguments are refused rather than silently ignored.
+            if args.pane or args.session:
+                raise UsageError("pass --principal or --pane, not both")
+            team_scope = getattr(args, "team_scope", None) or ""
+            if team_scope:
+                _paths.validate_team_name(team_scope)
+            registry.designate(principal=principal, team=team_scope, source="cli superuser designate")
+            # No mirror file: that mirror names a PANE for the daemon's ask
+            # reroute, and a principal binds no pane by construction.
+            _roster.append_system_record(
+                layout.team(team_name), "superuser_designated",
+                "Principal {} designated superuser{} by {}".format(
+                    principal,
+                    " for team {}".format(team_scope) if team_scope else " (any team)",
+                    author.name),
+                to=["all"], extra={"principal": principal, "team": team_scope}, socket=os.fspath(layout.socket))
+            audit(layout, team_name, "superuser_designate", author, {"principal": principal, "team": team_scope})
+            return emit(args, {"designated": True, "principal": principal, "team": team_scope},
+                        lambda: "designated principal {}".format(principal))
+        if not args.pane:
+            raise UsageError("pass --pane (a live pane) or --principal (a re-pane-surviving slug)")
         session_id = args.session or args.pane
         registry.designate(
             pane_id=args.pane,
@@ -1681,6 +1894,21 @@ def _run_superuser(args: argparse.Namespace) -> int:
         return emit(args, {"designated": True, "pane": args.pane, "session": session_id}, lambda: "designated {}".format(args.pane))
 
     if action == "revoke":
+        principal = getattr(args, "principal", None)
+        if principal:
+            if args.pane:
+                raise UsageError("pass --principal or --pane, not both")
+            revoked = registry.revoke(principal=principal)
+            # A principal row has no mirror file to remove.
+            _roster.append_system_record(
+                layout.team(team_name), "superuser_designated",
+                "Principal {} revoked superuser by {}".format(principal, author.name),
+                to=["all"], extra={"principal": principal}, socket=os.fspath(layout.socket))
+            audit(layout, team_name, "superuser_revoke", author, {"principal": principal, "revoked": revoked})
+            return emit(args, {"designated": False, "principal": principal, "revoked": revoked},
+                        lambda: "revoked principal {}".format(principal))
+        if not args.pane:
+            raise UsageError("pass --pane or --principal")
         revoked = registry.revoke(pane_id=args.pane)
         if mirror_path.exists():
             mirror_path.unlink()
@@ -1807,94 +2035,259 @@ MANAGER_TEXT = (
     "your own instructions and safety; say so on the board if you disagree. "
     "It is not the operator. Leadership keeps existing manager permissions, not operator delegation."
 )
+MANAGER_ADDED_TEXT = (
+    "{name} is now a team manager{others}: any manager may assign work, judge its queue and speak "
+    "for the team across a link. It is not the operator. Leadership keeps existing manager "
+    "permissions, not operator delegation."
+)
+MANAGER_REMOVED_TEXT = "{name} is no longer a team manager. Managers now: {others}."
 MANAGER_CLEARED_TEXT = "{name} is no longer the team manager. Nobody is coordinating; the charter is the plan."
+MANAGER_ALL_CLEARED_TEXT = "Nobody is a team manager now. Nobody is coordinating; the charter is the plan."
 
 
-def set_manager(layout: Layout, team_name: str, author: Author, member_name: Optional[str]) -> Dict[str, Any]:
-    """Designate one member the team manager, or clear the designation.
+def _manager_targets(doc: _roster.Team, member_names: Sequence[str], team_name: str) -> List[_roster.Member]:
+    """Resolve every name to an agent member of this team, or refuse before any write."""
+    targets: List[_roster.Member] = []
+    for name in member_names:
+        target = doc.find(name)
+        if target is None or target.is_human or target.status == "left":
+            raise HerdrTeamError("member_not_found", "{!r} is not an agent member of team {!r}".format(name, team_name),
+                                 EXIT_REFUSED, {"name": name, "team": team_name, "roster": doc.names()})
+        targets.append(target)
+    return targets
 
-    At most one member holds it, enforced here rather than by the schema: the
-    same mutation that sets one clears every other, so two managers cannot
-    exist even if two operators race (``update_team`` retries on a revision
-    conflict and this runs again against the newer roster).
+
+def _manager_names(doc: _roster.Team) -> List[str]:
+    return [member.name for member in doc.managers()]
+
+
+def set_managers(layout: Layout, team_name: str, author: Author, member_names: Sequence[str]) -> Dict[str, Any]:
+    """Make exactly ``member_names`` the team's managers; everyone else loses it.
+
+    An empty list clears every designation. The write clears and sets in the
+    same mutation, so two operators racing cannot leave a half-applied set:
+    ``update_team`` retries on a revision conflict and this runs again against
+    the newer roster. ``set_manager`` is the single-name wrapper the creation
+    path and the older callers keep using.
     """
-    changed: Dict[str, Any] = {"previous": None, "member": None}
+    wanted = list(dict.fromkeys(str(name) for name in member_names))
+    changed: Dict[str, Any] = {"previous": None, "previous_all": [], "member": None, "managers": [], "added": []}
 
     def mutate(doc: _roster.Team) -> None:
-        target = None
-        if member_name is not None:
-            target = doc.find(member_name)
-            if target is None or target.is_human or target.status == "left":
-                raise HerdrTeamError("member_not_found", "{!r} is not an agent member of team {!r}".format(member_name, team_name),
-                                     EXIT_REFUSED, {"name": member_name, "team": team_name, "roster": doc.names()})
+        changed["previous_all"] = []
+        changed["added"] = []
+        targets = _manager_targets(doc, wanted, team_name)
+        before = {member.name for member in doc.managers()}
         for member in doc.members:
-            if member.manager and member is not target:
-                changed["previous"] = member.name
+            if member.manager and member not in targets:
+                changed["previous_all"].append(member.name)
                 member.manager = False
-        if target is not None:
+        for target in targets:
             target.manager = True
-            changed["member"] = target.name
+        after = [member.name for member in doc.members
+                 if member.manager and member.status != "left" and not member.is_human]
+        changed["managers"] = after
+        changed["member"] = after[0] if after else None
+        changed["previous"] = changed["previous_all"][0] if changed["previous_all"] else None
+        changed["added"] = [name for name in after if name not in before]
 
     _roster.update_team(layout.team(team_name), mutate)
     return changed
 
 
-def _run_manager(args: argparse.Namespace) -> int:
-    """Show, set, or clear the team's manager.
+def set_manager(layout: Layout, team_name: str, author: Author, member_name: Optional[str]) -> Dict[str, Any]:
+    """Designate one member the team manager (clearing every other), or clear all.
 
-    The designation retains existing manager coordination permissions, not operator authority. Writing the
-    charter, the rules or anyone's instructions requires the operator or a delegate, and
-    ``--operator`` is the one way to add that, through the ordinary grant so it
-    keeps the expiry, the board announcement and the per-use audit line.
+    Kept as the single-name entry point for creation and the older call sites;
+    ``set_managers`` is the set form and ``add_managers`` is the additive one.
+    """
+    return set_managers(layout, team_name, author, [] if member_name is None else [member_name])
+
+
+def add_managers(layout: Layout, team_name: str, author: Author, member_names: Sequence[str]) -> Dict[str, Any]:
+    """Add co-managers, keeping every manager already designated."""
+    wanted = list(dict.fromkeys(str(name) for name in member_names))
+    changed: Dict[str, Any] = {"added": [], "already": [], "managers": []}
+
+    def mutate(doc: _roster.Team) -> None:
+        changed["added"] = []
+        changed["already"] = []
+        for target in _manager_targets(doc, wanted, team_name):
+            if target.manager:
+                changed["already"].append(target.name)
+                continue
+            target.manager = True
+            changed["added"].append(target.name)
+        changed["managers"] = _manager_names(doc)
+
+    _roster.update_team(layout.team(team_name), mutate)
+    return changed
+
+
+def remove_managers(layout: Layout, team_name: str, author: Author, member_names: Sequence[str]) -> Dict[str, Any]:
+    """Drop the designation from named members; a name that is not a manager is reported, not refused."""
+    wanted = list(dict.fromkeys(str(name) for name in member_names))
+    changed: Dict[str, Any] = {"removed": [], "absent": [], "managers": []}
+
+    def mutate(doc: _roster.Team) -> None:
+        changed["removed"] = []
+        changed["absent"] = []
+        for target in _manager_targets(doc, wanted, team_name):
+            if not target.manager:
+                changed["absent"].append(target.name)
+                continue
+            target.manager = False
+            changed["removed"].append(target.name)
+        changed["managers"] = _manager_names(doc)
+
+    _roster.update_team(layout.team(team_name), mutate)
+    return changed
+
+
+#: The first positional token that names an action rather than a member. A member is
+#: addressed unambiguously with the explicit ``set`` form, so a member actually called
+#: ``add`` is still appointable (``manager set add``).
+MANAGER_ACTIONS = ("show", "list", "add", "remove", "set", "clear")
+
+
+def _manager_request(args: argparse.Namespace) -> Tuple[str, List[str]]:
+    """``(action, names)``: ``manager NAME`` is the older ``set NAME`` form."""
+    first = getattr(args, "member", None)
+    names = [str(name) for name in (getattr(args, "names", None) or [])]
+    if getattr(args, "clear", False):
+        if first or names:
+            raise UsageError("pass a name or --clear, not both")
+        return "clear", []
+    if not first:
+        return "show", []
+    if first in MANAGER_ACTIONS:
+        if first in ("show", "list", "clear") and names:
+            raise UsageError("manager {} takes no member names".format(first))
+        return first, names
+    return "set", [str(first)] + names
+
+
+def _run_manager(args: argparse.Namespace) -> int:
+    """Show, set, add, remove, or clear the members that coordinate the team.
+
+    A team may have more than one manager. Any of them may assign work, judge
+    its queue and speak for the team across a link; ``manager NAME`` and
+    ``manager set NAME`` keep the older meaning of making that member the only
+    one, while ``manager add NAME`` puts a co-manager beside the ones already
+    there. The designation retains existing manager coordination permissions,
+    not operator authority. Writing the charter, the rules or anyone's
+    instructions requires the operator or a delegate, and ``--operator`` is
+    the one way to add that, through the ordinary grant so it keeps the
+    expiry, the board announcement and the per-use audit line.
     """
     layout = layout_for(args)
     api = api_for(args, layout)
     team_name = _team_arg(args, layout, None)
     author = _author(args, layout, api, team=team_name, require_server=False)
     doc = _roster.load_team(layout.team(team_name))
+    action, names = _manager_request(args)
 
-    if not args.member and not args.clear:
-        current = doc.manager()
-        payload = {"team": team_name, "member": current.name if current else None,
-                   "operator": bool(current and _operator.active(layout.session, team_name, current.name))}
-        return emit(args, payload, lambda: "{} is the team manager".format(current.name) if current
+    if action in ("show", "list"):
+        if args.operator or args.ttl is not None or args.note is not None:
+            raise UsageError("--operator, --ttl and --note need a member to appoint")
+        current = _manager_names(doc)
+        payload = {"team": team_name, "member": current[0] if current else None, "managers": current,
+                   "operator": bool(current and _operator.active(layout.session, team_name, current[0]))}
+        return emit(args, payload, lambda: "team managers: {}".format(", ".join(current)) if current
                     else "no team manager; set one with: herdr-synapse manager <name>")
-    if args.member and args.clear:
-        raise UsageError("pass a name or --clear, not both")
-    if args.clear and args.operator:
-        raise UsageError("--operator needs a member to grant to")
 
-    _human_only(layout, team_name, author, "manager set" if args.member else "manager clear")
+    _human_only(layout, team_name, author, "manager " + action)
     check_write_session(args, layout, team_name)
     if args.operator:
         # Granting is the operator's alone even when appointing is not: a
         # delegate may name a manager, and it may hand that authority on
         # inside its own team -- but not outside it.
         _strictly_human(layout, team_name, author, "manager --operator", scope="team")
+        if action not in ("set", "add") or len(names) != 1:
+            raise UsageError("--operator needs exactly one member to appoint")
 
-    changed = set_manager(layout, team_name, author, args.member or None)
-    name = changed["member"]
-    previous = changed["previous"]
     team_paths = layout.team(team_name)
-    recipients = [m.name for m in _roster.load_team(team_paths).members if not m.is_human and m.status != "left"]
+    member = None
+    previous = None
+    if action == "set":
+        if not names:
+            raise UsageError("manager set needs a member name (use --clear to remove every manager)")
+        changed = set_managers(layout, team_name, author, names)
+        member, previous = changed["member"], changed["previous"]
+        text = MANAGER_TEXT.format(name=member) if member else MANAGER_ALL_CLEARED_TEXT
+        audit_action = "manager_set"
+    elif action == "add":
+        if not names:
+            raise UsageError("manager add needs one or more member names")
+        changed = add_managers(layout, team_name, author, names)
+        member = changed["added"][0] if changed["added"] else (changed["already"][0] if changed["already"] else None)
+        current = changed["managers"]
+        others = ""
+        if current:
+            beside = [name for name in current if name != member]
+            if beside:
+                others = " alongside " + ", ".join(beside)
+        text = MANAGER_ADDED_TEXT.format(name=", ".join(changed["added"]) or member, others=others)
+        audit_action = "manager_add"
+    elif action == "remove":
+        if not names:
+            raise UsageError("manager remove needs one or more member names")
+        changed = remove_managers(layout, team_name, author, names)
+        removed = changed["removed"]
+        member, previous = None, (removed[0] if removed else None)
+        if removed and changed["managers"]:
+            text = MANAGER_REMOVED_TEXT.format(name=", ".join(removed), others=", ".join(changed["managers"]))
+        elif removed:
+            text = MANAGER_ALL_CLEARED_TEXT
+        else:
+            text = "{} was not a team manager; nothing changed".format(", ".join(changed["absent"]) or ", ".join(names))
+        audit_action = "manager_remove"
+    else:  # clear
+        changed = set_managers(layout, team_name, author, [])
+        member, previous = None, changed["previous"]
+        text = MANAGER_CLEARED_TEXT.format(name=previous) if previous else MANAGER_ALL_CLEARED_TEXT
+        audit_action = "manager_clear"
 
-    if name:
-        text = MANAGER_TEXT.format(name=name)
-    elif previous:
-        text = MANAGER_CLEARED_TEXT.format(name=previous)
-    else:
-        return emit(args, {"team": team_name, "member": None, "previous": None, "changed": False}, "there was no team manager")
+    managers_now = _manager_names(_roster.load_team(team_paths))
+    changed_flag = bool(changed.get("added") or changed.get("removed") or changed.get("previous_all"))
+    if not changed_flag and not args.operator:
+        quiet = {
+            "set": "nothing changed: managers are {}".format(", ".join(managers_now)) if managers_now else "there was no team manager",
+            "clear": "there was no team manager",
+            "add": "{} was already a team manager".format(", ".join(changed.get("already") or names)),
+            "remove": "{} was not a team manager; nothing changed".format(", ".join(changed.get("absent") or names)),
+        }[action]
+        quiet_payload: Dict[str, Any] = {"team": team_name, "member": member, "previous": None,
+                                         "changed": False, "managers": managers_now}
+        for key in ("added", "removed", "absent", "already"):
+            if key in changed:
+                quiet_payload[key] = changed[key]
+        return emit(args, quiet_payload, quiet)
+
+    recipients = [m.name for m in _roster.load_team(team_paths).members if not m.is_human and m.status != "left"]
     # Every member is named as well as ``all``: a record addressed only to the
     # team is a broadcast the delivery gate holds, and this is the one fact
     # every one of them has to act on. ``human`` is named too, or the operator
     # who just made the change gets no toast and nothing in ``inbox --human``:
     # only a record addressed to ``human`` reaches that queue.
-    _roster.append_system_record(team_paths, "manager_changed", text, to=recipients + ["human", "all"],
-                                 extra={"member": name, "previous": previous, "urgent": True}, socket=os.fspath(layout.socket))
-    audit(layout, team_name, "manager_set" if name else "manager_clear", author, {"member": name, "previous": previous})
+    # Appointing someone who is already a manager changes nothing and is not
+    # announced as if it had; ``--operator`` on that same command still grants.
+    if changed_flag:
+        _roster.append_system_record(team_paths, "manager_changed", text, to=recipients + ["human", "all"],
+                                     extra={"member": member, "previous": previous, "managers": managers_now,
+                                            "action": action, "urgent": True}, socket=os.fspath(layout.socket))
+        audit(layout, team_name, audit_action, author, {"member": member, "previous": previous, "managers": managers_now})
 
-    payload: Dict[str, Any] = {"team": team_name, "member": name, "previous": previous, "changed": True, "operator": False}
-    if args.operator and name:
+    payload: Dict[str, Any] = {"team": team_name, "member": member, "previous": previous, "changed": changed_flag,
+                               "managers": managers_now, "operator": False}
+    if action == "add":
+        payload["added"] = changed["added"]
+        payload["already"] = changed["already"]
+    if action == "remove":
+        payload["removed"] = changed["removed"]
+        payload["absent"] = changed["absent"]
+    if args.operator:
+        name = names[0]
         ttl_s = _operator.DEFAULT_TTL_S if args.ttl is None else _cmd_misc_duration(args.ttl)
         entry = _operator.grant(layout.session, team_name, name, ttl_s=ttl_s, note=args.note, granted_by=author.name)
         _roster.append_system_record(
@@ -1907,9 +2300,13 @@ def _run_manager(args: argparse.Namespace) -> int:
         payload["expires_at"] = entry.get("expires_at")
 
     def human() -> str:
-        if not name:
-            return "{} is no longer the team manager".format(previous)
-        line = "{} is the team manager".format(name)
+        if action == "remove":
+            return "{} is no longer a team manager".format(", ".join(changed["removed"]))
+        if action == "add":
+            return "{} is now a team manager (managers: {})".format(", ".join(changed["added"]), ", ".join(managers_now))
+        if not member:
+            return MANAGER_ALL_CLEARED_TEXT if previous else "there was no team manager"
+        line = "{} is the team manager".format(", ".join(managers_now) if len(managers_now) > 1 else member)
         if previous:
             line += " (was {})".format(previous)
         if payload.get("operator"):
@@ -1921,8 +2318,10 @@ def _run_manager(args: argparse.Namespace) -> int:
 
 
 def _add_manager_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("member", nargs="?", help="the member to make manager (omit to show who it is)")
-    parser.add_argument("--clear", action="store_true", help="remove the designation; the team has no manager")
+    parser.add_argument("member", nargs="?", metavar="NAME|add|remove|set|show|clear",
+                        help="a member to make the team manager, or an action: add/remove co-managers, set the whole set, show it, clear it")
+    parser.add_argument("names", nargs="*", metavar="NAME", help="members for add, remove or set (manager add a b)")
+    parser.add_argument("--clear", action="store_true", help="remove every designation; the team has no manager")
     parser.add_argument("--operator", action="store_true", help="also grant it the operator's authority (operator only)")
     parser.add_argument("--ttl", metavar="DURATION", help="how long that grant lasts (default 12h; 0 never expires)")
     parser.add_argument("--note", metavar="TEXT", help="why, recorded on the grant")
@@ -2029,8 +2428,9 @@ def _run_dissolve(args: argparse.Namespace) -> int:
         other = link.other(team_name)
         broken_links.append(other)
         try:
+            holders = list(_links.managers_of(layout.session, other))
             _roster.append_system_record(layout.team(other), "link_broken", "{} was dissolved, so its link to {} is broken".format(team_name, other),
-                                         to=[m for m in (_links.manager_of(layout.session, other),) if m] + ["all"], extra={"link": link.id, "other_team": team_name, "why": "dissolved"}, socket=os.fspath(layout.socket))
+                                         to=holders + ["all"], extra={"link": link.id, "other_team": team_name, "why": "dissolved"}, socket=os.fspath(layout.socket))
         except HerdrTeamError:
             pass
     view_cleared = False
@@ -2644,7 +3044,7 @@ COMMANDS: List[Command] = [
     Command("leave", "leave your team (from a member pane)", _no_arguments, _run_leave),
     Command("bind", "re-attach a missing member to a live agent", _add_bind_arguments, _run_bind),
     Command("resume", "reopen a member's own harness session in this pane (human only)", _add_resume_arguments, _run_resume),
-    Command("manager", "show, set, or clear the member that coordinates the team", _add_manager_arguments, _run_manager),
+    Command("manager", "show, add, remove, set, or clear the member(s) that coordinate the team", _add_manager_arguments, _run_manager),
     Command("operator", "show, grant, or revoke a member's delegation of your authority (a delegate holds it for its own team, and may hand it on inside that team)", _add_operator_arguments, _run_operator),
     Command("superuser", "show, designate, or revoke a superuser pane/session (operator-authorized)", _add_superuser_arguments, _run_superuser),
     Command("dissolve", "archive a team and clear every member's tokens and labels", _add_dissolve_arguments, _run_dissolve),

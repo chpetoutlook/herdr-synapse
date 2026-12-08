@@ -196,14 +196,19 @@ def break_all_for(session: SessionPaths, team: str, by: str, why: str = "dissolv
 # endpoints
 
 
-def manager_of(session: SessionPaths, team: str) -> Optional[str]:
-    """The team's manager, or None (also None when the team is gone)."""
+def managers_of(session: SessionPaths, team: str) -> List[str]:
+    """Every current manager of ``team``, in roster order (empty when the team is gone)."""
     try:
         doc = _roster.load_team(session.team(team))
     except HerdrTeamError:
-        return None
-    current = doc.manager()
-    return current.name if current is not None else None
+        return []
+    return [member.name for member in doc.managers()]
+
+
+def manager_of(session: SessionPaths, team: str) -> Optional[str]:
+    """The team's primary manager, or None (also None when the team is gone)."""
+    names = managers_of(session, team)
+    return names[0] if names else None
 
 
 def state(session: SessionPaths, link: Link) -> str:
@@ -216,29 +221,42 @@ def state(session: SessionPaths, link: Link) -> str:
     return STATUS_ACTIVE
 
 
-def require_endpoint(session: SessionPaths, team: str, other: str) -> Tuple[Link, str, str]:
-    """The active link plus both managers, or why not: ``link_missing``, ``link_broken``, ``link_no_manager``."""
+def require_endpoint(session: SessionPaths, team: str, other: str) -> Tuple[Link, List[str], List[str]]:
+    """The active link plus both teams' manager lists, or why not: ``link_missing``, ``link_broken``, ``link_no_manager``.
+
+    The lists are the authority: any manager of a team may speak for it across
+    the link, and a message from the other side is delivered to all of its
+    managers, not only the one whose name a display surface would show.
+    """
     found = find(session, team, other)
     if found is None:
         raise HerdrTeamError("link_missing", "{} is not linked to {}; the operator links them with: herdr-synapse link {} {}".format(team, other, team, other), EXIT_REFUSED, {"teams": [team, other]})
     if not found.active:
         raise HerdrTeamError("link_broken", "the link between {} and {} was broken {}; relink with: herdr-synapse link {} {}".format(team, other, found.broken_at or "earlier", team, other), EXIT_REFUSED, {"link": found.id})
-    mine = manager_of(session, team)
-    theirs = manager_of(session, other)
-    for name, holder in ((team, mine), (other, theirs)):
-        if holder is None:
-            raise HerdrTeamError("link_no_manager", "{} has no manager, so the link is paused; set one with: herdr-synapse --team {} manager <name>".format(name, name), EXIT_REFUSED, {"team": name, "link": found.id})
-    return found, str(mine), str(theirs)
+    mine = managers_of(session, team)
+    theirs = managers_of(session, other)
+    missing = [name for name, holders in ((team, mine), (other, theirs)) if not holders]
+    if missing:
+        name = missing[0]
+        raise HerdrTeamError("link_no_manager", "{} has no manager, so the link is paused; set one with: herdr-synapse --team {} manager <name>".format(name, name), EXIT_REFUSED, {"team": name, "link": found.id})
+    return found, mine, theirs
 
 
 def summary(session: SessionPaths, team: str, include_broken: bool = False) -> List[Dict[str, Any]]:
-    """``[{team, manager, state, id, note}]`` for ``me``, ``who`` and the picker."""
+    """``[{team, manager, managers, state, id, note}]`` for ``me``, ``who`` and the picker.
+
+    ``manager`` is the other team's primary (the single name a compact surface
+    shows) and ``managers`` its whole set, which is what a briefing needs: every
+    one of them may speak across the link.
+    """
     out: List[Dict[str, Any]] = []
     for link in load(session):
         if team not in link.teams or (not link.active and not include_broken):
             continue
         other = link.other(team)
-        out.append({"team": other, "manager": manager_of(session, other), "state": state(session, link), "id": link.id, "note": link.note})
+        holders = managers_of(session, other)
+        out.append({"team": other, "manager": holders[0] if holders else None, "managers": holders,
+                    "state": state(session, link), "id": link.id, "note": link.note})
     return out
 
 

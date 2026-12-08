@@ -298,6 +298,9 @@ SYSTEM_EVENT_DELIVERY: Dict[str, Dict[str, Any]] = {
     # seats an hour for a fault they cannot individually clear is how a notice
     # becomes noise and then gets ignored.
     "work_cache_diverged": {},
+    # 0.24.1: direct_prompt delivery receipt -- operator awareness only,
+    # addressed to human, no agent wake (opencode-1-7vi).
+    "direct_prompt": {},
     "fact_added": {},  # peer notes: awareness, never a wake
     "fact_retired": {},
     "fact_disputed": {},  # ``observe``: addressed to the human only, so no agent sees it
@@ -1851,13 +1854,15 @@ class TeamState:
                 return m
         return None
 
+    def manager_names(self) -> List[str]:
+        """Every member designated to coordinate this team, in roster order."""
+        return [str(m.get("name")) for m in self.members()
+                if m.get("manager") and m.get("kind") != "human" and m.get("status") != "left" and isinstance(m.get("name"), str)]
+
     def manager_name(self) -> Optional[str]:
-        """The member designated to coordinate this team, when there is one."""
-        for m in self.members():
-            if m.get("manager") and m.get("kind") != "human" and m.get("status") != "left":
-                name = m.get("name")
-                return str(name) if isinstance(name, str) else None
-        return None
+        """The primary manager, when there is one: the name a one-target nudge wakes."""
+        holders = self.manager_names()
+        return holders[0] if holders else None
 
     def member_by_terminal(self, terminal_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not terminal_id:
@@ -2535,7 +2540,8 @@ class Daemon:
         """Wake the owners, the reviewers and the manager whose work items are stuck."""
         from herdr_team import work as _work
 
-        manager = team.manager_name()
+        managers = team.manager_names()
+        manager = managers[0] if managers else None
         items = self._load_work(team)
         if not items:
             return
@@ -2558,7 +2564,7 @@ class Daemon:
                         # can give it. The manager takes it, unless the manager owns the
                         # item -- a seat never reviews its own work -- and then the lead
                         # takes it.
-                        holder = manager if (manager and manager != item.owner) else self._leader_name(team)
+                        holder = next((name for name in managers if name != item.owner), None) or self._leader_name(team)
                         if holder and holder != item.owner:
                             to_review.setdefault(holder, []).append(item)
                         continue
@@ -2641,7 +2647,7 @@ class Daemon:
             for item in _work.sorted_items(items):
                 if item.status != _work.STATUS_BLOCKED:
                     continue
-                holder = manager if (manager and manager != item.owner) else self._leader_name(team)
+                holder = next((name for name in managers if name != item.owner), None) or self._leader_name(team)
                 if holder and holder != item.owner:
                     to_decide.setdefault(str(holder), []).append(item)
             for holder, pending in sorted(to_decide.items()):
@@ -2725,13 +2731,13 @@ class Daemon:
         # decision.
         if _work_assigner(team) == "supervisor":
             return
-        if not manager or not unassigned:
+        if not managers or not unassigned:
             return
         ids = [i.id for i in unassigned]
         text = ("MANAGER NUDGE: {} item(s) are ready but unassigned: {}. Judge and assign each one with "
                 "`herdr-synapse --team {} work assign <W-ID> <member>`. List: "
                 "`herdr-synapse --team {} work list --json`.".format(len(ids), ", ".join(ids), team.name, team.name))
-        self._emit_manager_nudge(team, manager, "manager_nudge", text,
+        self._emit_manager_nudge(team, managers, "manager_nudge", text,
                                  {"work": {"ids": ids, "op": "assign"}}, now)
 
     def _leader_name(self, team: TeamState) -> Optional[str]:
@@ -2763,10 +2769,10 @@ class Daemon:
         plan = self._plan_name(team)
         if plan and plan not in names:
             names.append(plan)
-        # Also include manager if different from lead
-        manager = team.manager_name()
-        if manager and manager not in names:
-            names.append(manager)
+        # Also include every manager that is not already named (a team may have co-managers)
+        for manager in team.manager_names():
+            if manager not in names:
+                names.append(manager)
         return names
 
     def _load_work(self, team: TeamState) -> Dict[str, Any]:
@@ -2827,7 +2833,7 @@ class Daemon:
         if team.name in seen:
             return
         seen.add(team.name)
-        holders = [team.manager_name(), self._leader_name(team)]
+        holders = list(team.manager_names()) + [self._leader_name(team)]
         recipients = [h for h in dict.fromkeys(holders) if h and h != "human"]
         if not recipients:
             recipients = ["human"]
@@ -3049,7 +3055,8 @@ class Daemon:
         from herdr_team import work as _work
 
         lead = self._leader_name(team)
-        manager = team.manager_name()
+        managers = team.manager_names()
+        manager = managers[0] if managers else None
         items = self._load_work(team)
         # The nudge names its own remedy: `work list --ready`, then `work assign`.
         # That verb has an argument only when the ready queue is non-empty, so an
@@ -3083,9 +3090,9 @@ class Daemon:
                 # Idle with nothing in flight: the manager decides what this seat takes next.
                 if not ready:
                     continue  # no argument for the remedy -- nothing is claimable
-                if self._recently_asked(team, name, [manager] if manager else [], self.wall_clock()):
+                if self._recently_asked(team, name, managers, self.wall_clock()):
                     continue  # it already asked; the manager's sweep names it as idle
-                if name == manager:
+                if name in managers:
                     text = ("IDLE NUDGE: you are the team manager and you are idle, holding no work item. "
                             "Assign the ready work to the idle seats yourself: "
                             "`herdr-synapse --team {} work list --ready --json`, then "
@@ -3311,6 +3318,12 @@ class Daemon:
                         touched = True
                         self.log("verify: {} aligned {} dep set(s) to beads: {}".format(
                             team.name, len(aligned), ", ".join(aligned[:8])))
+                if any(d.get("type") == "assignee_mismatch" for d in result.get("divergences", [])):
+                    adopted = store.repair_status_owner(team.paths)
+                    if adopted:
+                        touched = True
+                        self.log("verify: {} adopted status/owner for {} row(s) from beads: {}".format(
+                            team.name, len(adopted), ", ".join(adopted[:8])))
                 # A recorded CC-01 fault keeps `cache_fresh` false for the life of
                 # the team unless a full rebuild runs; clear it when the row it
                 # names now resolves the way the write path resolves it.
@@ -3564,8 +3577,9 @@ class Daemon:
         from herdr_team import asks as _asks
         from herdr_team import work as _work
 
-        manager = team.manager_name()
-        if not manager:
+        managers = team.manager_names()
+        manager = managers[0] if managers else None
+        if not managers:
             return
         items = self._load_work(team)
         if not items:
@@ -3597,7 +3611,7 @@ class Daemon:
         # re-points it rather than handing the lead a management duty.
         misrouted = [i for i in _work.sorted_items(items)
                      if i.status == _work.STATUS_IN_REVIEW and lead and lead in (i.review_by or [])
-                     and manager not in (i.review_by or []) and i.owner != manager]
+                     and not any(name in (i.review_by or []) for name in managers) and i.owner not in managers]
         try:
             open_asks = _asks.pending(team.paths, _asks.dismissed(team.paths))
         except Exception:  # noqa: BLE001 - an asks read must not stop the sweep
@@ -3665,7 +3679,7 @@ class Daemon:
             "misrouted=" + ",".join(i.id for i in misrouted),
             "asks=" + ",".join(str(a.get("seq")) for a in open_asks),
         ])]
-        self._emit_manager_nudge(team, manager, "manager_sweep", text,
+        self._emit_manager_nudge(team, managers, "manager_sweep", text,
                                  {"work": {"ids": [i.id for i, _w, _a, _l in mine] +
                                                  [i.id for i in unreviewable] +
                                                  [i.id for i in misrouted],
@@ -3772,9 +3786,24 @@ class Daemon:
                                  {"work": {"ids": ids, "op": "pending"}}, now,
                                  signature=signature)
 
-    def _emit_manager_nudge(self, team: TeamState, target: str, event: str, text: str,
+    def _emit_manager_nudge(self, team: TeamState, target: Any, event: str, text: str,
                             extra: Dict[str, Any], now: float,
                             signature: Optional[Sequence[str]] = None) -> Optional[int]:
+        """Append one board record for ``target`` -- or one for each of several targets.
+
+        ``target`` is a name or a list of names: a team with co-managers wakes
+        every one of them, each with its own dedup mark, so one of them reading
+        and acting does not silence the nudge for the others. Returns the first
+        board seq written, or ``None`` when nothing was written for anyone.
+        """
+        targets = [target] if isinstance(target, str) else [str(name) for name in target]
+        seqs = [self._emit_manager_nudge_one(team, name, event, text, extra, now, signature)
+                for name in targets]
+        return next((seq for seq in seqs if seq is not None), None)
+
+    def _emit_manager_nudge_one(self, team: TeamState, target: str, event: str, text: str,
+                                extra: Dict[str, Any], now: float,
+                                signature: Optional[Sequence[str]] = None) -> Optional[int]:
         """Append one board record for ``target``, but only when it would say something new.
 
         Returns the board seq of the record written, or ``None`` when nothing was written
@@ -4008,9 +4037,9 @@ class Daemon:
         """
         from herdr_team import work as _work
 
-        manager = team.manager_name()
+        managers = team.manager_names()
         lead = self._leader_name(team)
-        process_owner = manager if manager and manager != owner else lead
+        process_owner = next((name for name in managers if name != owner), None) or lead
 
         if not process_owner:
             self.log("{}: cannot trigger adversarial dialogue for {}: no process owner".format(team.name, item.id))
@@ -5850,7 +5879,7 @@ class Daemon:
                 # and so is the manager, whose whole job is splitting and sequencing the work; any other
                 # agent's broadcast waits for the next board read unless it is urgent. Measured on a live
                 # team, that wait ran to a median of 42 minutes, which is not a way to hand out scope.
-                if urgent or author == "human" or author == team.manager_name():
+                if urgent or author == "human" or author in team.manager_names():
                     out.extend((name, urgent, False) for name in agents({author}))
                 continue
             recipient = team.member(target) or team.member_by_retired_name(target)  # old names resolve for 10 min
@@ -6001,9 +6030,9 @@ class Daemon:
                 team.link_inbox.pop(min(team.link_inbox))
 
     def _seed_link_inbox(self, team: TeamState) -> None:
-        """Delivered copies the manager has not read yet, from one bounded read at start."""
-        manager = team.manager_name()
-        cursor = read_cursor_seq(team.paths, manager) if manager else 0
+        """Delivered copies the managers have not read yet, from one bounded read at start."""
+        manager_cursors = [read_cursor_seq(team.paths, name) for name in team.manager_names()]
+        cursor = max(manager_cursors) if manager_cursors else 0
         try:
             records = store.BoardStore(team.paths).read(last=OPEN_ASKS_MAX, include_retracted=False)
         except HerdrTeamError:
@@ -6033,8 +6062,8 @@ class Daemon:
             for dispute in _facts.due_for_escalation(state, config["debate_timeout_ms"]):
                 parties = [state.facts[f] for f in dispute.facts if f in state.facts]
                 authors = sorted({f.author for f in parties})
-                manager = team.manager_name()
-                decider = manager if manager and manager not in authors else "human"
+                managers = team.manager_names()
+                decider = next((name for name in managers if name not in authors), None) or "human"
                 if _facts.escalate(team.paths, dispute.id, decider) is None:
                     continue
                 claims = "; ".join("{} ({}) says {!r}".format(f.id, f.author, _facts.clip(f.statement, 120)) for f in parties)
@@ -6075,13 +6104,18 @@ class Daemon:
             if team.link_receipt_ms is not None and now - team.link_receipt_ms < LINK_RECEIPT_POLL_S * 1000.0:
                 continue
             team.link_receipt_ms = now
-            manager = team.manager_name()
-            if not manager:
+            managers = team.manager_names()
+            if not managers:
                 continue
-            try:
-                cursor = read_cursor_seq(team.paths, manager)
-            except (HerdrTeamError, OSError):
+            cursors: Dict[str, int] = {}
+            for name in managers:
+                try:
+                    cursors[name] = read_cursor_seq(team.paths, name)
+                except (HerdrTeamError, OSError):
+                    continue
+            if not cursors:
                 continue
+            manager, cursor = max(cursors.items(), key=lambda item: item[1])
             for seq in sorted(team.link_inbox):
                 if seq > cursor:
                     break
@@ -6700,8 +6734,8 @@ class Daemon:
         if action == "retire":
             current = roster.Team.from_json(latest_doc)
             attempt = staffing.attempts(current).get(control_doc.get("request_id")) or {}
-            manager = current.manager()
-            by_manager = bool(manager and manager.status in ("active", "starting") and (record.get("from"), record.get("from_terminal"), record.get("from_gen")) == (manager.name, manager.terminal_id, manager.generation))
+            holders = current.managers()
+            by_manager = any(holder.status in ("active", "starting") and (record.get("from"), record.get("from_terminal"), record.get("from_gen")) == (holder.name, holder.terminal_id, holder.generation) for holder in holders)
             owned = latest_member.get("staffing") or {}
             from herdr_team import work as staffing_work
             busy_work = any(i.owner == name and i.status in staffing_work.ACTIVE + (staffing_work.STATUS_ASSIGNED,) for i in staffing_work.load(team.paths).values())
@@ -6842,11 +6876,11 @@ class Daemon:
             latest = store.RosterStore(team.paths).load()
             row = next((m for m in latest.get("members", []) if m.get("name") == name), {})
             record = self._board_record(team, control.get("source_seq")) or {}
-            manager = roster.Team.from_json(latest).manager()
+            holders = roster.Team.from_json(latest).managers()
             if action == "retire":
                 owned = row.get("staffing") or {}
                 attempt = staffing.attempts(roster.Team.from_json(latest)).get(owned.get("request_id")) or {}
-                by_manager = bool(manager and manager.status in ("active", "starting") and (record.get("from"), record.get("from_terminal"), record.get("from_gen")) == (manager.name, manager.terminal_id, manager.generation))
+                by_manager = any(holder.status in ("active", "starting") and (record.get("from"), record.get("from_terminal"), record.get("from_gen")) == (holder.name, holder.terminal_id, holder.generation) for holder in holders)
                 from herdr_team import work as staffing_work
                 busy_work = any(i.owner == name and i.status in staffing_work.ACTIVE + (staffing_work.STATUS_ASSIGNED,) for i in staffing_work.load(team.paths).values())
                 if (attempt.get("phase") != "retiring" or row.get("terminal_id") != member.get("terminal_id") or row.get("generation") != member.get("generation")
@@ -8004,10 +8038,10 @@ class Daemon:
         # Gate 1 sees the same target-active age the TTL check above uses (``config.gate.post_ttl_ms``).
         active_ms = pending.active_ms if pending.kind == "nudge" else None
         interrupt = bool(pending.interrupt and pending.kind == "nudge")
-        manager = team.manager_name()
+        managers = team.manager_names()
         return gate_mod.PendingWork(seqs, bool(pending.urgent or force), cursor, sorted(pending.authors), force=force, active_ms=active_ms,
                                     interrupt=interrupt, interrupt_ok=interrupt and pending.interrupt_state == "armed",
-                                    from_manager=bool(manager and manager in pending.authors))
+                                    from_manager=any(name in pending.authors for name in managers))
 
     def _pair_exchanges(self, team: TeamState, pending: Pending, name: str, now: float) -> int:
         """Exchanges between ``name`` and each author inside the team's ``pair_window_ms`` (gate 11 pair budget)."""

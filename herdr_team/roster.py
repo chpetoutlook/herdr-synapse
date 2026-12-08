@@ -412,10 +412,11 @@ class Member:
     instructions_seq: int = 0
     instructions_seq_acked: Optional[int] = None
     rules_seq_acked: Optional[int] = None
-    #: The optional team manager. At most one member of a team holds it, which
-    #: the setter enforces rather than the schema. A boolean on the member and
-    #: not a name in ``Team.config`` on purpose: a rename carries it and a
-    #: removal drops it, so there is no stale name to clean up anywhere.
+    #: The team-manager flag. More than one member may hold it (co-managers);
+    #: the first in roster order is the primary one, the name a surface shows
+    #: when it has room for a single name. A boolean on the member and not a
+    #: name in ``Team.config`` on purpose: a rename carries it and a removal
+    #: drops it, so there is no stale name to clean up anywhere.
     manager: bool = False
     #: Which model and how much thinking this member runs with (0.14.0). Both
     #: optional and harness-native (``herdr_team.models``); None falls through
@@ -671,12 +672,24 @@ class Team:
     def holders(self, role: str) -> List[Member]:
         return [m for m in self.members if m.role == role and m.status != "left"]
 
+    def managers(self) -> List[Member]:
+        """Every current team manager, in roster order.
+
+        A team may have co-managers: any of them may assign, rule and speak
+        for the team. The first is the primary one (``manager()``), the name a
+        surface shows when it has room for one. The human operator is never a
+        manager, and a member that left is not one any more.
+        """
+        return [m for m in self.members if m.manager and m.status != "left" and not m.is_human]
+
     def manager(self) -> Optional[Member]:
-        """The team's manager, when one is designated and still on the team."""
-        for member in self.members:
-            if member.manager and member.status != "left" and not member.is_human:
-                return member
-        return None
+        """The primary manager (the first designated one), when there is one."""
+        holders = self.managers()
+        return holders[0] if holders else None
+
+    def is_manager(self, name: str) -> bool:
+        """Is ``name`` a current manager of this team (primary or co-manager)?"""
+        return any(member.name == name for member in self.managers())
 
     def agents(self) -> List[Member]:
         """Non-human members that have not left."""

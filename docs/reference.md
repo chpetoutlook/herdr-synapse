@@ -337,7 +337,7 @@ These options are accepted before or after the command name.
 <summary><code>create</code> — form a team from live agents (--member/--from-workspace) or fresh panes (--new --spawn)</summary>
 
 ```text
-herdr-synapse create [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket PATH] [--session-mismatch-ok] [--charter TEXT] [--charter-file PATH] [--ref PATH] [--member TARGET[:ROLE[:NAME]]] [--expect-terminal NAME=ID] [--brief NAME=TEXT] [--project PATH] [--rules TEXT] [--rules-file PATH] [--instructions NAME=TEXT] [--from-workspace ID] [--names {prefixed,plain}] [--rename] [--steal] [--reuse] [--use] [--new] [--workspace ID] [--spawn ROLE:HARNESS[/PROFILE][:CWD]] [--spawn-name ROLE=NAME] [--permissions {yolo,native}] [--canvas] [--member-permissions NAME|ROLE=MODE] [--leader NAME|role:ROLE | --manager NAME|role:ROLE] [--model ROLE|KIND=MODEL[@EFFORT]] [--template NAME] [--unlisted] [--autonomous] [--allow-provider HARNESS:PROVIDER] [--max-workers MAX_WORKERS] [--acceptance ACCEPTANCE] [--inherit TEAM|PATH] [--no-rules] [--no-facts] [--no-canvas] [--keep-authors] [--team-can-edit] [--skip-unknown] [--skip-missing] team
+herdr-synapse create [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket PATH] [--session-mismatch-ok] [--charter TEXT] [--charter-file PATH] [--ref PATH] [--member TARGET[:ROLE[:NAME]]] [--expect-terminal NAME=ID] [--brief NAME=TEXT] [--project PATH] [--rules TEXT] [--rules-file PATH] [--instructions NAME=TEXT] [--from-workspace ID] [--names {prefixed,plain}] [--rename] [--steal] [--reuse] [--use] [--new] [--workspace ID] [--spawn ROLE:HARNESS[/PROFILE][:CWD]] [--spawn-name ROLE=NAME] [--permissions {yolo,native}] [--canvas] [--member-permissions NAME|ROLE=MODE] [--leader NAME|role:ROLE|self | --manager NAME|role:ROLE|self] [--model ROLE|KIND=MODEL[@EFFORT]] [--template NAME] [--unlisted] [--autonomous] [--allow-provider HARNESS:PROVIDER] [--max-workers MAX_WORKERS] [--acceptance ACCEPTANCE] [--inherit TEAM|PATH] [--no-rules] [--no-facts] [--no-canvas] [--keep-authors] [--team-can-edit] [--skip-unknown] [--skip-missing] team
 ```
 
 </details>
@@ -388,10 +388,10 @@ herdr-synapse resume [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket
 </details>
 
 <details>
-<summary><code>manager</code> — show, set, or clear the member that coordinates the team</summary>
+<summary><code>manager</code> — show, add, remove, set, or clear the member(s) that coordinate the team</summary>
 
 ```text
-herdr-synapse manager [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket PATH] [--session-mismatch-ok] [--clear] [--operator] [--ttl DURATION] [--note TEXT] [member]
+herdr-synapse manager [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket PATH] [--session-mismatch-ok] [--clear] [--operator] [--ttl DURATION] [--note TEXT] [NAME|add|remove|set|show|clear] [NAME ...]
 ```
 
 </details>

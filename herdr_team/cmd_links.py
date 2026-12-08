@@ -30,9 +30,21 @@ def _author(args: argparse.Namespace, layout: Any, api: Any, team: str) -> Any:
     return author
 
 
-def _announce(layout: Any, team: str, event: str, text: str, manager: Optional[str], extra: Dict[str, Any]) -> Optional[int]:
+def _announce(layout: Any, team: str, event: str, text: str, manager: Optional[Any] = None,
+              extra: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Announce something on ``team``'s board, naming every manager as well as ``all``.
+
+    A team may have co-managers and this is a fact all of them have to act on:
+    a record addressed only to the team is a broadcast the delivery gate holds,
+    so the holders are named. ``manager`` is the fallback for a roster that
+    cannot be read (the announcement still goes out, addressed to ``all``).
+    """
+    holders = list(_links.managers_of(layout.session, team))
+    if not holders and manager:
+        holders = [manager] if isinstance(manager, str) else [str(name) for name in manager if name]
     try:
-        return _roster.append_system_record(layout.team(team), event, text, to=[manager, "all"] if manager else ["all"], extra=extra, socket=os.fspath(layout.socket))
+        return _roster.append_system_record(layout.team(team), event, text, to=holders + ["all"],
+                                            extra=extra or {}, socket=os.fspath(layout.socket))
     except HerdrTeamError:
         return None
 
@@ -56,6 +68,7 @@ def _run_link(args: argparse.Namespace) -> int:
         if not layout.session.team(team).team_json.is_file():
             raise HerdrTeamError("team_not_found", "team {!r} does not exist in this session".format(team), EXIT_REFUSED, {"team": team, "teams": layout.session.list_teams()})
     managers = {team: _links.manager_of(layout.session, team) for team in (a, b)}
+    holders = {team: _links.managers_of(layout.session, team) for team in (a, b)}
     for team, manager in managers.items():
         if manager is None:
             raise HerdrTeamError("link_no_manager", "{} has no manager; the link runs through the managers, so set one first: herdr-synapse --team {} manager <name>".format(team, team), EXIT_REFUSED, {"team": team})
@@ -65,12 +78,17 @@ def _run_link(args: argparse.Namespace) -> int:
     records: Dict[str, Optional[int]] = {}
     if created:
         for team, other in ((a, b), (b, a)):
-            text = "{} is now linked to {}: its manager is {}. Managers post to it with: {}{}".format(
-                team, other, managers[other], HOW.format(other=other), " Why: {}".format(args.note) if args.note else "")
+            text = "{} is now linked to {}: its manager{} {}. Managers post to it with: {}{}".format(
+                team, other, "s" if len(holders[other]) > 1 else "", ", ".join(holders[other]),
+                HOW.format(other=other), " Why: {}".format(args.note) if args.note else "")
             records[team] = _announce(layout, team, "link_established", text, managers[team],
-                                      {"link": link.id, "other_team": other, "other_manager": managers[other], "manager": managers[team], "note": args.note})
-    payload = {"link": link.to_json(), "created": created, "managers": managers, "state": _links.state(layout.session, link), "records": records}
-    return emit(args, payload, "{} <-> {} {} (managers: {} and {})".format(a, b, "linked" if created else "already linked", managers[a], managers[b]))
+                                      {"link": link.id, "other_team": other, "other_manager": managers[other],
+                                       "other_managers": holders[other], "manager": managers[team],
+                                       "managers": holders[team], "note": args.note})
+    payload = {"link": link.to_json(), "created": created, "managers": managers, "managers_all": holders,
+               "state": _links.state(layout.session, link), "records": records}
+    return emit(args, payload, "{} <-> {} {} (managers: {} and {})".format(
+        a, b, "linked" if created else "already linked", ", ".join(holders[a]), ", ".join(holders[b])))
 
 
 def _run_unlink(args: argparse.Namespace) -> int:
