@@ -1761,10 +1761,19 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
             return result
 
         try:
-            # Query beads directly (not via load() which returns Items)
+            # Query beads directly (not via load() which returns Items). The
+            # comment bodies ride on the same rows (``--include-comments``), so
+            # the native-status reads below resolve from this one process
+            # instead of paying ``bd state`` + ``bd comments`` per bead: on the
+            # synapse team that was 30 rows x 2 calls x ~1s = the 40-55s that
+            # blocked the daemon's tick every five minutes (measured
+            # 2026-12-09). ``-n 0`` keeps the projection complete past bd's
+            # default limit; a row without a ``comments`` key simply has none.
             db_path = get_db_path(team)
             label = _team_label(team)
-            rc, out, err = _run_bd(["list", "--label", label, "--all", "--json"], db_path=db_path)
+            rc, out, err = _run_bd(
+                ["list", "--label", label, "--all", "--json", "--include-comments", "-n", "0"],
+                db_path=db_path)
             if rc != 0 or not out:
                 result["errors"].append("bd list failed: {}".format(err))
                 return result
@@ -1849,7 +1858,7 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                 if (beads_normalized != json_normalized and native_enabled(team)
                         and any(str(lab).startswith("synapse-review-by:")
                                 for lab in (bead.get("labels") or []))):
-                    derived = _bead_native_status(team, bead)
+                    derived = _bead_native_status(team, bead, inline_comments=True)
                     if derived:
                         beads_normalized = derived
 
@@ -1935,8 +1944,16 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                     # Fast projection plus a state read only for items whose
                     # cache says "in review": review state lives in the native
                     # dimension, which the projection cannot see. Full
-                    # reconstruction here cost one bd round-trip per bead.
-                    native_items = self.load_beads(team) or {}
+                    # reconstruction here cost one bd round-trip per bead, and
+                    # ``load_beads`` paid its own ``bd list`` for rows verify had
+                    # already read; projecting from the rows in hand removes that
+                    # whole subprocess (2026-12-09).
+                    native_items: Dict[str, W.Item] = {}
+                    for bead in beads:
+                        if not isinstance(bead, dict):
+                            continue
+                        nitem = self._bead_to_item(bead, team, bead_to_wid)
+                        native_items[nitem.id] = nitem
                     cache_items = W.load(team)
                     stale = []
                     bead_by_wid = {}
@@ -1961,7 +1978,7 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                             # with the cache: that keeps verify to seconds.
                             row = bead_by_wid.get(wid)
                             if row is not None:
-                                derived = _bead_native_status(team, row)
+                                derived = _bead_native_status(team, row, inline_comments=True)
                                 if derived:
                                     nitem.status = derived
                         statuses_equal = (citem.status == nitem.status or
@@ -1981,7 +1998,7 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                             if citem is None or row is None:
                                 still_stale.append(wid)
                                 continue
-                            derived = _bead_native_status(team, row)
+                            derived = _bead_native_status(team, row, inline_comments=True)
                             native_status = derived or self._normalize_status_for_verify(row)
                             equal = (citem.status == native_status or
                                      frozenset((citem.status, native_status)) in equivalent)
@@ -2551,29 +2568,47 @@ def _native_bead(team, bead_id: str) -> Dict[str, Any]:
     return rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
 
 
-def _bead_native_status(team, bead: Dict[str, Any]) -> Optional[str]:
-    """Status implied by the native model: state dimension first, then comments."""
+def _bead_native_status(team, bead: Dict[str, Any], inline_comments: bool = False) -> Optional[str]:
+    """Status implied by the native model: state dimension first, then comments.
+
+    The state dimension *is* the ``synapse_review:<value>`` label — ``bd state``
+    only extracts that label — so it is read off the row when the row carries
+    labels, which every ``bd list`` / ``bd show --json`` row does (measured 95/95
+    agreement with the CLI, 2026-12-09). ``inline_comments`` says the row came
+    from a read that streamed the comment bodies (``--include-comments``), so a
+    missing ``comments`` key means "no comments" rather than "not fetched"; only
+    the CLI fallback then costs a subprocess.
+    """
     bead_id = str(bead.get("id") or "")
     if not bead_id:
         return None
     db = get_db_path(team)
-    rc, out, _err = _run_bd(["state", bead_id, NATIVE_DIMENSION], db_path=db)
-    state = out.strip() if rc == 0 else ""
-    # bd 1.3.1 prints "(no synapse_review state set)" with rc=0; that sentence is
-    # not a state and must not suppress comment-derived status.
-    if state.startswith("(no ") or "no " + NATIVE_DIMENSION + " state" in state:
-        state = ""
+    state = ""
+    for lab in (bead.get("labels") or []):
+        if isinstance(lab, str) and lab.startswith(NATIVE_DIMENSION + ":"):
+            state = lab.split(":", 1)[1].strip()
+            break
+    if not state:
+        rc, out, _err = _run_bd(["state", bead_id, NATIVE_DIMENSION], db_path=db)
+        state = out.strip() if rc == 0 else ""
+        # bd 1.3.1 prints "(no synapse_review state set)" with rc=0; that sentence is
+        # not a state and must not suppress comment-derived status.
+        if state.startswith("(no ") or "no " + NATIVE_DIMENSION + " state" in state:
+            state = ""
     if state == "awaiting":
         return W.STATUS_IN_REVIEW
     if state == "changes":
         return W.STATUS_CHANGES
-    rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
-    if rc != 0 or not out:
-        return None
-    try:
-        comments = json.loads(out)
-    except Exception:
-        return None
+    if inline_comments:
+        comments = bead.get("comments") or []
+    else:
+        rc, out, _err = _run_bd(["comments", bead_id, "--json"], db_path=db)
+        if rc != 0 or not out:
+            return None
+        try:
+            comments = json.loads(out)
+        except Exception:
+            return None
     return parse_native_comments(comments).get("status")
 
 

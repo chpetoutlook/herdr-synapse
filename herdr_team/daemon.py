@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from herdr_team import PLUGIN_ID, VERSION, capabilities, gate, nudge, paths, render, roster, sanitize, store
+from herdr_team import PLUGIN_ID, VERSION, attribution, capabilities, gate, nudge, paths, render, roster, sanitize, store
 from herdr_team import charter as _charter
 from herdr_team import identity as _identity
 from herdr_team import launch as _launch
@@ -91,6 +91,9 @@ TASK_TTL_MS = 120000
 POLL_IDLE_S = 2.0
 POLL_PENDING_S = 0.5
 TAIL_TICK_S = 1.0
+#: Tick phases slower than this (ms) are logged to stderr so steady-state CPU
+#: drivers (e.g. scan_teams every 2s, lead_escalate) can be isolated.
+PHASE_SLOW_MS = 500.0
 #: How often the daemon wakes the members whose work is stuck (one tick is one second).
 MANAGER_NUDGE_INTERVAL_TICKS = 60
 #: An owner holding unclaimed or stalled work is woken on the same one-minute
@@ -950,6 +953,9 @@ def _grandchild_main(
             sys.stderr.flush()
 
         # A stop request left over from a previous run must not stop this one.
+        # ``stop_requested`` is only a restart-reason hint: a stop file on disk at start means
+        # the previous daemon was told to stop (``daemon stop``), not that it crashed.
+        stop_requested = stop_file(session).exists()
         try:
             stop_file(session).unlink()
         except OSError:
@@ -979,6 +985,30 @@ def _grandchild_main(
                 return
             log("server not reachable at start ({}); will retry".format(err))
         info = daemon.write_info(started=True)
+        reason = attribution.classify_restart_reason(
+            replace=replace,
+            replaced=bool(lock_info.get("replaced")),
+            holder=lock_info.get("holder"),
+            stop_file_present=stop_requested,
+        )
+        attribution.record_restart(
+            session,
+            pid=info.pid,
+            start_time=info.start_time,
+            code_digest=info.code_digest,
+            manifest_version=info.manifest_version,
+            reason=reason,
+            replaced_pid=(lock_info.get("holder") or {}).get("pid") if isinstance(lock_info.get("holder"), dict) else None,
+            socket=info.socket,
+            plugin_root=os.fspath(plugin_root()),
+        )
+        log("restart recorded: reason={} digest={} version={}".format(reason, info.code_digest, info.manifest_version))
+        plugins_json = paths.config_dir(dict(os.environ)) / "plugins.json"
+        violation = attribution.check_plugin_root(os.fspath(plugin_root()), plugins_json)
+        if violation is not None:
+            # Reports only. A roaming duplicate root is the stale-code condition in its real
+            # form; it is never deleted from here, only surfaced for the operator.
+            log("WARNING: active plugin root is the roaming duplicate: {} (marker {})".format(violation.get("plugin_root"), violation.get("marker")))
         log("started pid {} start_time {!r} socket {} {}".format(info.pid, info.start_time, layout.socket, _stdio_description(session)))
         log("identity env unset: {}; session env unset: {}".format(_identity_env_unset(), _session_env_unset()))
         report({"status": "started", "replaced": bool(lock_info.get("replaced")), "daemon": info.to_json()})
@@ -1992,6 +2022,9 @@ class Daemon:
         self.start_time = process_start_time(os.getpid()) or ""
         self.manifest_version = read_manifest_version()
         self.code_digest = read_code_digest()
+        #: Naming sends in a sliding window. Observation only: it decides whether to write a
+        #: burst capture after a send has gone out, never whether to send.
+        self.burst_counter = attribution.BurstCounter()
         self.manifest_seen: Optional[str] = None
         self.teams: Dict[str, TeamState] = {}
         self.agents: Dict[str, Dict[str, Any]] = {}
@@ -2455,10 +2488,15 @@ class Daemon:
         ``SystemExit`` and ``KeyboardInterrupt`` pass (``BaseException``).
         """
         try:
+            start = self.now_ms()
             fn()
         except Exception as err:  # noqa: BLE001 - F-07: the daemon must outlive one bad file/event
             self.counters["phase_errors"] += 1
             self.log("tick phase {} failed: {}: {}".format(name, type(err).__name__, err))
+        else:
+            dur_ms = self.now_ms() - start
+            if dur_ms >= PHASE_SLOW_MS:
+                self.log("tick phase {} slow: {:.1f}ms".format(name, dur_ms))
 
     def manager_nudge_tick(self) -> None:
         """Wake the members whose work is stuck, on two cadences.
@@ -5562,6 +5600,7 @@ class Daemon:
         try:
             self.api.request("agent.rename", {"target": pane_id, "name": name}, timeout=5.0)
             rt.name_applied = (pane_id, name, now_s)
+            self._note_naming_send(now_s, "agent.rename")
             self.log("{}: re-applied name {} on {}".format(team.name, name, pane_id))
         except HerdrTeamError as err:
             rt.name_applied = (pane_id, name, now_s)
@@ -5590,6 +5629,7 @@ class Daemon:
                     # label_pane does not spend a second pane.list.
                     roster.label_pane(self.api, old_pane, None, when=team.pane_labels,
                                       current=pane.get("label"))
+                    self._note_naming_send(self.clock(), "pane.rename")
                 return
 
     def _apply_label(self, team: TeamState, member: Dict[str, Any], pane_id: str) -> None:
@@ -5629,6 +5669,30 @@ class Daemon:
             self.log("{}: pane.rename {} failed: {}".format(team.name, pane_id, err.code))
             return
         rt.label_applied = (pane_id, label)
+        self._note_naming_send(self.clock(), "pane.rename")
+
+    def _note_naming_send(self, now_s: float, method: str) -> None:
+        """Count a naming send that already went out; write a burst capture if it closed a burst.
+
+        Called *after* an ``agent.rename`` / ``pane.rename`` request returns, so it observes
+        what the daemon actually sent. The counter is fed the wall clock the method is called
+        with (the reconcile passes its own monotonic ``now_s``), which is that send's timestamp;
+        the record's ``at`` is stamped independently. It never sends, blocks, or changes a
+        naming decision.
+        """
+        try:
+            if self.burst_counter.note(now_s, method):
+                attribution.record_burst(
+                    self.session,
+                    window_s=self.burst_counter.window_s,
+                    counts=self.burst_counter.counts(),
+                    daemon_pid=os.getpid(),
+                    code_digest=self.code_digest,
+                    manifest_version=self.manifest_version,
+                    trigger=method,
+                )
+        except Exception:  # noqa: BLE001 - observation must never break the loop
+            pass
 
     # -- tokens ------------------------------------------------------------------------
 

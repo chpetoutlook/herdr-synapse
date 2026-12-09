@@ -1525,6 +1525,112 @@ class VerifyHistoryTests(unittest.TestCase):
         self.assertEqual(rows[1]["cache_fresh"], True)
 
 
+class NativeStatusFromTheBulkReadTests(unittest.TestCase):
+    """`_bead_native_status` must resolve from the row it is given.
+
+    Live cost, 2026-12-09: each call paid `bd state` + `bd comments` (~2 x 1s),
+    and verify made 30 of them for the synapse team, so every five-minute verify
+    blocked the daemon's tick for 40-55s. Both facts are already on the row: the
+    state dimension is the `synapse_review:<value>` label (`bd state` extracts
+    exactly that), and `--include-comments` streams the comment bodies on the
+    same `bd list` process. These pin the fast path and keep the CLI fallbacks
+    for a caller holding a bare row.
+    """
+
+    def setUp(self):
+        self._orig_run_bd = WS._run_bd
+        self.addCleanup(setattr, WS, "_run_bd", self._orig_run_bd)
+        self.calls = []
+
+    def _spy(self, rows=()):
+        def fake(args, **_kw):
+            self.calls.append(list(args))
+            return 0, json.dumps(list(rows)), ""
+        WS._run_bd = fake
+
+    def test_the_state_label_is_the_status_and_costs_no_subprocess(self):
+        self._spy()
+        bead = {"id": "bd-1", "status": "closed",
+                "labels": ["team:synapse", "synapse-work-id:W-1",
+                           "synapse_review:awaiting"]}
+        self.assertEqual(WS._bead_native_status(team(), bead), W.STATUS_IN_REVIEW)
+        self.assertEqual(self.calls, [], "a labelled row must not call bd")
+        bead["labels"][-1] = "synapse_review:changes"
+        self.assertEqual(WS._bead_native_status(team(), bead), W.STATUS_CHANGES)
+        self.assertEqual(self.calls, [])
+
+    def test_inline_comments_are_parsed_without_a_bd_call(self):
+        self._spy()
+        bead = {"id": "bd-1", "status": "in_progress",
+                "labels": ["team:synapse", "synapse-work-id:W-1", "synapse_review:none"],
+                "comments": [{"author": "Bob", "created_at": "2026-12-09T00:00:00Z",
+                              "text": "REVIEW REQUESTED: by=bob at=2026-12-09T00:00:00Z"}]}
+        self.assertEqual(WS._bead_native_status(team(), bead, inline_comments=True),
+                         W.STATUS_IN_REVIEW)
+        self.assertEqual(self.calls, [], "inline comments must not call bd")
+
+    def test_a_bare_row_still_falls_back_to_the_cli(self):
+        def fake(args, **_kw):
+            self.calls.append(list(args))
+            if args[0] == "state":
+                return 0, "changes", ""
+            return 1, "", "unexpected"
+        WS._run_bd = fake
+        bare = {"id": "bd-1", "status": "in_progress"}
+        self.assertEqual(WS._bead_native_status(team(), bare), W.STATUS_CHANGES)
+        self.assertEqual([c[0] for c in self.calls], ["state"])
+
+    def test_verify_reads_comments_on_the_one_bulk_list_and_never_per_bead(self):
+        """The whole property, through verify: one `bd list`, no `bd state`/`bd comments`."""
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = WS.Path(tmp.name)
+        tpaths = _TeamPaths(root)
+        (root / "work.jsonl").write_text(
+            _event("create", "W-1", title="One") +
+            _event("create", "W-2", title="Two") + "\n", encoding="utf-8")
+        # W-1: cache says in_review, bead is closed + awaiting -> agrees, no
+        # divergence and no stale (a review-request comment supplies the state).
+        rows = [
+            {"id": "bd-1", "title": "One", "status": "in_progress", "assignee": "alice",
+             "labels": ["team:synapse", "synapse-work-id:W-1", "synapse_review:none"],
+             "comments": [{"author": "Bob", "created_at": "2026-12-09T00:00:00Z",
+                           "text": "REVIEW REQUESTED: by=bob at=2026-12-09T00:00:00Z"}]},
+            {"id": "bd-2", "title": "Two", "status": "open", "assignee": "alice",
+             "labels": ["team:synapse", "synapse-work-id:W-2", "synapse_review:none"]},
+        ]
+        orig_available = WS.BeadsWorkStore.available
+        self.addCleanup(setattr, WS.BeadsWorkStore, "available", orig_available)
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+
+        def fake(args, **_kw):
+            self.calls.append(list(args))
+            verb = args[0]
+            if verb == "list" and "--label" in args:
+                return 0, json.dumps(rows), ""
+            if verb == "list" and "--label-pattern" in args:
+                return 0, "[]", ""
+            if verb == "gate":
+                return 0, '{"gates": []}', ""
+            if verb == "merge-slot":
+                return 0, "{}", ""
+            return 1, "", "unexpected verb {}".format(verb)
+        WS._run_bd = fake
+
+        store = WS.Tier4ParallelWorkStore()
+        store.verify(tpaths)
+
+        verbs = [c[0] for c in self.calls]
+        self.assertNotIn("state", verbs, "verify must not read state per bead")
+        self.assertNotIn("comments", verbs, "verify must not read comments per bead")
+        bulk = [c for c in self.calls if c[0] == "list" and "--label" in c]
+        self.assertEqual(len(bulk), 1,
+                         "verify must do exactly one team-labelled bulk list for its rows")
+        # And the bulk read must have asked for the comment bodies it relies on:
+        self.assertIn("--include-comments", bulk[0])
+
+
 class ClearResolvedFaultTests(unittest.TestCase):
     """A write fault must not outlive the condition that produced it.
 
