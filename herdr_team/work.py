@@ -115,6 +115,48 @@ MAX_TITLE_CHARS = 200
 MAX_FIELD_CHARS = 1000
 MAX_SUMMARY_CHARS = 800
 MAX_LIST_ITEMS = 20
+
+#: W-90: what a settle's ``--deliverable`` turned out to be. A deliverable list
+#: is posted as filesystem refs, so a reviewer has to be able to tell a file
+#: that ships from a path that never existed and from an evidence note.
+#:
+#: The kinds are a DATA CONTRACT only -- ``work`` stays free of IO. The probe
+#: that decides them runs in ``cmd_work._done``, on the host that is settling,
+#: because existence and git-tracking are only meaningful relative to a cwd and
+#: a repository. A central store cannot re-derive them afterwards, so they are
+#: recorded at settle time instead of guessed at read time.
+#:
+#: ``url``              an http(s) reference; landable by definition, not a file
+#: ``prose``            free text, not path-shaped ("two dated sources")
+#: ``bare``            a single token with no separator that was not found here
+#: ``path_ok``          exists and would be carried by a commit
+#: ``path_untracked``   exists but git does not track it, so a commit misses it
+#: ``path_ignored``     exists but is deliberately excluded from version control
+#: ``path_missing``     path-shaped, and nothing is at that location
+DELIVERABLE_KINDS = (
+    "url", "prose", "bare", "path_ok", "path_untracked", "path_ignored", "path_missing",
+)
+
+#: Kinds that mean "this will not appear in a commit". They do not refuse on
+#: their own -- 39% of the deliverables already recorded are bare names, and a
+#: rule that rejected them would reject the team's actual work -- but they are
+#: labelled wherever a reviewer reads the row.
+DELIVERABLE_UNLANDABLE_KINDS = ("path_untracked", "path_ignored", "path_missing")
+
+#: How the human ``work show`` view annotates a deliverable. Only the kinds that
+#: need a word get one, so an ordinary clean path renders exactly as before.
+DELIVERABLE_KIND_LABELS = {
+    "bare": "a name, not a verified path",
+    "path_untracked": "exists, not tracked by git - will not land",
+    "path_ignored": "exists, gitignored - will not land",
+    "path_missing": "no such file on the reporting host",
+}
+
+#: off: say nothing. record (default): note it on the attempt and warn.
+#: require: refuse a settle that names a path which is not there.
+DELIVERABLE_POLICIES = ("off", "record", "require")
+DEFAULT_DELIVERABLE_POLICY = "record"
+
 #: An attempt this long without a word from its owner is worth a look.
 QUIET_AFTER_S = 5 * 60
 
@@ -184,6 +226,10 @@ class Attempt:
     summary: Optional[str] = None
     deliverables: List[str] = field(default_factory=list)
     evidence: List[str] = field(default_factory=list)
+    #: W-90: parallel to ``deliverables`` -- one DELIVERABLE_KINDS value per
+    #: entry, measured on the settling host. Empty on attempts settled before
+    #: this existed, which is why readers must not assume it is populated.
+    deliverable_kinds: List[str] = field(default_factory=list)
     submissions: int = 0
     closed: bool = False  # reopened, reassigned or cancelled: nothing more settles here
     #: W-56: participants whose contribution this settlement went without
@@ -195,6 +241,7 @@ class Attempt:
             "n": self.n, "owner": self.owner, "gen": self.gen, "claimed_at": self.claimed_at,
             "settled_at": self.settled_at, "outcome": self.outcome, "summary": self.summary,
             "deliverables": list(self.deliverables), "evidence": list(self.evidence),
+            "deliverable_kinds": list(self.deliverable_kinds),
             "submissions": self.submissions, "closed": self.closed,
             "overridden": list(self.overridden),
         }
@@ -416,6 +463,16 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             current.summary = str(event.get("summary") or "")
             current.deliverables = [str(d) for d in event.get("deliverables") or [] if d is not None] if isinstance(event.get("deliverables"), list) else []
             current.evidence = [str(e) for e in event.get("evidence") or [] if e is not None] if isinstance(event.get("evidence"), list) else []
+            # W-90: the kinds measured at settle time, kept parallel to the
+            # deliverables. Guarded by a length check rather than trusted: an
+            # event written by an older build, or a truncated one, must not
+            # shift the label onto the neighbouring path.
+            kinds = event.get("deliverable_kinds")
+            current.deliverable_kinds = (
+                [str(k) if k in DELIVERABLE_KINDS else "prose" for k in kinds]
+                if isinstance(kinds, list) and len(kinds) == len(current.deliverables)
+                else []
+            )
             current.submissions += 1
             if isinstance(event.get("overridden"), list):
                 current.overridden = [str(n) for n in event["overridden"] if n is not None]
@@ -1339,3 +1396,43 @@ def clean_list(values: Optional[Iterable[Any]], what: str) -> List[str]:
     if len(out) > MAX_LIST_ITEMS:
         raise UsageError("at most {} {}".format(MAX_LIST_ITEMS, what))
     return out
+
+
+def deliverable_kind(value: str, exists: Optional[bool], tracked: Optional[bool],
+                     ignored: bool = False) -> str:
+    """Classify one ``--deliverable`` from facts the caller measured.
+
+    ``work`` does no IO: the caller decides what it can see and passes it in.
+    ``exists is None`` means "not determined" -- the honest answer when the
+    caller has no trustworthy cwd -- and that is what a bare name gets, so a
+    name is never silently promoted to a verified path.
+
+    A URL is landable in its own right and never a file, so it short-circuits.
+    Path-shaped means a separator or a file-ish token: prose like "two dated
+    sources" has spaces and is not a path, and classifying it as one would
+    manufacture a failure out of a perfectly good deliverable.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return "prose"
+    if text.lower().startswith(("http://", "https://")):
+        return "url"
+    has_sep = ("/" in text) or ("\\" in text)
+    if not has_sep and (" " in text or "\t" in text):
+        # Free text, not a location. Requires whitespace to be prose: a single
+        # token may still be a filename in the caller's cwd.
+        return "prose"
+    if exists is False:
+        return "path_missing" if has_sep else "bare"
+    if ignored:
+        return "path_ignored"
+    if exists and tracked is False:
+        return "path_untracked"
+    if exists and tracked:
+        return "path_ok"
+    # exists is None (caller could not determine it): do not guess. A bare name
+    # stays "bare"; a path-shaped string with no evidence is still not claimed
+    # as a verified path, so it is reported as missing rather than clean.
+    if exists is None and has_sep:
+        return "path_missing"
+    return "path_ok" if exists else "bare"

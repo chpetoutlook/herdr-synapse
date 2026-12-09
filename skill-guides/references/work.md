@@ -19,6 +19,16 @@ Statuses: open, assigned, in_progress, blocked, in_review, changes_requested,
 done, failed, partial, cancelled. A team can require Acceptance on every item
 (`config.work.acceptance: require`); by default a missing one only warns.
 
+`--deliverable` is a filesystem path or a URL, and it is checked against what is
+actually there when you settle. Each entry is recorded with a kind — `path_ok`,
+`path_untracked`, `path_ignored`, `path_missing`, `url`, `prose` or `bare` — and
+`work show` labels the ones that will not land, so a reviewer can tell a file
+that ships from a path that never existed and from an evidence note. The default
+policy `config.work.deliverable: record` warns and keeps the row;
+`require` refuses a settle that names a missing or untracked path; `off` says
+nothing. Put evidence in `--evidence`: it is not path-checked, and a path that
+will not land belongs there rather than in the deliverable list.
+
 Errors worth knowing: `attempt_fenced` (you restarted since claiming: claim
 again), `work_waiting` (a dependency is unfinished), `work_taken` (someone
 else owns it), `work_already_settled`.

@@ -2394,20 +2394,40 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
         # generation (event["gen"]). The parser keys attempts by this n; using
         # gen produced "ATTEMPT #8" for attempt #1 (W-48, 2026-11-25).
         n = event.get("n", event.get("gen", 1))
-        return ("ATTEMPT #{}: owner={} gen={} claimed={} settled={} outcome={} summary={} "
+        # W-90: the kinds must survive this round-trip. A beads-native team reads
+        # attempts back from THESE comments, not from the JSON event stream, so a
+        # kind written only to the event is lost on every production read -- the
+        # reviewer then sees an unlabelled deliverable list, which is exactly the
+        # evidence/deliverable ambiguity W-90 exists to remove. Written as a
+        # positional list parallel to ``deliverables``: a length mismatch is
+        # caught on the parse side, never guessed at.
+        kinds = event.get("deliverable_kinds")
+        # W-92: escape the free-text summary so it cannot impersonate structured tokens.
+        # Uses the same _nescape/_nunescape pair as _nlist/_split_items for paths.
+        # Backward compatible: old comments have raw summaries, _nunescape is a no-op on plain text.
+        summary = _nescape(_nf(event, "summary") or "-")
+        line = ("ATTEMPT #{}: owner={} gen={} claimed={} settled={} outcome={} summary={} "
                 "deliverables={} evidence={} submissions={} closed=true").format(
                     n, by, event.get("gen", 0), _nf(event, "claimed_at") or "-", at,
-                    _nf(event, "outcome") or "-", _nf(event, "summary") or "-",
+                    _nf(event, "outcome") or "-", summary,
                     _nlist(event.get("deliverables")), _nlist(event.get("evidence")),
                     int(event.get("submissions") or 1))
+        if isinstance(kinds, list) and kinds:
+            line += " kinds={}".format(_nlist(kinds))
+        return line
     if op == W.OP_REVIEW:
         verdict = _nf(event, "verdict") or "approved"
         head = "REVIEW APPROVED" if verdict == "approved" else "REVIEW CHANGES"
-        return "{}: by={} at={} note={}".format(head, by, at, _nf(event, "note") or "-")
+        # W-92 follow-up: escape the free-text note (same escaping as summary).
+        # Backward compatible: old comments have raw notes, _nunescape is a no-op on plain text.
+        note = _nescape(_nf(event, "note") or "-")
+        return "{}: by={} at={} note={}".format(head, by, at, note)
     if op == W.OP_RULE:
+        # W-92: escape the free-text summary (same escaping as ATTEMPT comments).
+        summary = _nescape(_nf(event, "summary") or "-")
         return "RULING: outcome={} status={} by={} at={}\nsummary: {}\nevidence: {}".format(
             _nf(event, "outcome") or "-", _nf(event, "status") or "-", by, at,
-            _nf(event, "summary") or "-", _nlist(event.get("evidence")))
+            summary, _nlist(event.get("evidence")))
     if op == W.OP_REOPEN:
         return "REOPENED: defect={} by={} at={}".format(_nf(event, "reason") or "-", by, at)
     if op == W.OP_CLOSE:
@@ -2880,17 +2900,62 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
 
 
 def _split_value(text: str, key: str) -> Optional[str]:
-    """Read a space-delimited key=value token from a structured comment line."""
-    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\s;]*)", text or "")
+    """Read a space-delimited key=value token from a structured comment line.
+
+    Uses a lookahead to find the LAST occurrence (the real structured token at
+    end of line), not an impersonated token in the free-text summary field.
+    """
+    # Pattern matches key=value up to the next key= or end of line.
+    # This mirrors _split_tail's lookahead but for single-valued tokens.
+    pattern = r"(?:^|[\s;])" + re.escape(key) + r"=([^\s;]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)"
+    m = re.search(pattern, text or "")
     if not m:
         return None
     value = m.group(1).strip()
     return None if value in ("", "-") else value
 
 
+# Known structured token names across all comment types (for lookahead in _split_tail).
+# Only these are valid as the "next token" after a free-text field.
+# This prevents backward-compatibility issues where old raw notes containing
+# arbitrary "word=" patterns (e.g., "rc=1") were incorrectly treated as the
+# start of the next structured token.
+_KNOWN_TOKENS = frozenset({
+    # ATTEMPT
+    "owner", "gen", "claimed", "settled", "outcome", "summary",
+    "deliverables", "evidence", "submissions", "closed", "kinds",
+    # REVIEW
+    "by", "at", "note", "verdict",
+    # RULING
+    "status", "evidence",
+    # UPDATE / BRIEF_PANEL
+    "fields", "title", "proposed_brief", "rev",
+    "brief_panel_members", "brief_panel_dispositions",
+    # CLAIM
+    "n",
+    # ASSIGN
+    # REOPEN
+    "defect",
+    # CLOSE / CANCEL / BLOCK / UNBLOCK
+    "reason", "blocked_from",
+})
+
+
 def _split_tail(text: str, key: str) -> Optional[str]:
-    """Read a free-text key= value that runs to the end of the line."""
-    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\n]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", text or "")
+    """Read a free-text key= value that runs to the end of the line.
+
+    Uses a lookahead restricted to KNOWN structured token names. This preserves
+    backward compatibility: old comments with raw notes containing arbitrary
+    "word=" (e.g., "rc=1") are read to end-of-line because "rc" is not a
+    known token name.
+    """
+    # Build lookahead pattern from known token names only
+    token_alts = "|".join(re.escape(t) for t in _KNOWN_TOKENS)
+    pattern = (
+        r"(?:^|[\s;])" + re.escape(key) +
+        r"=([^\n]*?)(?=\s+(?:" + token_alts + r")=|$)"
+    )
+    m = re.search(pattern, text or "")
     if not m:
         return None
     value = m.group(1).strip()
@@ -2907,8 +2972,15 @@ def _colon_value(text: str, key: str) -> Optional[str]:
 
 
 def _split_list_value(text: str, key: str) -> Optional[str]:
-    """Read a semicolon-separated list token (delimiters are part of the value)."""
-    m = re.search(r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*)", text or "")
+    """Read a semicolon-separated list token (delimiters are part of the value).
+
+    Uses a lookahead to find the LAST occurrence (the real structured token at
+    end of line), not an impersonated token in the free-text summary field.
+    """
+    # Pattern matches key=value up to the next key= or end of line.
+    # This mirrors _split_tail's lookahead but for list-valued tokens.
+    pattern = r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)"
+    m = re.search(pattern, text or "")
     if not m:
         return None
     value = m.group(1).strip()
@@ -3053,12 +3125,16 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                                "settled_at": None, "outcome": None, "summary": None,
                                "deliverables": [], "evidence": [], "submissions": 0, "closed": False}
                     out["attempts"].append(attempt)
+                # W-92: unescape the summary (backward compatible with old raw summaries).
+                raw_summary = _split_tail(line, "summary")
+                summary = _nunescape(raw_summary) if raw_summary is not None else None
                 attempt.update({
                     "settled_at": _split_value(line, "settled"),
                     "outcome": _split_value(line, "outcome"),
-                    "summary": _split_tail(line, "summary"),
+                    "summary": summary,
                     "deliverables": _split_items(_split_list_value(line, "deliverables")),
                     "evidence": _split_items(_split_list_value(line, "evidence")),
+                    "deliverable_kinds": _split_items(_split_list_value(line, "kinds")),
                     "submissions": int(_split_value(line, "submissions") or 0),
                     "closed": str(_split_value(line, "closed")).lower() == "true",
                 })
@@ -3075,13 +3151,19 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                 out["status"] = W.STATUS_IN_REVIEW
             elif line.startswith("REVIEW APPROVED:") or line.startswith("REVIEW CHANGES:"):
                 approved = line.startswith("REVIEW APPROVED:")
+                # W-92 follow-up: unescape the note (backward compatible with old raw notes).
+                raw_note = _split_tail(line, "note")
+                note = _nunescape(raw_note) if raw_note is not None else None
                 out["reviews"].append({"op": "approved" if approved else "changes", "by": by, "at": at,
-                                       "note": _split_tail(line, "note")})
+                                       "note": note})
                 out["status"] = W.STATUS_DONE if approved else W.STATUS_CHANGES
             elif line.startswith("RULING:"):
+                # W-92: unescape the summary (backward compatible with old raw summaries).
+                raw_summary = _split_tail(text, "summary") or _colon_value(text, "summary")
+                summary = _nunescape(raw_summary) if raw_summary is not None else None
                 out["rulings"].append({
                     "outcome": _split_value(line, "outcome"), "status": _split_value(line, "status"),
-                    "summary": _split_tail(text, "summary") or _colon_value(text, "summary"),
+                    "summary": summary,
                     "by": by, "at": at,
                     "evidence": _split_ruling_evidence(_split_list_value(text, "evidence") or _colon_value(text, "evidence")),
                 })
@@ -3303,11 +3385,21 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
         base.brief_panel_dispositions = parsed["brief_panel_dispositions"]
     attempts = []
     for row in parsed["attempts"]:
+        # W-90: keep the kinds parallel to the deliverables. A comment written by
+        # an older build carries no ``kinds`` token, and a truncated one could
+        # carry a shorter list; either way the labels must not be shifted onto
+        # the wrong path, so a length mismatch degrades to "no kinds" rather
+        # than to a guess.
+        deliverables = list(row.get("deliverables") or [])
+        kinds = list(row.get("deliverable_kinds") or [])
+        if len(kinds) != len(deliverables):
+            kinds = []
         attempts.append(W.Attempt(
             n=int(row["n"]), owner=str(row["owner"]), gen=int(row["gen"]),
             claimed_at=str(row["claimed_at"]), settled_at=row.get("settled_at"),
             outcome=row.get("outcome"), summary=row.get("summary"),
-            deliverables=list(row.get("deliverables") or []), evidence=list(row.get("evidence") or []),
+            deliverables=deliverables, evidence=list(row.get("evidence") or []),
+            deliverable_kinds=kinds,
             submissions=int(row.get("submissions") or 0), closed=bool(row.get("closed"))))
     base.attempts = attempts
     base.reviews = parsed["reviews"]
@@ -3354,6 +3446,7 @@ def _replay_events(item) -> List[Dict[str, Any]]:
                             "gen": attempt.gen, "outcome": attempt.outcome,
                             "summary": attempt.summary, "deliverables": attempt.deliverables,
                             "evidence": attempt.evidence, "submissions": attempt.submissions,
+                            "deliverable_kinds": list(attempt.deliverable_kinds),
                             "at": attempt.settled_at or ""})
     for ruling in item.rulings:
         history.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),

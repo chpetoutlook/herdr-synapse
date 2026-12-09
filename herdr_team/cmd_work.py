@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -68,6 +69,106 @@ def _clean(raw: Optional[str], limit: int, what: str) -> str:
     if len(text) > limit:
         raise HerdrTeamError("text_too_long", "{} is {} characters; keep it under {}".format(what, len(text), limit), EXIT_REFUSED, {"field": what, "limit": limit})
     return text
+
+
+#: W-90: the bases a ``--deliverable`` path is resolved against, in order. The
+#: process cwd first (that is what the settling agent typed the path against),
+#: then each member's cwd. Existence is only ever meaningful relative to a
+#: working directory, so "not found here" records a fact about this host rather
+#: than a claim about the world -- the label says which.
+def _deliverable_bases(doc: Dict[str, Any]) -> List[str]:
+    bases: List[str] = []
+    try:
+        bases.append(os.getcwd())
+    except OSError:
+        pass
+    for member in doc.get("members") or []:
+        if not isinstance(member, dict):
+            continue
+        cwd = member.get("cwd")
+        if isinstance(cwd, str) and cwd and cwd not in bases:
+            bases.append(cwd)
+    return bases
+
+
+def _git_probe(base: str, rel: str) -> Tuple[Optional[bool], Optional[bool], bool]:
+    """``(exists, tracked, ignored)`` for ``rel`` under ``base`` -- measured, not assumed.
+
+    ``exists`` is None when the probe could not run at all, which must not be
+    confused with "not there": a git or filesystem error is not evidence either
+    way, and defaulting it to False would manufacture a path_missing verdict.
+    """
+    try:
+        path = Path(rel)
+        full = path if path.is_absolute() else Path(base) / path
+        exists = full.exists()
+        if not exists:
+            return False, False, False
+    except (OSError, ValueError):
+        return None, None, False
+    tracked = ignored = False
+    try:
+        # --error-unmatch makes an untracked path exit non-zero; check-ignore -q
+        # is silent and exits 0 only when a rule matches. Both are asked in the
+        # path's OWN repository, so a file outside it is not misread as clean.
+        where = full.parent if full.parent.exists() else Path(base)
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(where),
+                             capture_output=True, text=True, check=False)
+        if top.returncode == 0 and top.stdout.strip():
+            repo = top.stdout.strip()
+            tracked = subprocess.run(["git", "ls-files", "--error-unmatch", str(full)],
+                                     cwd=repo, capture_output=True, text=True,
+                                     check=False).returncode == 0
+            ignored = subprocess.run(["git", "check-ignore", "-q", str(full)],
+                                     cwd=repo, capture_output=True, text=True,
+                                     check=False).returncode == 0
+    except (OSError, ValueError):
+        return exists, None, False
+    return exists, tracked, ignored
+
+
+def _deliverable_kinds(values: Sequence[str], doc: Dict[str, Any]) -> List[str]:
+    """One DELIVERABLE_KINDS value per ``--deliverable``, measured on this host.
+
+    The pure classifier owns the url/prose short-circuits so the two layers
+    cannot drift: this function only supplies the facts it can actually measure.
+    """
+    bases = _deliverable_bases(doc)
+    kinds: List[str] = []
+    for value in values:
+        text = str(value).strip()
+        # Ask the classifier first, knowing nothing: it settles url and prose
+        # without any IO, and everything else needs a probe.
+        if W.deliverable_kind(text, None, None) in ("url", "prose"):
+            kinds.append(W.deliverable_kind(text, None, None))
+            continue
+        exists: Optional[bool] = None
+        tracked: Optional[bool] = None
+        ignored = False
+        determined = False
+        for base in bases:
+            probed_exists, probed_tracked, probed_ignored = _git_probe(base, text)
+            if probed_exists:
+                exists, tracked, ignored = True, probed_tracked, probed_ignored
+                determined = True
+                break
+            if probed_exists is False:
+                # Definitive for THIS base. Remember that some base answered,
+                # but keep looking: another base is where the file may live.
+                determined = True
+        if exists is None and determined:
+            # At least one base answered and none held the file. Only now is
+            # "not there" a measurement rather than an absence of one.
+            exists = False
+        kinds.append(W.deliverable_kind(text, exists, tracked, ignored))
+    return kinds
+
+
+def _deliverable_policy(doc: Dict[str, Any]) -> str:
+    config = doc.get("config") if isinstance(doc.get("config"), dict) else {}
+    work_cfg = config.get("work") if isinstance(config.get("work"), dict) else {}
+    policy = work_cfg.get("deliverable", W.DEFAULT_DELIVERABLE_POLICY)
+    return policy if policy in W.DELIVERABLE_POLICIES else W.DEFAULT_DELIVERABLE_POLICY
 
 
 def _managers(doc: Dict[str, Any]) -> List[str]:
@@ -1054,8 +1155,12 @@ def _show(args: argparse.Namespace) -> int:
             lines.append("attempt {} by {} (generation {}), claimed {}: {}".format(attempt.n, attempt.owner, attempt.gen, attempt.claimed_at, state))
             if attempt.summary:
                 lines.append("  summary: {}".format(attempt.summary))
-            for d in attempt.deliverables:
-                lines.append("  deliverable: {}".format(d))
+            for index, d in enumerate(attempt.deliverables):
+                kind = (attempt.deliverable_kinds[index]
+                        if index < len(attempt.deliverable_kinds) else None)
+                label = W.DELIVERABLE_KIND_LABELS.get(kind) if kind else None
+                lines.append("  deliverable: {}{}".format(
+                    d, "  [{}]".format(label) if label else ""))
             for e in attempt.evidence:
                 lines.append("  evidence: {}".format(e))
         for review in item.reviews:
@@ -1176,6 +1281,32 @@ def _done(args: argparse.Namespace) -> int:
         raise UsageError("--summary is required: what was done, what was found, what remains")
     deliverables = [_clean(d, 500, "deliverable") for d in W.clean_list(args.deliverable, "deliverables")]
     evidence = [_clean(e, 500, "evidence") for e in W.clean_list(args.evidence, "evidence entries")]
+    # W-90: classify what was declared, so a reviewer can tell a file that ships
+    # from evidence and from a path that was never there. Measured here, on the
+    # settling host, because existence and git state are not reconstructable
+    # from the store later. ``record`` (the default) annotates; only an explicit
+    # ``require`` policy refuses, because 39% of already-recorded deliverables
+    # are bare names and refusing those would reject the team's real work.
+    kinds = _deliverable_kinds(deliverables, doc) if deliverables else []
+    unlandable = [
+        value for value, kind in zip(deliverables, kinds)
+        if kind in W.DELIVERABLE_UNLANDABLE_KINDS
+    ]
+    if unlandable:
+        policy = _deliverable_policy(doc)
+        detail = ", ".join(
+            "{} ({})".format(value, W.DELIVERABLE_KIND_LABELS.get(kind, kind))
+            for value, kind in zip(deliverables, kinds)
+            if kind in W.DELIVERABLE_UNLANDABLE_KINDS)
+        if policy == "require":
+            raise HerdrTeamError(
+                "deliverable_unlandable",
+                "{} names deliverables that will not land: {}. Fix the paths, pass URLs, or set "
+                "config.work.deliverable to record".format(args.id, detail),
+                EXIT_REFUSED, {"id": args.id, "unlandable": unlandable})
+        if policy == "record":
+            warn(args, "{} deliverable(s) will not land as declared: {}".format(
+                len(unlandable), detail))
     gen = member_generation(doc, author)
     # CC-01 comment grammar: ATTEMPT #<n> is the attempt number, and claimed
     # must carry when that attempt was claimed (W-48, 2026-11-25). Both were
@@ -1183,6 +1314,7 @@ def _done(args: argparse.Namespace) -> int:
     attempt = item.attempt
     settle_fields = dict(gen=gen, outcome=args.outcome, summary=summary,
                          deliverables=deliverables, evidence=evidence,
+                         deliverable_kinds=kinds,
                          force=bool(getattr(args, "force", False)),
                          overlap_ok=bool(getattr(args, "overlap_ok", False)))
     if attempt is not None:
