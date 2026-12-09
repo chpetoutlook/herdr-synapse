@@ -109,6 +109,56 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(normalize(bead), W.STATUS_PARTIAL)
         self.assertEqual(normalize({"status": "in_progress", "labels": []}),
                          W.STATUS_IN_PROGRESS)
+    def test_close_reopen_and_cancel_free_text_survives_the_round_trip(self):
+        """W-93: the three remaining free-text emitters escape, and the reader
+        reads them back.
+
+        CLOSED/REOPENED/CANCELLED were the only emitters still writing raw free
+        text, and the parser kept only op/at/by -- so a close note, a reopen
+        defect or a cancel reason was written to the bead and discarded on every
+        native read. The text below deliberately contains ' kinds=' and ' by=',
+        the tokens W-90/W-92 built the escaping for: without the escape the
+        reason is truncated at the first ' by=' and its author becomes whatever
+        followed that token.
+        """
+        AT = "2026-12-09T12:00:00Z"
+        cases = [
+            ("close", "note", "closed: note contains reasons"),
+            ("reopen", "defect", "rework: summary=kinds=evidence by=someone at=elsewhere"),
+            ("cancel", "reason", "dropped: reason has by= and at= and kinds= inside"),
+        ]
+        for op, field, free_text in cases:
+            with self.subTest(op=op):
+                event = {"op": op, "at": AT, "by": "alice", "actor": "alice",
+                         "note": free_text, "reason": free_text, field: free_text}
+                written = WS._native_comment(event, "alice")
+                self.assertTrue(written, "the %s emitter wrote nothing" % op)
+                # escaped, so the free text cannot impersonate structured tokens
+                self.assertIn("%20", written)
+                parsed = WS.parse_native_comments(
+                    [{"text": written, "author": "alice", "created_at": AT}])
+                history = parsed["history"]
+                self.assertEqual(len(history), 1)
+                record = history[-1]
+                self.assertEqual(record[field], free_text)
+                # and the structured fields after the free text are still right
+                self.assertEqual((record["by"], record["at"]), ("alice", AT))
+
+    def test_a_comment_written_before_the_escape_still_reads_back(self):
+        """The escape is additive: raw text written by an older build parses.
+
+        _nunescape must be a no-op on anything without a %XX sequence, or every
+        historical close/reopen/cancel note would be lost by adding the reader.
+        """
+        raw_comment = "REOPENED: defect=plain old reason by=bob at=2026-12-01T00:00:00Z"
+        parsed = WS.parse_native_comments(
+            [{"text": raw_comment, "author": "bob",
+              "created_at": "2026-12-01T00:00:00Z"}])
+        record = parsed["history"][-1]
+        self.assertEqual(record["defect"], "plain old reason")
+        self.assertEqual((record["by"], record["at"]),
+                         ("bob", "2026-12-01T00:00:00Z"))
+
 
 
 class NativeWriteTests(unittest.TestCase):

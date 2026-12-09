@@ -2429,11 +2429,19 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
             _nf(event, "outcome") or "-", _nf(event, "status") or "-", by, at,
             summary, _nlist(event.get("evidence")))
     if op == W.OP_REOPEN:
-        return "REOPENED: defect={} by={} at={}".format(_nf(event, "reason") or "-", by, at)
+        # W-93: escape the free text, the same _nescape/_nunescape pair W-90/W-92
+        # gave the APPROVED, ATTEMPT-summary and RULING emitters. These three
+        # were the only free-text emitters still writing raw.
+        # Backward compatible: old comments carry raw text, and _nunescape is a
+        # no-op on anything without a %XX sequence.
+        return "REOPENED: defect={} by={} at={}".format(
+            _nescape(_nf(event, "reason") or "-"), by, at)
     if op == W.OP_CLOSE:
-        return "CLOSED: note={} by={} at={}".format(_nf(event, "note") or "-", by, at)
+        return "CLOSED: note={} by={} at={}".format(
+            _nescape(_nf(event, "note") or "-"), by, at)
     if op == W.OP_CANCEL:
-        return "CANCELLED: reason={} by={} at={}".format(_nf(event, "reason") or "-", by, at)
+        return "CANCELLED: reason={} by={} at={}".format(
+            _nescape(_nf(event, "reason") or "-"), by, at)
     if op == W.OP_BLOCK:
         return "BLOCKED: reason={} by={} at={} blocked_from={}".format(
             _nf(event, "reason") or "-", by, at, _nf(event, "blocked_from") or "-")
@@ -3195,7 +3203,19 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                     out["status"] = W.STATUS_CANCELLED
                 else:
                     out["status"] = W.STATUS_IN_PROGRESS if out["attempts"] else None
-                out["history"].append({"op": op_name, "at": at, "by": by})
+                # W-93: read back the free text the writer records. 'by=' and
+                # 'at=' follow it on the same line, so the value must be taken as
+                # everything up to the LAST ' by='/' at=' -- a plain split(' by=')
+                # truncates any reason that itself contains ' by=', which is the
+                # case the writer's escaping exists to make safe.
+                hist = {"op": op_name, "at": at, "by": by}
+                _field = {"closed": "note", "reopened": "defect",
+                          "cancelled": "reason"}.get(op_name)
+                if _field:
+                    _val = _split_tail(line, _field)
+                    if _val:
+                        hist[_field] = _nunescape(_val)
+                out["history"].append(hist)
         except (ValueError, TypeError):
             continue  # malformed line: skip, never fail the read
     # Derive a status when no explicit status comment exists. This is the
