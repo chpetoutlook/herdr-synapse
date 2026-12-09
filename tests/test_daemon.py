@@ -46,7 +46,7 @@ lock = store.daemon_lock(layout.session)
 lock.acquire()
 info = daemon.DaemonInfo(os.getpid(), daemon.process_start_time(os.getpid()) or "", daemon.now_iso(), os.fspath(layout.socket), None, "0.0.9", "0.8.2", 20)
 daemon.write_daemon_info(layout.session, info)
-print("held", flush=True)
+print("held", os.getpid(), flush=True)
 time.sleep(60)
 """
 
@@ -263,11 +263,17 @@ class DetachTests(unittest.TestCase):
         holder = subprocess.Popen([sys.executable, "-c", HOLDER_SCRIPT.format(root=os.fspath(PLUGIN_ROOT))], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env)
         self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
-        self.assertEqual(holder.stdout.readline().strip(), b"held")
+        # The holder writes daemon.json with ITS OWN pid. That is not necessarily
+        # ``holder.pid``: a uv-style venv ``python.exe`` is a trampoline that spawns
+        # the real interpreter, so the Popen pid is the launcher and the holder
+        # process is its child. The holder prints its real pid - use that.
+        held, holder_pid = holder.stdout.readline().strip().split()
+        self.assertEqual(held, b"held")
+        holder_pid = int(holder_pid)
         self.assertTrue(D.daemon_alive(self.ts.session))
         plain, _ = self.detach()
         self.assertEqual(plain["status"], "already_running", plain)
-        self.assertEqual(plain["daemon"]["pid"], holder.pid)
+        self.assertEqual(plain["daemon"]["pid"], holder_pid)
         result, _ = self.detach(replace=True)
         if os.name == "nt":
             # Windows has no catchable signal for a process that is not a
@@ -283,7 +289,7 @@ class DetachTests(unittest.TestCase):
         self.assertEqual(result["status"], "started", result)
         self.assertTrue(result["replaced"])
         self.assertEqual(holder.wait(timeout=5), -signal.SIGTERM)
-        self.assertNotEqual(D.read_daemon_info(self.ts.session).pid, holder.pid)
+        self.assertNotEqual(D.read_daemon_info(self.ts.session).pid, holder_pid)
 
     def test_cli_start_status_stop(self):
         def run_cli(argv):
@@ -1171,14 +1177,17 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(any(r.get("seq") == seq for r in store.BoardStore(self.ts.team).read()),
                         "the operator's record stays on the board for audit")
 
-    def test_a_system_notice_to_the_operator_is_nudged_to_the_superuser(self):
+    def test_a_system_notice_to_the_operator_is_NOT_nudged_to_the_superuser(self):
+        """System toasts (and other system records) must NOT auto-reply per bug #16558."""
         self._make_superuser()
         seq = store.BoardStore(self.ts.team).append({
             "from": "system", "kind": "system", "event": "toast",
             "to": ["human"], "text": "toast shown",
         })
         self.d.tick()
-        self.assertIn(seq, self.d.teams["alpha"].pending["alpha-worker"].seqs)
+        # System records must NOT be rerouted to superuser (no auto-reply on toasts)
+        self.assertNotIn("alpha-worker", self.d.teams["alpha"].pending,
+                         "system toast must not wake superuser for auto-reply")
 
     def test_without_a_superuser_the_operator_queue_is_unchanged(self):
         seq = self._message_to_human()

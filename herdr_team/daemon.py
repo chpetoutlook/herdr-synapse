@@ -3657,6 +3657,8 @@ class Daemon:
         if not (idle or mine or open_asks or unreviewable or misrouted):
             return
         lines: List[str] = []
+        # Count actionable items for the header (excluding idle seats which are informational)
+        actionable_count = 0
         if idle:
             # What this line carries is the idle seats and what each still holds.
             # Nothing here measured a request, so it must not claim one: these
@@ -3671,23 +3673,27 @@ class Daemon:
                              "(no ready work to assign)".format("; ".join(idle)))
         for item, why, action, _lane in mine:
             lines.append("- {} ({}): {} -> {}".format(item.id, item.status, why, action))
+            actionable_count += 1
         if unreviewable:
             lines.append("- nobody may review these (the owner is the reviewer): {} "
                          "(re-point the verdict: work update <W-ID> --review-by <seat>)".format(
                              ", ".join(i.id for i in unreviewable)))
+            actionable_count += len(unreviewable)
         if misrouted:
             lines.append("- these name the lead as reviewer, and an approval is the manager's: {} "
                          "(re-point them: work update <W-ID> --review-by {})".format(
                              ", ".join(i.id for i in misrouted), manager))
+            actionable_count += len(misrouted)
         if open_asks:
             # Name the asks, not just their number: the manager takes them over and
             # answers them, so the operator is not the only one who can close them.
             named = ", ".join("#{} from {}".format(a.get("seq"), a.get("from")) for a in open_asks[:6])
             lines.append("- asks still open for the operator: {} (take them over and answer them; "
                          "the operator is the escalator, not the queue)".format(named))
+            actionable_count += len(open_asks)
         header = ("MANAGER SWEEP: {} thing(s) are waiting on the team, and routing and approvals are "
                   "yours. The lead is {}; it decides, rules and plans, and you do not need to ask it "
-                  "to move anything.".format(len(lines), lead or "the manager"))
+                  "to move anything.".format(actionable_count, lead or "the manager"))
         footer = "Detail: `herdr-synapse --team {} work list --json`; seats: `herdr-synapse --team {} who`.".format(team.name, team.name)
         text = header + "\n" + "\n".join(lines) + "\n" + footer
         # The signature is what says "the same words again say nothing". It has to
@@ -5973,12 +5979,19 @@ class Daemon:
         # pairs that a renamed or retired seat leaves behind; the first active
         # entry is not necessarily a member of this team at all, so a role seat
         # wins before any registry lookup.
-        for member in team.members():
-            if (member.get("role") == "superuser" and member.get("kind") != "human"
-                    and member.get("status") != "left" and member.get("terminal_id")):
-                name = member.get("name")
-                if isinstance(name, str):
-                    return name
+        # FIX: Only reroute for POST kinds that should trigger superuser attention.
+        # System records (toast, verify, etc.) and direct/retract must not auto-reply.
+        kind = rec.get("kind", "")
+        if kind not in ("note", "request", "handoff", "done", "blocked", "question", "answer"):
+            # System kinds (system, direct, retract) and other non-actionable kinds don't get rerouted
+            pass
+        else:
+            for member in team.members():
+                if (member.get("role") == "superuser" and member.get("kind") != "human"
+                        and member.get("status") != "left" and member.get("terminal_id")):
+                    name = member.get("name")
+                    if isinstance(name, str):
+                        return name
         # Priority 1: the per-team mirror (the most specific one).
         session_root = paths.root.parent
         for desig_path in (paths.root / "superuser-designation.json",

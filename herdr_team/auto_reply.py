@@ -28,11 +28,11 @@ def post_auto_reply(team, rec: Dict[str, Any], target: str, layout, now: float) 
             "**adversarial collaborative dialogue** between you and the team lead.\n\n"
             "NEXT STEP: you and the lead will run:\n"
             "  /process:adversarial-collaborative-dialogue \\\n"
-            "    --target <this-issue> \\\n"
+            "    --target {} \\\n"
             "    --revision <current> \\\n"
             "    --mode targeted \\\n"
             "    --scope design \\\n"
-            "    --participants synapse-leader,synapse-superuser \\\n"
+            "    --participants synapse-leader,superuser \\\n"
             "    --evidence <locator-of-relevant-artifacts>\n\n"
             "The dialogue will produce a FINAL_DISPOSITION with explicit "
             "dissent preserved. If a material dispute remains after probes, "
@@ -41,7 +41,7 @@ def post_auto_reply(team, rec: Dict[str, Any], target: str, layout, now: float) 
             "Do not wait for the operator -- the operator is the escalator, "
             "not the queue. Converge with the lead and post the disposition "
             "back here."
-        ).format(seq)
+        ).format(seq, rec.get("seq", "this-issue"))
         
         record = build_record(
             author, 
