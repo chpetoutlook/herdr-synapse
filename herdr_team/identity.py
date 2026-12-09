@@ -521,7 +521,11 @@ def _teams_to_search(layout: Layout, team: Optional[str]) -> List[str]:
 
 
 def find_member(layout: Layout, terminal_id: Optional[str], team: Optional[str] = None) -> Optional[Tuple[str, _roster.Member]]:
-    """``(team, member)`` for a live terminal id: pane record first, then every roster."""
+    """``(team, member)`` for a live terminal id: pane record first, then every roster.
+
+    Returns the FIRST match. For cross-team membership resolution, use
+    ``find_memberships`` or ``resolve_membership`` instead.
+    """
     if not terminal_id:
         return None
     record = _roster.read_pane_record(layout.session, terminal_id)
@@ -540,6 +544,128 @@ def find_member(layout: Layout, terminal_id: Optional[str], team: Optional[str] 
         if member is not None:
             return name, member
     return None
+
+
+def find_memberships(layout: Layout, terminal_id: Optional[str]) -> List[Tuple[str, _roster.Member]]:
+    """All ``(team, member)`` pairs for a terminal_id across ALL teams in the session.
+
+    W-57: Returns all memberships for a principal (identified by terminal_id).
+    Used to detect ambiguity when a principal exists in multiple teams.
+    """
+    if not terminal_id:
+        return []
+    results: List[Tuple[str, _roster.Member]] = []
+    for name in layout.session.list_teams():
+        try:
+            doc = _roster.load_team(layout.team(name))
+        except HerdrTeamError:
+            continue
+        member = doc.find_by_terminal(terminal_id)
+        if member is not None:
+            results.append((name, member))
+    return results
+
+
+def resolve_membership(layout: Layout, terminal_id: Optional[str], team: str) -> Tuple[str, _roster.Member]:
+    """Resolve membership for a specific (principal, team) pair.
+
+    W-57: Authority MUST resolve per (principal, team) membership.
+    When a target team is explicitly specified, return that team's membership.
+    Ambiguity is only checked by resolve_membership_auto() when no team is specified.
+
+    Args:
+        layout: The session layout
+        terminal_id: The terminal identifier (used as principal_id if not set)
+        team: The target team name (explicitly specified by caller)
+
+    Returns:
+        (team_name, member) for the target team
+
+    Raises:
+        HerdrTeamError: not_a_member (principal not in target team)
+    """
+    if not terminal_id:
+        raise HerdrTeamError("not_a_member", "no terminal_id provided", EXIT_REFUSED)
+
+    # Find all memberships for this principal
+    memberships = find_memberships(layout, terminal_id)
+
+    if not memberships:
+        raise HerdrTeamError("not_a_member", f"principal {terminal_id} not found in any team", EXIT_REFUSED)
+
+    # Return the membership for the explicitly specified target team
+    for team_name, member in memberships:
+        if team_name == team:
+            return team_name, member
+
+    # Principal exists but not in target team (guest scenario)
+    raise HerdrTeamError(
+        "not_a_member",
+        f"principal {terminal_id} is not a member of team {team}",
+        EXIT_REFUSED,
+        {"principal": terminal_id, "team": team, "member_of": [t for t, _ in memberships]}
+    )
+
+
+def resolve_membership_auto(layout: Layout, terminal_id: Optional[str]) -> Tuple[str, _roster.Member]:
+    """Resolve membership when no target team is explicitly specified.
+
+    W-57: When the caller doesn't specify a team (e.g., no --team flag),
+    we must detect ambiguity and ERROR rather than silently picking one.
+
+    Args:
+        layout: The session layout
+        terminal_id: The terminal identifier
+
+    Returns:
+        (team_name, member) for the single unambiguous membership
+
+    Raises:
+        HerdrTeamError: principal_ambiguous (different roles/kinds across teams)
+        HerdrTeamError: not_a_member (principal not found in any team)
+    """
+    if not terminal_id:
+        raise HerdrTeamError("not_a_member", "no terminal_id provided", EXIT_REFUSED)
+
+    # Find all memberships for this principal
+    memberships = find_memberships(layout, terminal_id)
+
+    if not memberships:
+        # We need to get the agent kind from the pane for the error details
+        # Since we're in resolve_membership_auto, we don't have the pane info
+        # But the caller (_agent_pane_author) does - we'll add it there
+        raise HerdrTeamError(
+            "not_a_member",
+            f"principal {terminal_id} not found in any team",
+            EXIT_UNREACHABLE,
+            {"hint": {"teams": layout.session.list_teams()}}
+        )
+
+    # Check for ambiguity: same principal, different roles/kinds across teams
+    if len(memberships) > 1:
+        roles = {}
+        kinds = {}
+        for team_name, member in memberships:
+            roles[team_name] = member.role
+            kinds[team_name] = member.kind
+
+        unique_roles = set(roles.values())
+        unique_kinds = set(kinds.values())
+        if len(unique_roles) > 1 or len(unique_kinds) > 1:
+            # Build detailed error message
+            details = []
+            for team_name, member in memberships:
+                details.append(f"{team_name}: role={member.role}, kind={member.kind}, manager={member.manager}")
+            raise HerdrTeamError(
+                "principal_ambiguous",
+                f"principal {terminal_id} has different roles/kinds across teams: {'; '.join(details)}",
+                EXIT_REFUSED,
+                {"principal": terminal_id, "memberships": details}
+            )
+
+    # Single membership or multiple with same role/kind - return the first
+    team_name, member = memberships[0]
+    return team_name, member
 
 
 def _pane_get(api: Any, pane_id: str) -> Optional[Dict[str, Any]]:
@@ -863,13 +989,66 @@ def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict
     live_name, _agent = _agent_name(api, current_pane)
     origin["agent"] = kind
     origin["live_name"] = live_name
-    found = find_member(layout, terminal_id, env_team)
-    if found is None and env_team is not None and not team_explicit:
-        # The hint was only the session's ``default_team``: plan 4.3 ranks the roster match by
-        # terminal id above it, and a terminal sits in at most one roster, so widening the search
-        # cannot mis-attribute. Without this a member of any non-default team was ``not_a_member``
-        # from its own pane (M5 rig finding).
-        found = find_member(layout, terminal_id, None)
+
+    # W-57: Resolve membership based on team targeting mode.
+    #
+    # Which part of this is load-bearing, measured rather than assumed:
+    #
+    #   * THE NO-TEAM-HINT PATH IS THE FIX (branch 3, below). Before W-57 the
+    #     code silently took the first roster it found, so a principal with
+    #     different roles in two teams got whichever team sorted first. It now
+    #     raises ``principal_ambiguous``. That is pinned by tests that fail when
+    #     the refusal is removed.
+    #
+    #   * THE EXPLICIT-TEAM BRANCH (branch 1, below) IS DEFENSIVE, NOT THE FIX.
+    #     Measured: collapsing branch 1 into the pre-W-57 call
+    #     ``find_member(layout, terminal_id, env_team)`` changes ZERO tests,
+    #     because ``_teams_to_search`` already returns ``[team]`` when a team is
+    #     given, so the legacy call searched the target roster alone anyway. Do
+    #     not cite branch 1 as evidence that the split works; the only
+    #     behavioural difference is the no-team-hint refusal. Kept because it
+    #     states the invariant locally and stops a future widening of
+    #     ``_teams_to_search`` from silently re-opening the guest hole.
+    #
+    # (Earlier revisions of this comment implied branch 1 was the fix. It is
+    # not. Corrected after review; see the W-57 ruling.)
+    if env_team is not None and team_explicit:
+        # DEFENSIVE, not the fix -- see the note above. Resolve against the
+        # named team only, so a guest of that team is refused rather than
+        # silently widened into some other roster.
+        try:
+            team_name, member = resolve_membership(layout, terminal_id, env_team)
+            found = (team_name, member)
+        except HerdrTeamError as err:
+            if err.code in ("principal_ambiguous",):
+                raise
+            # not_a_member: principal not in target team - reject, don't widen
+            # Other errors: fall through to legacy behavior
+            found = None
+
+    elif env_team is not None and not team_explicit:
+        # Default team hint (session's default_team): legacy behavior
+        # Widen search if not found in hinted team
+        found = find_member(layout, terminal_id, env_team)
+        if found is None:
+            found = find_member(layout, terminal_id, None)
+
+    elif env_team is None:
+        # No team hint at all: must resolve unambiguously
+        # W-57: ERROR on ambiguity rather than silently picking one
+        try:
+            team_name, member = resolve_membership_auto(layout, terminal_id)
+            found = (team_name, member)
+        except HerdrTeamError as err:
+            if err.code in ("principal_ambiguous", "not_a_member"):
+                # Include agent kind in error details for test expectations
+                if err.details is None:
+                    err.details = {}
+                err.details["agent"] = kind
+                raise
+            # Other errors fall through to legacy behavior
+            found = find_member(layout, terminal_id, None)
+
     if found is not None:
         team_name, member = found
         author = Author(member.name, member.kind, VIA_CLI, True, pane_id=current_pane, terminal_id=terminal_id,
@@ -877,6 +1056,8 @@ def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict
                         generation=member.generation)
         origin["verified"] = True
         origin["generation"] = member.generation
+        origin["role"] = member.role
+        origin["manager"] = member.manager
         author.origin = origin
         if live_name and live_name != member.name and not member.retired_name_active(live_name):
             author.reason = "live agent name {!r} differs from roster name {!r}".format(live_name, member.name)

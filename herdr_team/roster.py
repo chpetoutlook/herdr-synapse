@@ -379,6 +379,9 @@ class Member:
     role: str
     kind: str
     terminal_id: Optional[str]
+    #: Stable principal identifier across teams. Defaults to terminal_id if not set.
+    #: Used for cross-team identity resolution (W-57).
+    principal_id: Optional[str] = None
     pane_id: Optional[str] = None
     workspace_id: Optional[str] = None
     tab_id: Optional[str] = None
@@ -440,6 +443,11 @@ class Member:
     #: delivery or identity; ``search --history`` is the one consumer.
     session_history: List[Dict[str, Any]] = field(default_factory=list)
 
+    def __post_init__(self):
+        # W-57: principal_id defaults to terminal_id for backward compatibility
+        if self.principal_id is None and self.terminal_id is not None:
+            self.principal_id = self.terminal_id
+
     @property
     def is_human(self) -> bool:
         return self.kind == "human"
@@ -473,6 +481,8 @@ class Member:
             "rules_seq_acked": self.rules_seq_acked,
             "manager": bool(self.manager),
         }
+        if self.principal_id is not None:
+            obj["principal_id"] = self.principal_id
         if not self.briefings_enabled:
             # Written only when the member asked for silence, so a roster that never uses the
             # switch keeps its exact shape (and its diffs stay empty).
@@ -513,6 +523,7 @@ class Member:
             role=str(obj.get("role") or ""),
             kind=str(obj.get("kind") or "unknown"),
             terminal_id=obj.get("terminal_id"),
+            principal_id=obj.get("principal_id"),
             pane_id=obj.get("pane_id"),
             workspace_id=obj.get("workspace_id"),
             tab_id=obj.get("tab_id"),
