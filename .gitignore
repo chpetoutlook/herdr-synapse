@@ -16,5 +16,8 @@ __pycache__/
 /check_config.py
 /fix_team_json.py
 
+# test, profiling and benchmark output (scripts write here, never source)
+/_output/
+
 # built binary
 /bin/herdr-synapse.exe
