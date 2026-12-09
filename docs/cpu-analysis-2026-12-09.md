@@ -388,28 +388,35 @@ than fixed, because changing the parser affects live attempt reconstruction.
 
 ## 9. What landed vs what is left
 
-**In this session (herdr-synapse working tree, uncommitted as of writing):**
-`herdr_team/store.py` (tail-window archive read), `tests/test_store_board.py`
-(the new test class), and `docs/cpu-analysis-2026-12-09.md` (this document).
+**Landed:** commit `902abb4` on `cima/lane-split-fork`, fast-forward from
+`e3cc061`, pushed to the `fork` remote (`chpetoutlook/herdr-synapse`) and verified
+there by `ls-remote` plus a blob read of each path. Three declared paths:
+`herdr_team/store.py` (tail-window archive read, +62), `tests/test_store_board.py`
+(the new test class, +76), and `docs/cpu-analysis-2026-12-09.md` (this document).
+Committed bytes were re-hashed against the working-tree bytes and match; the
+targeted suites were then re-run against the committed state: 4 passed / 12
+subtests for `TailWindowOverAnArchiveTests` (`_output/pytest_postw574_tailwindow.txt`)
+and 154 passed / 1 skipped / 15 subtests for the store, native-mode and board
+files together (`_output/pytest_postw574_broad.txt`).
+
 Other modified/untracked files in the tree (`cli.py`, `paths.py`, `render.py`,
 `workdir.py`, `attribution.py`, `test_cli.py`, `test_daemon.py`, `test_export.py`,
 `test_workdir.py`, `tools/revert_control.py` and its tests) are **other lanes'
 work**, not this analysis — they are in the same worktree and are not mine to
-commit. `e3cc061` (`daemon.py`, `work_store.py`, `test_native_mode.py`) landed
-during the analysis and belongs to another lane.
+commit; all 17 entries were left untouched by this commit. `e3cc061` (`daemon.py`,
+`work_store.py`, `test_native_mode.py`) landed during the analysis and belongs to
+another lane.
 
 **Left for later, in priority order:**
-1. Land the store fix through the normal pipeline (declared-path, Git-PM):
-   `herdr_team/store.py` + `tests/test_store_board.py` only.
-2. Single pytest runner per host (an easy ~1 core) — two suites ran concurrently.
-3. The `LegacyDataLimitTests` vs parser disagreement (§8.1): decide whether the
+1. Single pytest runner per host (an easy ~1 core) — two suites ran concurrently.
+2. The `LegacyDataLimitTests` vs parser disagreement (§8.1): decide whether the
    documented legacy limit or `_split_list_value`'s lookahead (`45caa70`, W-90) is
    right. It fails at pristine `HEAD`, so it is not a fix-first-for-CI problem —
    it is a semantics decision that changes live attempt reconstruction.
-4. The `canvas-assets` `PermissionError` in `test_folder_invariant.py:312` (§8):
+3. The `canvas-assets` `PermissionError` in `test_folder_invariant.py:312` (§8):
    the oracle's own `Disk.__init__` should `lstat` before `is_dir()`, and the
    symlink case should be handled explicitly. Test-harness only.
-5. `gateway-autobalance` leak — owner repo `Resources\Tools\gateways` (§5).
-6. Optional `_refresh_workdir` steady-state skip (§4), with its own measurement.
+4. `gateway-autobalance` leak — owner repo `Resources\Tools\gateways` (§5).
+5. Optional `_refresh_workdir` steady-state skip (§4), with its own measurement.
 
 **On the collie half (§7):** bounded history is live; no action outstanding.
