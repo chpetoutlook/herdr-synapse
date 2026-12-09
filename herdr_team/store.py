@@ -1139,6 +1139,59 @@ class BoardStore:
         out.sort(key=lambda r: r["seq"])
         return out
 
+    def read_archive_newest(
+        self,
+        low_exclusive: int,
+        high_exclusive: int,
+        want: int,
+        to: Optional[Iterable[str]] = None,
+        from_name: Optional[str] = None,
+        kind: Optional[str] = None,
+        thread: Optional[int] = None,
+        include_retracted: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Archive segments newest first, stopping once ``want`` records survive the filters.
+
+        ``read(last=N)`` asks for a tail window, and a tail lives entirely in
+        the newest segments. Reading the whole archive to slice its end cost
+        ~1.8 s per call on a 50 MB archive (model-experts, measured
+        2026-12-09), and the lead-escalation scan ran that for every team every
+        thirty seconds -- 22% of the daemon's CPU in a py-spy sample.
+
+        The filters are applied *as segments are accumulated*, not to the raw
+        records, so the answer matches reading the whole archive and slicing
+        its tail. Skipping that check would under-read whenever the newest
+        records are retracted or filtered out.
+        """
+        if want <= 0:
+            return []
+        out: List[Dict[str, Any]] = []
+        for seg in reversed(self.archive_segments()):
+            if seg["last_seq"] <= low_exclusive or seg["first_seq"] >= high_exclusive:
+                continue
+            out.extend(r for r in self._read_segment(seg["file"]) if low_exclusive < r["seq"] < high_exclusive)
+            if self._survivors(out, to, from_name, kind, thread, include_retracted) >= want:
+                break
+        return out
+
+    @staticmethod
+    def _survivors(
+        records: List[Dict[str, Any]],
+        to: Optional[Iterable[str]],
+        from_name: Optional[str],
+        kind: Optional[str],
+        thread: Optional[int],
+        include_retracted: bool,
+    ) -> int:
+        """How many of ``records`` would survive ``read_detailed``'s filters (no stats side effects)."""
+        seen: Dict[int, Dict[str, Any]] = {}
+        for rec in records:
+            seen.setdefault(rec["seq"], rec)
+        kept = BoardStore._apply_filters(list(seen.values()), to, from_name, kind, thread)
+        if not include_retracted:
+            kept = filter_retracted(kept, False)
+        return len(kept)
+
     # -- read ----------------------------------------------------------------
 
     def _read_active(self) -> List[Dict[str, Any]]:
@@ -1218,7 +1271,14 @@ class BoardStore:
         records = list(active)
         if wants_archive:
             high = active_first if active_first else 1 << 62
-            records = self.read_archive_range(since, high) + records
+            if last is not None and int(last) > 0 and since == 0 and thread is None:
+                # A tail window, which lives in the newest segments. Reading the
+                # whole archive to keep its end cost ~1.8 s per call on a 50 MB
+                # archive and ran every thirty seconds for every team.
+                archive = self.read_archive_newest(since, high, int(last), to, from_name, kind, thread, include_retracted)
+            else:
+                archive = self.read_archive_range(since, high)
+            records = archive + records
         records = self._dedupe_sorted(records)
         records = [r for r in records if r["seq"] > since]
         records = self._apply_filters(records, to, from_name, kind, thread)

@@ -392,6 +392,82 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(self.board.get(8)["kind"], "request")
 
 
+class TailWindowOverAnArchiveTests(unittest.TestCase):
+    """``read(last=N)`` must read only the newest segments, and must agree with reading all of them.
+
+    The tail of a rotated board lives entirely in the newest segments. Reading
+    the whole archive to slice its end cost 1.8 s per call on a 50 MB archive
+    (model-experts, 2026-12-09) and the lead-escalation scan ran it for every
+    team every 30 s -- 22% of the daemon's CPU in a py-spy sample.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+        # 300 tiny records over ~8 fragments, then rotate-small so segments pile up.
+        board = store.BoardStore(self.ts.team, rotate_bytes=900)
+        for i in range(40):
+            board.append(_note("x" * 200))  # rotates every few appends
+        self.board = store.BoardStore(self.ts.team)
+        self.segments = self.board.archive_segments()
+        self.assertGreaterEqual(len(self.segments), 4)
+
+    def _whole_archive_tail(self, last, **kw):
+        """The previous implementation: read every segment, then slice the tail."""
+        self.board._reset_stats()
+        active = self.board._read_active()
+        active_first = active[0]["seq"] if active else 0
+        records = self.board.read_archive_range(0, active_first if active_first else 1 << 62) + list(active)
+        records = self.board._dedupe_sorted(records)
+        include_retracted = kw.get("include_retracted", True)
+        if not include_retracted:
+            records = store.filter_retracted(records, False)
+        records = records[-last:] if last > 0 else []
+        return _seqs(records)
+
+    def test_tail_matches_a_whole_archive_read(self):
+        for last in (1, 3, 7, 20, 100, 10_000):
+            for include_retracted in (True, False):
+                with self.subTest(last=last, include_retracted=include_retracted):
+                    self.assertEqual(
+                        _seqs(self.board.read(last=last, include_retracted=include_retracted)),
+                        self._whole_archive_tail(last, include_retracted=include_retracted))
+
+    def test_tail_reads_only_the_newest_segments(self):
+        read_files = []
+        real = self.board._read_segment
+
+        def spy(name):
+            read_files.append(name)
+            return real(name)
+
+        self.board._read_segment = spy
+        self.board.read(last=5)
+        newest = self.segments[-1]["file"]
+        self.assertIn(newest, read_files)
+        self.assertLess(len(read_files), len(self.segments),
+                        "read every segment for a 5-record tail: {}".format(read_files))
+
+    def test_retracted_newest_records_do_not_under_read(self):
+        # Retract the newest few, then ask for a tail big enough that the
+        # filtered survivors only exist further back. A count taken before the
+        # filter would stop early and return too few.
+        top = _seqs(self.board.read(include_retracted=True))[-3:]
+        for seq in top:
+            self.board.append({"from": "alpha-worker", "kind": "retract", "retracts": seq,
+                               "text": "retracted #{}".format(seq), "to": ["all"]})
+        got = _seqs(self.board.read(last=4, include_retracted=False))
+        self.assertEqual(got, self._whole_archive_tail(4, include_retracted=False))
+        self.assertFalse(set(got) & set(top))
+
+    def test_thread_and_filtered_tails_still_use_the_walk(self):
+        # A thread older than the active file still finds its records; the
+        # bounded walk keeps doing that because ``thread`` opts out of it.
+        oldest = _seqs(self.board.read(include_archive=True))[0]
+        found = _seqs(self.board.read(thread=oldest))
+        self.assertIn(oldest, found)
+
+
 class RotationTests(unittest.TestCase):
     def setUp(self):
         self.ts = TempState()
