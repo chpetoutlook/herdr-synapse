@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from herdr_team import work as W
 from herdr_team import work_store as WS
+from herdr_team.errors import HerdrTeamError
 
 
 def team(native=True, mode=WS.MODE_BEADS_TIER4_PARALLEL):
@@ -27,7 +28,10 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(WS.native_enabled(team(mode=WS.MODE_BEADS_TIER4)))
 
     def test_error_type(self):
-        self.assertTrue(issubclass(WS.NativeWriteError, RuntimeError))
+        # W-71: it used to be a RuntimeError, which cli.main does not catch, so
+        # a clean refusal escaped as a traceback with no machine-readable code.
+        self.assertTrue(issubclass(WS.NativeWriteError, HerdrTeamError))
+        self.assertTrue(issubclass(WS.NativeWriteError, Exception))
 
 
 class GrammarTests(unittest.TestCase):
@@ -948,7 +952,7 @@ class StuckStateTests(unittest.TestCase):
                       status=W.STATUS_CHANGES, owner="git-head", attempts=[settled])
         seen = []
 
-        def fake_append(_team, event):
+        def fake_append(_team, event, before=None):
             seen.append(event)
             return {"W-1": item}, {"W-1": item}, event
 
@@ -1799,6 +1803,498 @@ class ProposeBriefRoundTripTests(unittest.TestCase):
         self.assertIsNotNone(item.proposed_brief, "fresh process should reconstruct proposed_brief")
         self.assertEqual(item.proposed_brief.get("target"), "proposed target")
         self.assertEqual(item.proposed_brief.get("deliverable"), "proposed deliverable")
+
+
+class BriefPanelRoundTripTests(unittest.TestCase):
+    """`work add --brief-panel` must write lifecycle comments the reader can read back.
+
+    Live defect (W-58 T6 / W-60, 2026-12-08): the native mirror did not serialize
+    `brief_panel_members` or `brief_panel_dispositions` in UPDATE comments.
+    A fresh process reading the bead saw empty brief_panel_members and no
+    dispositions -- the brief panel state was invisible. The UPDATE comment now
+    carries both fields (as compact JSON) so the round trip works.
+    """
+
+    def test_update_comment_carries_brief_panel_members_and_dispositions(self):
+        """The native write emits an UPDATE comment with brief_panel_members and brief_panel_dispositions."""
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-test"
+        WS._native_bead = lambda _team, _bead: {
+            "description": "synapse-work-id: W-1\nTarget: test target",
+            "labels": ["synapse-work-id:W-1"],
+            "status": "in_progress",
+            "assignee": "alice",
+        }
+        W.load = lambda _team: {
+            "W-1": W.Item(id="W-1", title="t", requester="r", created_at="c",
+                          brief={"target": "test target"},
+                          rev=1, owner="alice",
+                          brief_panel_members=["alice", "bob"],
+                          brief_panel_dispositions={})
+        }
+        try:
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-1",
+                                     "brief_panel_members": ["alice", "bob"],
+                                     "brief_panel_dispositions": {"alice": "approved", "bob": "changes"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        writes = [a for a in calls if a and a[0] == "comments" and "add" in a]
+        self.assertEqual(len(writes), 1, "the update wrote no lifecycle comment")
+        comment_text = writes[0][3]
+        self.assertIn("UPDATE:", comment_text)
+        self.assertIn("brief_panel_members=", comment_text)
+        self.assertIn("brief_panel_dispositions=", comment_text)
+        # Verify brief_panel_members is valid JSON array
+        import re, json
+        m = re.search(r'brief_panel_members=(\[.*?\])', comment_text)
+        self.assertIsNotNone(m, "brief_panel_members JSON not found in comment")
+        parsed_bpm = json.loads(m.group(1))
+        self.assertEqual(parsed_bpm, ["alice", "bob"])
+        # Verify brief_panel_dispositions is valid JSON object
+        m = re.search(r'brief_panel_dispositions=(\{.*?\})', comment_text)
+        self.assertIsNotNone(m, "brief_panel_dispositions JSON not found in comment")
+        parsed_bpd = json.loads(m.group(1))
+        self.assertEqual(parsed_bpd, {"alice": "approved", "bob": "changes"})
+
+    def test_parse_native_comments_reads_brief_panel_from_update(self):
+        """parse_native_comments extracts brief_panel_members and brief_panel_dispositions from an UPDATE comment."""
+        comment = {
+            "created_at": "2026-12-08T10:00:00Z",
+            "text": "UPDATE: fields=brief_panel_members title=- by=alice at=2026-12-08T10:00:00Z brief_panel_members=[\"alice\",\"bob\"] brief_panel_dispositions={\"alice\":\"approved\",\"bob\":\"changes\"}"
+        }
+        parsed = WS.parse_native_comments([comment])
+        self.assertIsNotNone(parsed.get("brief_panel_members"))
+        self.assertEqual(parsed["brief_panel_members"], ["alice", "bob"])
+        self.assertIsNotNone(parsed.get("brief_panel_dispositions"))
+        self.assertEqual(parsed["brief_panel_dispositions"], {"alice": "approved", "bob": "changes"})
+
+    def test_bead_to_item_reconstructs_brief_panel(self):
+        """bead_to_item applies parsed brief_panel_members and brief_panel_dispositions to the reconstructed item."""
+        bead = {
+            "id": "bd-1",
+            "title": "Test Work",
+            "description": "synapse-work-id: W-1\nTarget: test target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-1"],
+            "comments": [
+                {"author": "alice", "created_at": "2026-12-08T10:00:00Z",
+                 "text": "UPDATE: fields=brief_panel_members title=- by=alice at=2026-12-08T10:00:00Z brief_panel_members=[\"alice\",\"bob\"] brief_panel_dispositions={\"alice\":\"approved\",\"bob\":\"changes\"}"}
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual(item.id, "W-1")
+        self.assertIsNotNone(item.brief_panel_members, "brief_panel_members should be reconstructed from the UPDATE comment")
+        self.assertEqual(item.brief_panel_members, ["alice", "bob"])
+        self.assertIsNotNone(item.brief_panel_dispositions, "brief_panel_dispositions should be reconstructed from the UPDATE comment")
+        self.assertEqual(item.brief_panel_dispositions, {"alice": "approved", "bob": "changes"})
+
+    def test_brief_panel_round_trip_fresh_process(self):
+        """End-to-end: brief panel then read back in a fresh process reconstructs panel state.
+
+        This is the acceptance probe for W-58 T6: work add --brief-panel on a native
+        team then work show in a new process reports the panel members and dispositions,
+        with the bead comment carrying it.
+        """
+        # Step 1: Write the brief panel via native_write (simulates work add --brief-panel)
+        calls = []
+        original_run_bd = WS._run_bd
+        original_bead_id = WS._native_bead_id
+        original_load = W.load
+        original_native_bead = WS._native_bead
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead_id = lambda _team, _wid: "bd-1"
+        WS._native_bead = lambda _team, _bead: {
+            "description": "synapse-work-id: W-58\nTarget: original target",
+            "labels": ["synapse-work-id:W-58"],
+            "status": "in_progress",
+            "assignee": "alice",
+        }
+        W.load = lambda _team: {
+            "W-58": W.Item(id="W-58", title="Test", requester="r", created_at="c",
+                          brief={"target": "original target"},
+                          rev=1, owner="alice",
+                          brief_panel_members=["alice", "bob"],
+                          brief_panel_dispositions={})
+        }
+        try:
+            WS.native_write(team(), {"op": W.OP_UPDATE, "id": "W-58",
+                                     "brief_panel_members": ["alice", "bob"],
+                                     "brief_panel_dispositions": {"alice": "approved", "bob": "changes"}}, "alice")
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead_id = original_bead_id
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        # Step 2: Simulate a fresh process reading the bead (bead_to_item with snapshot)
+        write_calls = [a for a in calls if a and a[0] == "comments" and "add" in a]
+        self.assertEqual(len(write_calls), 1)
+        comment_text = write_calls[0][3]
+
+        # Now simulate the fresh process reading this bead
+        bead = {
+            "id": "bd-1",
+            "title": "Test",
+            "description": "synapse-work-id: W-58\nTarget: original target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-58"],
+            "comments": [
+                {"author": "alice", "created_at": "2026-12-08T10:00:00Z",
+                 "text": comment_text}
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-58"}, snapshot=True, wid_counts={"W-58": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual(item.id, "W-58")
+        self.assertIsNotNone(item.brief_panel_members, "fresh process should reconstruct brief_panel_members")
+        self.assertEqual(item.brief_panel_members, ["alice", "bob"])
+        self.assertIsNotNone(item.brief_panel_dispositions, "fresh process should reconstruct brief_panel_dispositions")
+        self.assertEqual(item.brief_panel_dispositions, {"alice": "approved", "bob": "changes"})
+
+    def test_brief_panel_negative_control_no_panel_fields_on_non_panel_item(self):
+        """Negative control: an item without brief panel fields must not get them injected.
+
+        If the UPDATE comment carries brief_panel_members but the item was never
+        created with --brief-panel, the reader must not hallucinate a panel.
+        This test fails if the parser injects fields that weren't in the comment.
+        """
+        # Comment WITHOUT brief_panel fields
+        comment = {
+            "created_at": "2026-12-08T10:00:00Z",
+            "text": "UPDATE: fields=brief title=- by=alice at=2026-12-08T10:00:00Z proposed_brief={\"target\":\"new target\"} rev=2"
+        }
+        parsed = WS.parse_native_comments([comment])
+        self.assertNotIn("brief_panel_members", parsed, "parser must not inject brief_panel_members when absent")
+        self.assertNotIn("brief_panel_dispositions", parsed, "parser must not inject brief_panel_dispositions when absent")
+
+        # Bead with comments that lack brief_panel fields
+        bead = {
+            "id": "bd-1",
+            "title": "Test Work",
+            "description": "synapse-work-id: W-1\nTarget: test target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T09:00:00Z",
+            "updated_at": "2026-12-08T10:00:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-1"],
+            "comments": [
+                {"author": "alice", "created_at": "2026-12-08T10:00:00Z",
+                 "text": "UPDATE: fields=brief title=- by=alice at=2026-12-08T10:00:00Z proposed_brief={\"target\":\"new target\"} rev=2"}
+            ],
+        }
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        self.assertIsNotNone(item)
+        self.assertFalse(hasattr(item, "brief_panel_members") and item.brief_panel_members,
+                         "item must not have brief_panel_members when comment lacks them")
+        self.assertFalse(hasattr(item, "brief_panel_dispositions") and item.brief_panel_dispositions,
+                         "item must not have brief_panel_dispositions when comment lacks them")
+
+    def test_brief_panel_cache_miss_reconstructs_from_bead_comments(self):
+        """Negative control: cache-miss path MUST parse brief_panel from bead comments.
+
+        This test exercises the OP_BRIEF_PANEL handler's cache-miss branch:
+        when the item isn't in the cache, it reads the bead and calls
+        `bd comments bead_id --json` to reconstruct panel state.
+
+        If the parsing/reconstruction code is stripped, this test FAILS because
+        the disposition update won't include the existing panel members/dispositions.
+        """
+        # Simulate a bead with existing brief panel state in its comments
+        existing_comments = [
+            {"author": "alice", "created_at": "2026-12-08T09:00:00Z",
+             "text": "UPDATE: fields=brief_panel_members title=- by=alice at=2026-12-08T09:00:00Z brief_panel_members=[\"alice\",\"bob\"] brief_panel_dispositions={\"alice\":\"approved\",\"bob\":\"changes\"}"},
+            {"author": "bob", "created_at": "2026-12-08T09:30:00Z",
+             "text": "UPDATE: fields=brief_panel_dispositions title=- by=bob at=2026-12-08T09:30:00Z brief_panel_dispositions={\"alice\":\"approved\",\"bob\":\"approved\"}"},
+        ]
+        bead = {
+            "id": "bd-1",
+            "title": "Test Work",
+            "description": "synapse-work-id: W-99\nTarget: test target",
+            "status": "in_progress",
+            "assignee": "alice",
+            "created_at": "2026-12-08T08:00:00Z",
+            "updated_at": "2026-12-08T09:30:00Z",
+            "labels": ["team:synapse", "synapse-work-id:W-99"],
+            "comments": existing_comments,
+        }
+
+        # Mock _run_bd to intercept the 'bd list' (bead_id lookup), 'bd comments' call and the UPDATE comment write
+        calls = []
+        original_run_bd = WS._run_bd
+        original_native_bead = WS._native_bead
+        original_load = W.load
+
+        def fake_bd(args, **kwargs):
+            calls.append(list(args))
+            if args[0] == "list" and "--label" in args and "synapse-work-id:W-99" in " ".join(args):
+                # _native_bead_id calls this to find the bead
+                import json
+                return 0, json.dumps([{"id": "bd-1"}]), ""
+            elif args[0] == "comments" and args[1] == "bd-1" and args[2] == "--json":
+                # Cache-miss path calls this to get comments
+                import json
+                return 0, json.dumps(existing_comments), ""
+            elif args[0] == "comments" and "add" in args:
+                # UPDATE comment write - verify it carries the full dispositions
+                return 0, "", ""
+            return 0, "", ""
+
+        WS._run_bd = fake_bd
+        WS._native_bead = lambda _team, _bid: bead
+        W.load = lambda _team: {}  # Empty cache = cache miss
+
+        try:
+            # Call native_write with OP_BRIEF_PANEL for a new disposition from "charlie"
+            result = WS.native_write(
+                team(),
+                {"op": W.OP_BRIEF_PANEL, "id": "W-99", "panel_member": "charlie", "disposition": "approved"},
+                "charlie"
+            )
+        finally:
+            WS._run_bd = original_run_bd
+            WS._native_bead = original_native_bead
+            W.load = original_load
+
+        # Verify the cache-miss path was exercised
+        list_calls = [c for c in calls if c and c[0] == "list" and "--label" in c and "synapse-work-id:W-99" in " ".join(c)]
+        self.assertEqual(len(list_calls), 1, "must call 'bd list' to find bead_id")
+        comments_calls = [c for c in calls if c and c[0] == "comments" and c[1] == "bd-1" and c[2] == "--json"]
+        self.assertEqual(len(comments_calls), 1, "cache-miss must call 'bd comments bead_id --json'")
+
+        # Verify an UPDATE comment was written with the merged dispositions
+        update_calls = [c for c in calls if c and c[0] == "comments" and "add" in c]
+        self.assertEqual(len(update_calls), 1, "must write UPDATE comment with merged dispositions")
+        update_comment_text = update_calls[0][3]
+        self.assertIn("brief_panel_members=", update_comment_text, "UPDATE must carry brief_panel_members")
+        self.assertIn("brief_panel_dispositions=", update_comment_text, "UPDATE must carry brief_panel_dispositions")
+        self.assertIn('"charlie":"approved"', update_comment_text, "UPDATE must include new disposition")
+
+        # Verify the result is a valid bead_id
+        self.assertIsNotNone(result)
+        self.assertEqual(result, "bd-1")
+
+
+class ResolveSyncConflictTests(unittest.TestCase):
+    """W-82: work sync --resolve must use authoritative native state for both decision and validation.
+
+    The resolve path previously read the cache (W.load) to decide the op, then
+    re-read the bead via load_item_native for the attempt generation, and
+    finally validated the planned op against the *cache* state via _native_append.
+    When cache and bead disagreed on status, the op chosen for the bead's status
+    was refused by the cache's validation.
+
+    This test reproduces the W-74 live repro: cache shows assigned/in_progress,
+    native shows in_review. The dry run must NOT plan a claim op; it must report
+    the divergence with both statuses named.
+    """
+
+    def setUp(self):
+        import tempfile
+        import io
+        from unittest import mock
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = WS.Path(self._tmp.name)
+        self.team = _TeamPaths(self.root)
+        path = self.root / "work.jsonl"
+        path.write_text(_event("create", "W-99", title="Test", owner="alice") + "\n", encoding="utf-8")
+        self._orig_run_bd = WS._run_bd
+        self._orig_available = WS.BeadsWorkStore.available
+        self._orig_load_item_native = WS.BeadsWorkStore.load_item_native
+        self._orig_load = W.load
+        self._orig_get_store = WS.get_store
+        WS.BeadsWorkStore.available = lambda _self, _team=None: True
+        self.captured_output = io.StringIO()
+
+    def tearDown(self):
+        WS._run_bd = self._orig_run_bd
+        WS.BeadsWorkStore.available = self._orig_available
+        WS.BeadsWorkStore.load_item_native = self._orig_load_item_native
+        W.load = self._orig_load
+        WS.get_store = self._orig_get_store
+        self._tmp.cleanup()
+
+    def _make_store_mock(self, cache_status, native_status):
+        """Create a mock store with _resolve_bead_id returning our bead_id."""
+        from unittest import mock
+        # Need a real BeadsWorkStore instance for isinstance check, but with mocked methods
+        store = WS.BeadsWorkStore()
+        store._resolve_bead_id = lambda _team, _item: "bd-99"
+        return store
+
+    def _make_divergent_state(self, cache_status, native_status):
+        """Set up cache and native with different statuses."""
+        # Cache item (what W.load returns)
+        cache_item = W.Item(
+            id="W-99", title="Test", requester="human", created_at="t",
+            status=cache_status, owner="alice" if cache_status in (W.STATUS_ASSIGNED, W.STATUS_IN_PROGRESS) else None,
+            bead_id="bd-99"
+        )
+        if cache_status == W.STATUS_IN_PROGRESS:
+            cache_item.attempts = [W.Attempt(n=1, owner="alice", gen=1, claimed_at="t")]
+
+        # Native item (what load_item_native returns) - includes synapse_review dimension
+        native_item = W.Item(
+            id="W-99", title="Test", requester="human", created_at="t",
+            status=native_status, owner="alice",
+            bead_id="bd-99", review_by=["git-plan"]
+        )
+        if native_status == W.STATUS_IN_REVIEW:
+            native_item.attempts = [W.Attempt(n=1, owner="alice", gen=1, claimed_at="t", settled_at="t", outcome="succeeded")]
+
+        # Mock W.load to return cache state
+        W.load = lambda _team: {"W-99": cache_item}
+
+        # Mock load_item_native INSTANCE method to return native state
+        # The function does: WS.BeadsWorkStore().load_item_native(team, wid)
+        # So we need to mock the instance method
+        def fake_load_item_native(_self, _team, _wid):
+            return native_item
+        WS.BeadsWorkStore.load_item_native = fake_load_item_native
+
+        # Mock bd show to return raw bead status (no synapse_review dimension)
+        def fake_bd(args, **kwargs):
+            if args[0] == "show":
+                import json
+                # Map cache status to bead status: in_progress -> in_progress, done/cancelled -> closed, others -> open
+                if cache_status == W.STATUS_IN_PROGRESS:
+                    bead_status = "in_progress"
+                elif cache_status in (W.STATUS_DONE, W.STATUS_CANCELLED):
+                    bead_status = "closed"
+                else:
+                    bead_status = "open"
+                return 0, json.dumps([{"id": "bd-99", "status": bead_status}]), ""
+            return 1, "", "unexpected"
+        WS._run_bd = fake_bd
+
+    def _call_resolve(self, cache_status, native_status, dry_run=True, json_mode=False):
+        """Call _resolve_sync_conflict and capture the emitted output."""
+        from herdr_team import cmd_work as C
+        import json
+        from unittest import mock
+
+        self._make_divergent_state(cache_status, native_status)
+
+        author = SimpleNamespace(name="alice")
+        doc = {"config": {"work": {"acceptance": "single"}}}
+        layout = SimpleNamespace()
+
+        args = SimpleNamespace(dry_run=dry_run, json=json_mode, stdout=self.captured_output)
+
+        # Mock get_store to return our mock store
+        store_mock = self._make_store_mock(cache_status, native_status)
+        WS.get_store = lambda _team: store_mock
+
+        C._resolve_sync_conflict(args, layout, self.team, "synapse", author, doc, store_mock, "W-99")
+
+        # Parse the emitted output
+        output = self.captured_output.getvalue().strip()
+        self.captured_output.seek(0)
+        self.captured_output.truncate(0)
+        if json_mode and output:
+            return json.loads(output)
+        return output
+
+    def test_resolve_dry_run_refuses_when_native_is_in_review(self):
+        """Dry run must report divergence, not plan a claim op.
+
+        Pre-fix code used raw bead_status (in_progress) for the decision,
+        so it would plan OP_CLAIM. The fix uses native.status (in_review)
+        and refuses upfront with both statuses named.
+        """
+        # Check JSON payload fields
+        result_json = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, json_mode=True)
+        self.assertIsNotNone(result_json)
+        self.assertFalse(result_json.get("success"))
+        self.assertEqual(result_json.get("resolved"), "W-99")
+        self.assertEqual(result_json.get("bead_status"), "in_progress")
+        self.assertEqual(result_json.get("auth_status"), "in_review")
+
+        # Check human message
+        result_human = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, json_mode=False)
+        self.assertIn("in_review", result_human)
+        self.assertIn("in_progress", result_human)
+        self.assertIn("resolve path cannot act on in_review", result_human)
+
+    def test_resolve_dry_run_refuses_when_native_is_changes_requested(self):
+        """Dry run must report genuine divergence for changes_requested, not auto-resolve."""
+        result_json = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_CHANGES, json_mode=True)
+        self.assertIsNotNone(result_json)
+        self.assertFalse(result_json.get("success"))
+        self.assertEqual(result_json.get("resolved"), "W-99")
+        self.assertEqual(result_json.get("bead_status"), "in_progress")
+        self.assertEqual(result_json.get("auth_status"), "changes_requested")
+
+        result_human = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_CHANGES, json_mode=False)
+        self.assertIn("changes_requested", result_human)
+        self.assertIn("in_progress", result_human)
+        self.assertIn("genuine divergence", result_human)
+
+    def test_resolve_already_aligned_when_native_done_bead_closed(self):
+        """When native says DONE and bead is closed, already aligned."""
+        result_json = self._call_resolve(W.STATUS_DONE, W.STATUS_DONE, json_mode=True)
+        self.assertIsNotNone(result_json)
+        self.assertTrue(result_json.get("success"))
+        self.assertTrue(result_json.get("already_aligned"))
+        self.assertEqual(result_json.get("resolved"), "W-99")
+
+        result_human = self._call_resolve(W.STATUS_DONE, W.STATUS_DONE, json_mode=False)
+        self.assertIn("already aligned", result_human)
+        self.assertIn("herdr done", result_human)
+
+    def test_resolve_already_aligned_when_native_cancelled_bead_closed(self):
+        """When native says CANCELLED and bead is closed, already aligned."""
+        result_json = self._call_resolve(W.STATUS_CANCELLED, W.STATUS_CANCELLED, json_mode=True)
+        self.assertIsNotNone(result_json)
+        self.assertTrue(result_json.get("success"))
+        self.assertTrue(result_json.get("already_aligned"))
+        self.assertEqual(result_json.get("resolved"), "W-99")
+
+        result_human = self._call_resolve(W.STATUS_CANCELLED, W.STATUS_CANCELLED, json_mode=False)
+        self.assertIn("already aligned", result_human)
+        self.assertIn("herdr cancelled", result_human)
+
+    def test_resolve_real_run_same_as_dry_run_for_in_review(self):
+        """Real run (dry_run=False) must also refuse for in_review - no state change."""
+        # This test verifies the fix: dry run and real run must agree
+        result_dry = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, dry_run=True, json_mode=True)
+        result_real = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, dry_run=False, json_mode=True)
+
+        # Both must refuse identically
+        self.assertEqual(result_dry.get("success"), False)
+        self.assertEqual(result_real.get("success"), False)
+        self.assertEqual(result_dry.get("bead_status"), result_real.get("bead_status"))
+        self.assertEqual(result_dry.get("auth_status"), result_real.get("auth_status"))
+
+        # Human messages must also match
+        result_dry_h = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, dry_run=True, json_mode=False)
+        result_real_h = self._call_resolve(W.STATUS_IN_PROGRESS, W.STATUS_IN_REVIEW, dry_run=False, json_mode=False)
+        self.assertEqual(result_dry_h, result_real_h)
 
 
 if __name__ == "__main__":

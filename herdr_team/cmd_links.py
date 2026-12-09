@@ -23,10 +23,10 @@ HOW = "herdr-synapse post --to team:{other} \"<text>\""
 
 
 def _author(args: argparse.Namespace, layout: Any, api: Any, team: str) -> Any:
-    from herdr_team.cmd_roster import _author as roster_author, _human_only
+    from herdr_team.cmd_roster import _author as roster_author, _team_ops
 
     author = roster_author(args, layout, api, team=team, require_server=False)
-    _human_only(layout, team, author, "link")
+    _team_ops(layout, team, author, "link")
     return author
 
 

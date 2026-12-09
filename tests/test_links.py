@@ -100,12 +100,23 @@ class RegistryTests(Rig):
             links.require_endpoint(self.ts.session, "alpha", "beta")
         self.assertEqual(caught.exception.code, "link_no_manager")
 
-    def test_a_member_may_not_link_and_a_team_cannot_link_itself(self):
-        code, _payload, err = self.cli(["link", "alpha", "beta"], env=env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1"))
+    def test_a_plain_member_may_not_link_and_a_team_cannot_link_itself(self):
+        # w2:p2 is alpha-worker, a plain member. w2:p1 (alpha-reviewer) is alpha's
+        # manager, and a manager or lead may link its own team (2026-12-08): this
+        # test used to drive from the manager's pane while claiming to be a
+        # member, so it pinned the operator-only rule through the wrong seat.
+        code, _payload, err = self.cli(["link", "alpha", "beta"], env=env_no_daemon(self.ts, HERDR_PANE_ID="w2:p2"))
         self.assertEqual((code, err["code"]), (1, "author_mismatch"))
         with self.assertRaises(HerdrTeamError) as caught:
             links.link(self.ts.session, "alpha", "alpha", "human")
         self.assertEqual(caught.exception.code, "link_self")
+
+    def test_a_manager_may_link_its_own_team(self):
+        """The operator is not in the team's loop, so its manager or lead links for it."""
+        code, payload, err = self.cli(["link", "alpha", "beta"], env=env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(payload["link"]["teams"], ["alpha", "beta"])
+        self.assertEqual(payload["managers"]["alpha"], A_MANAGER)
 
     def test_dissolving_a_team_breaks_its_links_and_tells_the_other_side(self):
         self.link()

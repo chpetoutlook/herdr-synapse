@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -80,7 +81,33 @@ def _manager(doc: Dict[str, Any]) -> Optional[str]:
     return holders[0] if holders else None
 
 
-def _verdict_holder(doc: Dict[str, Any], owner: Optional[str]) -> Optional[str]:
+def _leads(doc: Dict[str, Any]) -> List[str]:
+    """Every seat holding ``role: lead`` in this team, in roster order.
+
+    A team may be staffed with a lead role and no ``manager`` flag at all -- the
+    synapse team is one -- and such a seat runs the team's queue exactly as a
+    manager does. ``_verdict_holder`` already treats the two as one authority;
+    this names the same set so the gates below cannot disagree with it.
+    """
+    return [str(member.get("name")) for member in agent_members(doc)
+            if str(member.get("role") or "").strip().lower() == "lead"]
+
+
+def _is_team_lead(author: Author, doc: Dict[str, Any]) -> bool:
+    """Is ``author`` a verified member this team staffs as its manager or lead?
+
+    The one predicate behind every gate that admits the team's own leadership.
+    It deliberately does NOT admit a plain member, an unverified pane, or a
+    name that merely looks like a role: ``operator`` is an authority and a
+    role string is not a grant.
+    """
+    if not (author.is_member and author.verified):
+        return False
+    return author.name in _managers(doc) or author.name in _leads(doc)
+
+
+def _verdict_holder(doc: Dict[str, Any], owner: Optional[str],
+                    allow_plain_member: bool = False) -> Optional[str]:
     """The seat that owes the verdict when the item names the operator as reviewer.
 
     A review slot only the operator can fill is a review that never happens: the
@@ -88,6 +115,12 @@ def _verdict_holder(doc: Dict[str, Any], owner: Optional[str]) -> Optional[str]:
     every manager owns the item, because a seat never reviews its own work --
     and then the lead does. ``None`` means this roster has no seat that can give
     it, and the request stays with the operator rather than being sent nowhere.
+
+    ``allow_plain_member`` is for the caller whose item would otherwise have NO
+    agent reviewer at all (W-85). It must stay False for the caller that is
+    merely *preferring* to widen an operator-configured reviewer list: there the
+    operator explicitly named the reviewer and widening it would let another seat
+    give the verdict in the operator's place.
     """
     for manager in _managers(doc):
         if manager != owner:
@@ -95,6 +128,24 @@ def _verdict_holder(doc: Dict[str, Any], owner: Optional[str]) -> Optional[str]:
     for member in agent_members(doc):
         if member.get("role") == "lead" and str(member.get("name")) != owner:
             return str(member.get("name"))
+    if not allow_plain_member:
+        return None
+    # W-85: the only manager owns the item, so the loops above find nobody and
+    # this returned None -- "the request stays with the operator", who is not in
+    # the team loop. That made an item owned by the sole manager permanently
+    # unreviewable: work review refuses with work_self_review, and work update
+    # --review-by is operator-only. Live on W-74 (2026-12-08).
+    #
+    # The role=='lead' test above is also narrowly wrong for these rosters: the
+    # lead is designated by the `manager` flag and by its name, and no member
+    # carries role=="lead". So fall through to any other agent seat. Any agent
+    # that is not the owner may give the verdict -- that is the only condition
+    # work_self_review enforces -- and a plain member is strictly better than
+    # None, which cannot complete at all.
+    for member in agent_members(doc):
+        name = str(member.get("name") or "")
+        if name and name != owner:
+            return name
     return None
 
 
@@ -114,8 +165,10 @@ def _reviewable(doc: Dict[str, Any], review_by: Sequence[str], owner: Optional[s
         names = [n for n in names if n != owner]
         if not names:
             # The owner was the only reviewer: the verdict needs a seat that can
-            # give it, or the work could never be closed.
-            holder = _verdict_holder(doc, owner)
+            # give it, or the work could never be closed. This is the case that
+            # must not fall back to the operator (W-85), so it may take a plain
+            # member.
+            holder = _verdict_holder(doc, owner, allow_plain_member=True)
             if holder:
                 names.append(holder)
     if AUTHOR_HUMAN in names:
@@ -155,7 +208,18 @@ def _require_manage(layout: Any, team_name: str, author: Author, item: Optional[
 
 
 def _require_operator(layout: Any, team_name: str, author: Author, item: Optional[W.Item], action: str) -> None:
-    """The operator from a trusted origin, or a delegate (audited); nobody else."""
+    """The operator from a trusted origin, or a delegate (audited); nobody else.
+
+    DEPRECATED (2026-12-08): no work verb calls this any more. Every surface that
+    used it -- review in place of a named reviewer, close while in_review, and
+    update --review-by -- now admits the team's own manager or lead through
+    ``_require_lead``, because a gate only the operator can satisfy is a gate
+    that never opens on a team the operator is not sitting in.
+
+    Kept only because ``_require_lead`` states the same policy for those three
+    surfaces, and a caller that genuinely must refuse a manager should have one
+    place to say so. It has NO call site: do not wire it back without a reason.
+    """
     if author.trusted_human:
         return
     if getattr(author, "operator", False) and author.is_member and author.verified:
@@ -189,6 +253,34 @@ def _require_ruling(layout: Any, team_name: str, author: Author, item: Optional[
     raise HerdrTeamError(
         "author_mismatch",
         "work {} is for the operator (or a delegate the operator granted it to), or the team manager".format(action),
+        EXIT_REFUSED, {"action": action, "author": author.name, "id": item.id if item else None},
+    )
+
+
+def _require_lead(layout: Any, team_name: str, author: Author, item: Optional[W.Item], doc: Dict[str, Any], action: str) -> str:
+    """The operator (or a delegate), or this team's own manager/lead. Returns which.
+
+    The companion to ``_require_operator`` for the surfaces where the team's own
+    leadership stands in the operator's place: the operator is not in the team's
+    loop, so a gate only the operator can satisfy is a gate that never opens.
+    This is the same reasoning ``_verdict_holder`` applies to a review slot.
+
+    It is NOT a widening of who may act on their own work: a plain member is
+    still refused, and the caller keeps whatever further refusal it applies.
+    """
+    if author.trusted_human:
+        return "operator"
+    if getattr(author, "operator", False) and author.is_member and author.verified:
+        audit(layout, team_name, "operator_action", author, {"action": "work " + action, "id": item.id if item else None})
+        return "delegate"
+    if _is_team_lead(author, doc):
+        authority = "manager" if author.name in _managers(doc) else "lead"
+        audit(layout, team_name, "lead_action", author, {"action": "work " + action, "id": item.id if item else None, "authority": authority})
+        return authority
+    audit(layout, team_name, "author_mismatch", author, {"action": "work " + action, "id": item.id if item else None})
+    raise HerdrTeamError(
+        "author_mismatch",
+        "work {} is for the operator (or a delegate the operator granted it to), or the team manager or lead".format(action),
         EXIT_REFUSED, {"action": action, "author": author.name, "id": item.id if item else None},
     )
 
@@ -308,6 +400,12 @@ def _resolve_adversarial_panel(doc: Dict[str, Any], spec: str) -> List[str]:
         panel = panels.get(panel_name)
         if isinstance(panel, dict) and isinstance(panel.get("members"), list):
             return [str(m) for m in panel["members"] if isinstance(m, str)]
+        # A bare list is the shape a human writes first:
+        #   {"brief-panel": ["alice", "bob"]}
+        # Returning [] for it would turn a plausible config into a panel that
+        # quietly does not exist, so accept it rather than fail silently.
+        if isinstance(panel, list):
+            return [str(m) for m in panel if isinstance(m, str)]
         return []
     else:
         # Comma-separated role names: "security,performance,maintainability"
@@ -421,6 +519,11 @@ def _load_item(team: Any, raw_id: Any) -> Tuple[Dict[str, W.Item], W.Item]:
     from herdr_team import work_store as WS
     # Beads-native mode: the authoritative item comes from beads, never the cache.
     if WS.native_enabled(team):
+        # W-72: reconcile BEFORE projecting, so a bead write that never reached
+        # the cache is repaired by this read rather than reported as a divergence
+        # the caller then has to work around. Best-effort by design: a reconcile
+        # failure must not stop a read of the authoritative side.
+        _reconcile_pending(team)
         store = WS.get_store(team)
         items = store.load(team)   # fast projection for context (list/hints)
         native_item = store.load_item_native(team, work_id)
@@ -432,6 +535,28 @@ def _load_item(team: Any, raw_id: Any) -> Tuple[Dict[str, W.Item], W.Item]:
     if item is None:
         raise HerdrTeamError("work_not_found", "no work item {}".format(work_id), EXIT_REFUSED, {"id": work_id})
     return items, item
+
+
+def _reconcile_pending(team: Any) -> Dict[str, Any]:
+    """W-72: apply bead-accepted events the derived cache never recorded.
+
+    Returns the outcome so tests and `work verify` can report what healed. An
+    unresolved record (the bead could not be read) is reported, never guessed at.
+    A record that can no longer be applied is classified rather than fatal: a
+    superseded hint is dropped, and anything else is reported as a conflict with
+    its record kept, so the divergence stays visible instead of taking the whole
+    pass down with it.
+    """
+    from herdr_team import work_store as WS
+    empty = {"applied": [], "settled": [], "discarded": [], "unresolved": [],
+             "superseded": [], "conflicts": []}
+    if not WS.native_enabled(team):
+        return empty
+    try:
+        from herdr_team import work_pending as PEND
+        return PEND.reconcile(team)
+    except Exception:  # noqa: BLE001 - a read must not fail because self-heal did
+        return dict(empty, error=True)
 
 
 
@@ -451,6 +576,10 @@ def _native_append(team, author, doc, event, before=None):
     validates against that, never against the JSON cache.
     """
     from herdr_team import work_store as WS
+    # W-72: bound before the native branch. The cache append below runs in BOTH
+    # modes, so a token only assigned inside the native branch would raise
+    # UnboundLocalError on every non-native write.
+    token = None
     if WS.native_enabled(team):
         # Refuse an impossible transition BEFORE the bead is touched. The bead
         # write is authoritative and its lifecycle comment is written last, so
@@ -534,21 +663,48 @@ def _native_append(team, author, doc, event, before=None):
             # from the state already read above, then create the bead from the
             # stored event. All other mutations keep CC-01 ordering: bead +
             # comment before the cache event.
-            before, after, stored = W.append(team, event)
+            before, after, stored = W.append(team, event, before=before)
             try:
                 WS.native_write(team, stored, getattr(author, "name", None))
                 WS.clear_native_fault(team)
             except WS.NativeWriteError as exc:
-                WS.mark_native_fault(team, str(exc))
+                WS.mark_native_fault(team, getattr(exc, "message", str(exc)))
                 raise
             return before, after, stored
+        # W-72: record the intent AFTER validation (a refused write must leave no
+        # record) and BEFORE the bead is touched, so a crash inside the
+        # multi-step `bd` write still leaves a hint the read path can resolve
+        # against the bead.
+        try:
+            from herdr_team import work_pending as PEND
+            token = PEND.record_pending(team, event, getattr(author, "name", None))
+        except Exception:  # noqa: BLE001 - the window is a risk, never a reason to refuse work
+            token = None
         try:
             WS.native_write(team, event, getattr(author, "name", None))
             WS.clear_native_fault(team)
         except WS.NativeWriteError as exc:
-            WS.mark_native_fault(team, str(exc))
+            # The bead write raised, but `native_write` is multi-step and writes
+            # its lifecycle comment LAST, so it may have moved the bead before
+            # failing. The record is therefore NOT dropped here on the assumption
+            # that nothing happened: it is left for the read path to resolve from
+            # the bead. Dropping it would discard a real mutation -- the exact
+            # silent half-write W-61 diagnosed.
+            WS.mark_native_fault(team, getattr(exc, "message", str(exc)))
             raise
-    return W.append(team, event)
+        from herdr_team import work_pending as PEND
+        PEND.mark_committed(team, token)
+    try:
+        before, after, stored = W.append(team, event, before=before)
+    except Exception:
+        # The cache refused an event the bead already accepted. Leave the record
+        # in place: the next read replays it, instead of the divergence becoming
+        # permanent (W-61's shape on W-58, and W-55's on 2026-12-08).
+        raise
+    else:
+        from herdr_team import work_pending as PEND
+        PEND.discard_pending(team, token)
+        return before, after, stored
 
 def _acceptance_policy(doc: Dict[str, Any]) -> str:
     config = doc.get("config") if isinstance(doc.get("config"), dict) else {}
@@ -630,6 +786,9 @@ def _add(args: argparse.Namespace) -> int:
     for entry in (default_review or []):
         if isinstance(entry, str):
             all_review_specs.append(entry)
+    # Handle --brief-panel: add adversarial:brief-panel to review specs
+    if getattr(args, "brief_panel", False):
+        all_review_specs.append("adversarial:brief-panel")
     # Validate all reviewers together (including adversarial specs)
     reviewers = _validate_reviewers(doc, team_name, all_review_specs)
     # P1-5: an explicitly requested reviewer panel that resolves to nobody
@@ -676,12 +835,43 @@ def _add(args: argparse.Namespace) -> int:
         # siblings (no cached bead_id), so wire the dependency graph explicitly.
         WS.sync_bead_deps(team, item.id, deps)
     audit(layout, team_name, "work_add", author, {"id": item.id, "owner": owner, "deps": deps, "review_by": reviewers, "bead_id": bead_id, "epic": epic})
+
+    # Handle --brief-panel: resolve panel members and initialize dispositions tracking
+    brief_panel_members: List[str] = []
+    if getattr(args, "brief_panel", False):
+        # Resolve the brief-panel from config
+        panel_specs = [r[len("adversarial:"):] for r in reviewers if r.startswith("adversarial:")]
+        for spec in panel_specs:
+            if spec == "brief-panel":
+                brief_panel_members.extend(_resolve_adversarial_panel(doc, "config:brief-panel"))
+        # Exclude owner from panel
+        brief_panel_members = [m for m in brief_panel_members if m != owner]
+        # Initialize brief_panel_dispositions with panel members (empty = pending)
+        if brief_panel_members:
+            _before3, after3, _ev3 = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, brief_panel_members=brief_panel_members))
+            item = after3[item.id]
+            # Notify panel members
+            acceptance = brief.get("acceptance", "No acceptance criteria specified")
+            deliverable = brief.get("deliverable", "No deliverable specified")
+            panel_notify = (
+                "BRIEF PANEL SEATED\n"
+                "Work: {} ({})\n"
+                "Owner: {}\n"
+                "Deliverable: {}\n"
+                "Acceptance: {}\n"
+                "Panel: {}\n"
+                "Please provide your disposition on the brief using: {} work brief-panel-disposition {} --disposition approved|changes|concern [--note \"...\"]"
+            ).format(item.id, item.title, owner or "unassigned", deliverable, acceptance, ", ".join(brief_panel_members), CLI, item.id)
+            _post(layout, team, doc, author, brief_panel_members + [owner] if owner else brief_panel_members, "request", panel_notify, {"id": item.id, "op": "brief_panel_seated", "panel": brief_panel_members})
+
     meta = {"id": item.id, "op": "assign" if owner else "open"}
     if epic:
         meta["epic"] = epic
     done_when = " Done when: {}.".format(W.clip(brief["acceptance"], 200)) if brief.get("acceptance") else ""
     waits = " It waits on {}.".format(", ".join(deps)) if deps and not W.deps_done(item, after) else ""
     under = " Under epic {}.".format(epic) if epic else ""
+    if brief_panel_members:
+        waits += " Brief panel dispositions required before claimable."
     if owner:
         seq = _post(layout, team, doc, author, [owner], "request", "{} for you: {}.{}{}{} Brief: {} work show {}".format(item.id, title, done_when, waits, under, CLI, item.id), meta)
     else:
@@ -894,6 +1084,18 @@ def _claim(args: argparse.Namespace) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
     _require_verified_member(author, "claim")
     items, item = _load_item(team, args.id)
+
+    # Check for brief panel dispositions requirement
+    if item.brief_panel_members:
+        pending = [m for m in item.brief_panel_members if not item.brief_panel_dispositions.get(m)]
+        if pending and not args.force:
+            raise HerdrTeamError("work_brief_panel_pending",
+                                 "{} has pending brief panel dispositions from: {}. All panel members must provide dispositions before claimable. Use --force to override.".format(item.id, ", ".join(pending)),
+                                 EXIT_REFUSED, {"id": item.id, "pending": pending})
+        if pending and args.force:
+            # Log warning but allow claim with --force
+            warn(args, "claiming {} with pending brief panel dispositions from: {}".format(item.id, ", ".join(pending)))
+
     gen = member_generation(doc, author)
     _before, after, _event_stored = _native_append(team, author, doc, _event(author, doc, W.OP_CLAIM, item.id, gen=gen, force=bool(args.force)), before=items)
     item = after[item.id]
@@ -980,7 +1182,9 @@ def _done(args: argparse.Namespace) -> int:
     # previously missing, so beads-only reconstruction lost the attempt.
     attempt = item.attempt
     settle_fields = dict(gen=gen, outcome=args.outcome, summary=summary,
-                         deliverables=deliverables, evidence=evidence)
+                         deliverables=deliverables, evidence=evidence,
+                         force=bool(getattr(args, "force", False)),
+                         overlap_ok=bool(getattr(args, "overlap_ok", False)))
     if attempt is not None:
         settle_fields["n"] = attempt.n
         settle_fields["claimed_at"] = attempt.claimed_at
@@ -1022,27 +1226,83 @@ def _review(args: argparse.Namespace) -> int:
     
     # Check for adversarial review
     if _is_adversarial_review(item):
-        return _run_adversarial_review(args, layout, team_name, team, doc, author, item)
+        # If --start flag is given, start the adversarial review session
+        if getattr(args, "start", False):
+            return _start_adversarial_review(args, layout, team_name, team, doc, author, item, items)
+        # If no deliberations yet and no --start, auto-start (backwards compat)
+        if not item.deliberations:
+            return _start_adversarial_review(args, layout, team_name, team, doc, author, item, items)
+        # Otherwise, use the normal review flow with challenge checking
+        # (panel members deliberate via `work deliberate`, chair finalizes via `work review --approve`)
+        # For adversarial review, resolve panel members for validation
+        panel_specs = [r[len("adversarial:"):] for r in item.review_by if r.startswith("adversarial:")]
+        reviewers = []
+        for spec in panel_specs:
+            reviewers.extend(_resolve_adversarial_panel(doc, spec))
+        # Exclude owner from panel (already done in _start_adversarial_review)
+        owner = item.attempt.owner if item.attempt else item.owner
+        reviewers = [m for m in reviewers if m != owner]
+    else:
+        # EVERY non-adversarial review lands here, so this binding must always
+        # happen. It used to be unconditional above the adversarial branch; a
+        # refactor moved `reviewers = _expand_reviewers(...)` inside an
+        # `else:` that was never reached on the plain path, so `named` below
+        # raised UnboundLocalError and `work review` crashed for every ordinary
+        # item -- a dead review path is a dead board (W-74, 2026-12-08).
+        reviewers = _expand_reviewers(doc, item.review_by)
     
-    reviewers = _expand_reviewers(doc, item.review_by)
     named = (author.is_member and author.verified and author.name in reviewers) or (author.trusted_human and AUTHOR_HUMAN in reviewers)
+    in_place = False
     if not named:
-        # Review is the point of naming a reviewer: the requester or the manager standing in
-        # for one would let the review the operator configured be skipped. Only the operator
-        # (or a delegate, audited) may review in a named reviewer's place.
-        _require_operator(layout, team_name, author, item, "review in place of {}".format(", ".join(item.review_by) or "the reviewer"))
+        # Review is the point of naming a reviewer: the requester or a bystander standing in
+        # for one would let the review the operator configured be skipped. The operator (or a
+        # delegate, audited) may, and so may this team's own manager or lead -- a review slot
+        # only the operator can fill is a review that never happens.
+        _require_lead(layout, team_name, author, item, doc, "review in place of {}".format(", ".join(item.review_by) or "the reviewer"))
+        in_place = True
     if author.is_member and author.name == (item.attempt.owner if item.attempt else item.owner):
         raise HerdrTeamError("work_self_review", "the owner cannot review its own work", EXIT_REFUSED, {"id": item.id})
     verdict = "approved" if args.approve else "changes"
     note = _clean(args.changes if args.changes else args.note, W.MAX_FIELD_CHARS, "note") or None
     if verdict == "changes" and not note:
         raise UsageError("--changes needs to say what to fix")
+    
+    # Challenge-aware review gate (W-55): block approval if open challenges exist
+    if verdict == "approved" and W.has_open_blocking_challenges(item):
+        if not getattr(args, "overrule", False):
+            open_chals = W.open_challenges(item)
+            raise HerdrTeamError("work_challenges_open",
+                "{} has {} open challenge(s) blocking approval. Use --overrule to override, or resolve challenges first.".format(
+                    item.id, len(open_chals)), EXIT_REFUSED, {"id": item.id, "open_challenges": open_chals})
+        # Overrule: requires operator or lead authority
+        if not (author.trusted_human or (getattr(author, "operator", False) and author.is_member and author.verified)):
+            lead_holders = role_holders(doc, "lead")
+            is_lead = any(str(h.get("name")) == author.name for h in lead_holders)
+            if not is_lead:
+                raise HerdrTeamError("author_mismatch", "--overrule requires operator or lead authority", EXIT_REFUSED, {"id": item.id, "author": author.name})
+        # Overrule: record it and proceed
+        overrule_note = "Overruled by {}: {}".format(author.name, note or "no reason given")
+        audit(layout, team_name, "work_review_overrule", author,
+              {"id": item.id, "overruled_by": author.name, "open_challenges": [c["id"] for c in W.open_challenges(item)]})
+        note = overrule_note
+    
     before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note), before=items)
     item = after[item.id]
-    audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict})
+    audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict, "overruled": getattr(args, "overrule", False)})
+    if in_place:
+        # The verdict was given by the team's own leadership instead of the reviewer the item
+        # names. That is a permitted act, but it must not look like the named reviewer spoke:
+        # record it, and say whose verdict it stands in for on the board.
+        authority = "manager" if author.name in _managers(doc) else "lead"
+        audit(layout, team_name, "work_review_in_place", author,
+              {"id": item.id, "verdict": verdict, "authority": authority,
+               "in_place_of": [str(r) for r in item.review_by]})
     if verdict == "approved":
         seq = _post(layout, team, doc, author, [item.owner, item.requester] + _managers(doc), "answer",
-                    "{} approved by {}{}".format(item.id, author.name, ": " + note if note else ""), {"id": item.id, "op": "approved"})
+                    "{} approved by {}{}{}".format(item.id, author.name,
+                                                   " in place of " + ", ".join(item.review_by) if in_place and item.review_by else "",
+                                                   ": " + note if note else ""),
+                    {"id": item.id, "op": "approved", "overruled": getattr(args, "overrule", False), "in_place": in_place})
     else:
         seq = _post(layout, team, doc, author, [item.owner], "request",
                     "{} needs changes ({}): {} Resubmit with: {} work done {} --outcome succeeded --summary \"...\"".format(item.id, author.name, note, CLI, item.id), {"id": item.id, "op": "changes"})
@@ -1055,13 +1315,91 @@ def _review(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------
 
 
-def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: str, team: Any, doc: Dict[str, Any], author: Author, item: 'W.Item') -> int:
-    """Run adversarial collaborative review via board-based panel.
+def _start_adversarial_review(args: argparse.Namespace, layout: Any, team_name: str, team: Any, doc: Dict[str, Any], author: Author, item: 'W.Item', items: Dict[str, 'W.Item']) -> int:
+    """Start an adversarial review session. Panel members then deliberate via `work deliberate`.
     
-    The adversarial review posts a structured review session to the board,
-    panel members (resolved from the adversarial spec) post claim/challenge/
-    disposition records, and the chair synthesizes a verdict.
+    The chair (or a reviewer) finalizes with `work review --approve` or `--changes`.
     """
+    # Resolve the adversarial panel
+    panel_specs = [r[len("adversarial:"):] for r in item.review_by if r.startswith("adversarial:")]
+    if not panel_specs:
+        raise HerdrTeamError("adversarial_config", "no adversarial panel spec found", EXIT_REFUSED, {"id": item.id})
+    
+    panel_members: List[str] = []
+    for spec in panel_specs:
+        panel_members.extend(_resolve_adversarial_panel(doc, spec))
+    
+    # Exclude owner from panel
+    owner = item.attempt.owner if item.attempt else item.owner
+    panel_members = [m for m in panel_members if m != owner]
+    
+    if len(panel_members) < 2:
+        raise HerdrTeamError("adversarial_panel", "adversarial panel needs at least 2 members (got {})".format(len(panel_members)), EXIT_REFUSED, {"id": item.id, "panel": panel_members})
+    
+    # Determine chair: prefer role:lead, then first panel member
+    chair = None
+    lead_holders = role_holders(doc, "lead")
+    if lead_holders:
+        chair = str(lead_holders[0].get("name"))
+    if not chair:
+        chair = panel_members[0]
+    
+    # Build review context
+    brief = item.brief
+    acceptance = brief.get("acceptance", "No acceptance criteria specified")
+    deliverable = brief.get("deliverable", "No deliverable specified")
+    summary = item.summary or "No summary provided"
+    
+    # Post review session start to board
+    session_text = (
+        "ADVERSARIAL REVIEW SESSION STARTED\n"
+        "Work: {} ({})\n"
+        "Owner: {} (attempt {})\n"
+        "Outcome: {}\n"
+        "Summary: {}\n"
+        "Deliverable: {}\n"
+        "Acceptance: {}\n"
+        "Panel: {} (chair: {})\n"
+        "Process: Panel members post deliberation moves via `work deliberate --move <challenge|evidence|counter|concede|disposition>`.\n"
+        "Chair finalizes with `work review --approve` or `--changes`."
+    ).format(item.id, item.title, owner, item.attempt.n if item.attempt else 0, 
+             item.attempt.outcome if item.attempt else "unknown",
+             summary, deliverable, acceptance, ", ".join(panel_members), chair)
+    
+    meta = {"id": item.id, "op": "adversarial_review_start", "panel": panel_members, "chair": chair}
+    _post(layout, team, doc, author, panel_members + [item.owner, item.requester] + _managers(doc), "request", session_text, meta)
+    
+    audit(layout, team_name, "work_adversarial_review_start", author,
+          {"id": item.id, "panel": panel_members, "chair": chair})
+    
+    # Append review event with "started" verdict to transition item to in_review status
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict="started"), before=items)
+    item = after[item.id]
+    
+    return emit(args, {"team": team_name, "work": _row(item, after, doc), "adversarial": True, "started": True},
+                "Adversarial review started for {}. Panel: {} (chair: {}). Deliberate with: {} work deliberate {} --move <type> --text \"...\"".format(
+                    item.id, ", ".join(panel_members), chair, CLI, item.id))
+
+
+def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: str, team: Any, doc: Dict[str, Any], author: Author, item: 'W.Item') -> int:
+    """Legacy function - now delegates to normal review flow with challenge checking.
+    
+    Panel members deliberate via `work deliberate`. Chair finalizes via `work review --approve|--changes`.
+    """
+    # This should not be called directly anymore - the normal _review flow handles it
+    # But keep for backwards compatibility: just show status
+    panel_specs = [r[len("adversarial:"):] for r in item.review_by if r.startswith("adversarial:")]
+    panel_members: List[str] = []
+    for spec in panel_specs:
+        panel_members.extend(_resolve_adversarial_panel(doc, spec))
+    owner = item.attempt.owner if item.attempt else item.owner
+    panel_members = [m for m in panel_members if m != owner]
+    
+    open_chals = W.open_challenges(item)
+    return emit(args, {"team": team_name, "work": _row(item, items, doc), "adversarial": True,
+                       "panel": panel_members, "open_challenges": open_chals},
+                "Adversarial review in progress for {}. Panel: {}. Open challenges: {}. Use `work deliberate` to post moves, `work review --approve` to finalize.".format(
+                    item.id, ", ".join(panel_members), len(open_chals)))
     # Resolve the adversarial panel
     panel_specs = [r[len("adversarial:"):] for r in item.review_by if r.startswith("adversarial:")]
     if not panel_specs:
@@ -1164,6 +1502,149 @@ def _synthesize_adversarial_verdict(context: Dict[str, Any], approve: bool, chan
         return "changes", change_text
 
 
+def _deliberate(args: argparse.Namespace) -> int:
+    """Post a deliberation move during adversarial review: challenge, evidence, counter, concede, disposition."""
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    
+    # Only allowed during adversarial review
+    if not _is_adversarial_review(item):
+        raise HerdrTeamError("work_not_adversarial", "{} is not an adversarial review item".format(item.id), EXIT_REFUSED, {"id": item.id})
+    if item.status != W.STATUS_IN_REVIEW:
+        raise HerdrTeamError("work_not_in_review", "deliberation only allowed during review; {} is {}".format(item.id, item.status), item)
+    
+    # Verify author is a panel member or chair
+    panel_specs = [r[len("adversarial:"):] for r in item.review_by if r.startswith("adversarial:")]
+    panel_members: List[str] = []
+    for spec in panel_specs:
+        panel_members.extend(_resolve_adversarial_panel(doc, spec))
+    owner = item.attempt.owner if item.attempt else item.owner
+    panel_members = [m for m in panel_members if m != owner]
+    
+    lead_holders = role_holders(doc, "lead")
+    chair = str(lead_holders[0].get("name")) if lead_holders else (panel_members[0] if panel_members else None)
+    
+    authorized = author.name in panel_members or author.name == chair or author.trusted_human
+    if not authorized:
+        raise HerdrTeamError("author_mismatch", "only panel members or chair may deliberate", EXIT_REFUSED, {"id": item.id, "author": author.name})
+    
+    move = args.move
+    text = _clean(args.text, W.MAX_FIELD_CHARS, "text")
+    if not text:
+        raise UsageError("--text is required for deliberation moves")
+    
+    in_response_to = getattr(args, "in_response_to", None)
+    disposition = getattr(args, "disposition", None)
+
+    # W-55 D5: standing. Only the CHAIR or the CHALLENGER may dispose of a
+    # challenge or concede it. Without this, a bystander panel member could
+    # clear a blocking challenge raised against somebody else, which is the
+    # same consensus theatre D3 removed one layer down: the comment on the
+    # concede arm has always said "only the challenger who raised it may
+    # concede it" and no check ever existed to make that true.
+    if move in ("disposition", "concede") and in_response_to is not None:
+        challenge = None
+        for candidate in item.challenges:
+            if candidate.get("id") == in_response_to:
+                challenge = candidate
+                break
+        if challenge is None:
+            raise HerdrTeamError(
+                "work_no_such_challenge",
+                "{} has no challenge #{}".format(item.id, in_response_to),
+                EXIT_REFUSED, {"id": item.id, "in_response_to": in_response_to})
+        challenger = str(challenge.get("by") or "")
+        if author.name != challenger and author.name != chair:
+            raise HerdrTeamError(
+                "work_no_standing",
+                "challenge #{} on {} was raised by {}; only {} or the chair ({}) may {} it (you are {})".format(
+                    in_response_to, item.id, challenger, challenger, chair, move, author.name),
+                EXIT_REFUSED,
+                {"id": item.id, "in_response_to": in_response_to,
+                 "challenger": challenger, "chair": chair, "author": author.name})
+
+    event = _event(author, doc, W.OP_DELIBERATE, item.id,
+                   move=move, text=text,
+                   in_response_to=in_response_to,
+                   disposition=disposition)
+    before, after, _ev = _native_append(team, author, doc, event, before=items)
+    item = after[item.id]
+    
+    # Post to board
+    move_labels = {
+        "challenge": "CHALLENGE",
+        "evidence": "EVIDENCE",
+        "counter": "COUNTER",
+        "concede": "CONCEDE",
+        "disposition": "DISPOSITION",
+    }
+    label = move_labels.get(move, move.upper())
+    ref_text = " (in response to challenge #{})".format(in_response_to) if in_response_to else ""
+    disp_text = " [{}]".format(disposition) if disposition else ""
+    
+    seq = _post(layout, team, doc, author,
+                panel_members + [item.owner, item.requester, chair] + _managers(doc),
+                "note",
+                "{}: {}{}{}".format(item.id, label, ref_text, disp_text),
+                {"id": item.id, "op": "deliberate", "move": move, "in_response_to": in_response_to, "disposition": disposition})
+    
+    audit(layout, team_name, "work_deliberate", author,
+          {"id": item.id, "move": move, "in_response_to": in_response_to, "disposition": disposition})
+    
+    return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq,
+                       "move": move, "in_response_to": in_response_to, "disposition": disposition},
+                "{} deliberation: {}{}{}".format(item.id, label, ref_text, disp_text))
+
+
+def _brief_panel_disposition(args: argparse.Namespace) -> int:
+    """Submit a disposition on a brief panel (adversarial:brief-panel).
+
+    Panel members seated at creation time use this to provide their disposition
+    on the brief. Dispositions are required before the item becomes claimable.
+    """
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+
+    # Check if this item has a brief panel
+    if not item.brief_panel_members:
+        raise HerdrTeamError("work_no_brief_panel", "{} does not have a brief panel".format(item.id), EXIT_REFUSED, {"id": item.id})
+
+    # Verify author is a panel member
+    if author.name not in item.brief_panel_members:
+        raise HerdrTeamError("author_mismatch", "only brief panel members may submit dispositions", EXIT_REFUSED, {"id": item.id, "author": author.name, "panel": item.brief_panel_members})
+
+    disposition = args.disposition
+    note = _clean(args.note, W.MAX_FIELD_CHARS, "note") if args.note else None
+
+    # Record the disposition
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_BRIEF_PANEL, item.id, panel_member=author.name, disposition=disposition, note=note), before=items)
+    item = after[item.id]
+
+    # Post to board
+    seq = _post(layout, team, doc, author,
+                item.brief_panel_members + ([item.owner] if item.owner else []) + [item.requester] + _managers(doc),
+                "note",
+                "{}: BRIEF PANEL DISPOSITION from {}: {}{}".format(item.id, author.name, disposition, ": " + note if note else ""),
+                {"id": item.id, "op": "brief_panel_disposition", "panel_member": author.name, "disposition": disposition})
+
+    audit(layout, team_name, "work_brief_panel_disposition", author,
+          {"id": item.id, "panel_member": author.name, "disposition": disposition})
+
+    # Check if all panel members have provided dispositions
+    pending = [m for m in item.brief_panel_members if not item.brief_panel_dispositions.get(m)]
+    if not pending:
+        # All dispositions received - notify that item is now claimable
+        _post(layout, team, doc, author,
+              ["all"],
+              "note",
+              "{} brief panel complete: all dispositions received. Item is now claimable.".format(item.id),
+              {"id": item.id, "op": "brief_panel_complete"})
+
+    return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq,
+                       "panel_member": author.name, "disposition": disposition, "pending": pending},
+                "{} brief panel disposition: {} ({}). Pending: {}".format(item.id, author.name, disposition, ", ".join(pending) if pending else "none"))
+
+
 def _decide(args: argparse.Namespace, op: str) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
     items, item = _load_item(team, args.id)
@@ -1172,7 +1653,10 @@ def _decide(args: argparse.Namespace, op: str) -> int:
         # the record; the requester, the manager and the operator are unchanged.
         _require_reopen(layout, team_name, author, item, doc)
     elif op == W.OP_CLOSE and item.status == W.STATUS_IN_REVIEW:
-        _require_operator(layout, team_name, author, item, "close without the review")
+        # Closing in-review work skips the review the item names, so it is not a
+        # member act. The team's own manager or lead may do it, as the operator may:
+        # a queue that only the operator can unstick is a queue that never moves.
+        _require_lead(layout, team_name, author, item, doc, "close without the review")
     else:
         _require_manage(layout, team_name, author, item, doc, op)
     text = _clean(args.reason, W.MAX_FIELD_CHARS, "reason") or None
@@ -1258,8 +1742,12 @@ def _update(args: argparse.Namespace) -> int:
     if args.deps is not None:
         fields["deps"] = W.check_deps(items, item.id, W.clean_list((",".join(args.deps)).split(","), "dependencies"))
     if args.review_by is not None:
-        # Who reviews is a quality gate the requester's own work must pass: changing it is the operator's.
-        _require_operator(layout, team_name, author, item, "update --review-by")
+        # Who reviews is a quality gate the requester's own work must pass, so raising or
+        # dropping a reviewer is not the requester's to do: the request gate above already
+        # refused them. The team's own manager or lead may change it, because a reviewer who
+        # is saturated or gone is a row nobody can settle -- and that is a standing need, not
+        # an operator errand. The self-review guard below is untouched either way.
+        _require_lead(layout, team_name, author, item, doc, "update --review-by")
         fields["review_by"] = _validate_reviewers(doc, team_name, [r for r in args.review_by if r.strip()])
     if not fields:
         raise UsageError("nothing to change: give --title, a brief field, --deps or --review-by")
@@ -1310,6 +1798,129 @@ def _next(args: argparse.Namespace) -> int:
         return "\n".join("{:<6} {:<22} {:<10} {}  # {}".format(r["id"], r["attention"], r.get("name") or r["for"], " ".join(r["argv"]), r["why"]) for r in rows)
 
     return emit(args, {"team": team_name, "next": rows}, human)
+
+
+def _agent_status(api: Any, target: str) -> Tuple[Optional[str], int]:
+    """``(agent_status, state_change_seq)`` for a pane, or ``(None, 0)``.
+
+    Read-only: this is ``agent.get``, the same call the hook path and the
+    daemon's poll use. It is deliberately NOT ``agent.prompt`` -- the daemon is
+    the sole caller of that (daemon.py:1, enforced by
+    tests/test_schema_conformance.py::MethodDedupTests), because a bracketed
+    paste into a pane does not go through the notifier's queue, gate, ledger or
+    delivery accounting. Waking by polling is the agent-reachable equivalent.
+    """
+    try:
+        result = api.request("agent.get", {"target": target}, timeout=5.0)
+    except Exception:  # noqa: BLE001 - a status read must never fail the wake
+        return None, 0
+    agent = result.get("agent") if isinstance(result, dict) else None
+    if not isinstance(agent, dict):
+        return None, 0
+    try:
+        seq = int(agent.get("state_change_seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    return str(agent.get("agent_status") or "") or None, seq
+
+
+def _wake(args: argparse.Namespace) -> int:
+    """Ask the notifier to wake an idle/done seat, then report whether it moved.
+
+    W-86: there was no agent-reachable wake lever. ``resume`` execs into the
+    caller pane so it can never work from an agent pane; ``say`` needs the
+    verified team console; and ``nudge`` queues but opencode delivers it only
+    sometimes. The two properties this command exists to guarantee:
+
+    * it is agent-reachable -- no operator gate; and
+    * it reports whether the SEAT MOVED, not merely that a job was queued.
+      Queuing rc=0 while the seat stays idle is the false-green W-86 was filed
+      to kill, so a queued job alone is reported as ``woke: false``.
+
+    It reuses the one delivery path the invariant allows: the ``nudge`` job the
+    daemon already consumes (``enqueue_job`` -- the same call ``herdr-synapse
+    nudge`` makes), then polls ``agent.get`` for the transition. The CLI never
+    calls ``agent.prompt``; the daemon remains its sole caller.
+    """
+    from herdr_team.cmd_board import daemon_status, enqueue_job
+
+    layout, api, author, team_name, team, doc = _open_team(args, require_server=False)
+    member_name = args.member
+    if member_name == "me":
+        member_name = author.name
+
+    member = find_member(doc, member_name)
+    if member is None:
+        raise HerdrTeamError("member_not_found", "{} is not in the roster".format(member_name), EXIT_REFUSED)
+
+    # Only agent members can be woken.
+    if member.get("kind") in ("human", "system"):
+        raise HerdrTeamError("not_an_agent", "{} is not an agent member".format(member_name), EXIT_REFUSED)
+
+    pane_id = member.get("pane_id") or member.get("terminal_id")
+    if not pane_id:
+        raise HerdrTeamError("no_pane", "{} has no pane or terminal_id".format(member_name), EXIT_REFUSED)
+
+    # The nudge text is built by the notifier from the member's unread board
+    # range (nudge.py), so a caller cannot inject arbitrary pane text here --
+    # that is the whole point of routing through the daemon. --prompt is
+    # therefore only valid for the message the seat is told to run.
+    if args.prompt:
+        raise UsageError("--prompt is not supported: a wake goes through the notifier, "
+                         "which sends its own nudge text for the member's unread posts")
+
+    before_status, before_seq = _agent_status(api, str(pane_id))
+    if before_status in ("working", "blocked"):
+        return emit(args, {"team": team_name, "member": member_name,
+                           "status": before_status, "seq": before_seq, "woke": True,
+                           "already_awake": True},
+                    "wake: {} is already {} (seq {}); nothing to do".format(
+                        member_name, before_status, before_seq))
+
+    status = daemon_status(layout.session)
+    if not status["alive"]:
+        raise HerdrTeamError("daemon_down",
+                             "the team notifier is not running ({}); it is the only thing that may "
+                             "wake a seat -- run: herdr-synapse daemon start".format(status.get("reason")),
+                             EXIT_REFUSED, {"member": member_name})
+
+    job = enqueue_job(team, "nudge", str(member["name"]), author, force=bool(args.force))
+
+    if not args.wait:
+        return emit(args, {"team": team_name, "member": member_name, "job": job,
+                           "status": before_status, "seq": before_seq, "woke": False,
+                           "queued_only": True},
+                    "wake: nudge job {} queued for {} (status {}, no wait: NOT verified as awake)"
+                    .format(job, member_name, before_status))
+
+    # Poll agent.get for the transition. The nudge is delivered by the daemon's
+    # own tick, so this waits on the seat's state rather than on the queue.
+    deadline_ms = max(0, int(args.timeout))
+    step_ms = 200
+    waited = 0
+    after_status, after_seq = before_status, before_seq
+    while waited < deadline_ms:
+        time.sleep(step_ms / 1000.0)
+        waited += step_ms
+        after_status, after_seq = _agent_status(api, str(pane_id))
+        if after_status in ("working", "blocked") and (after_seq != before_seq or before_status != after_status):
+            woke = True
+            break
+        if after_seq != before_seq:
+            # Any real state change counts as movement even if it landed back
+            # on idle: the seat reacted, which is what the caller needs to know.
+            woke = True
+            break
+    else:
+        woke = False
+
+    return emit(args, {"team": team_name, "member": member_name, "job": job,
+                       "before": {"status": before_status, "seq": before_seq},
+                       "after": {"status": after_status, "seq": after_seq},
+                       "waited_ms": waited, "woke": woke, "verified": True},
+                "wake: {} {} -> {} (seq {} -> {}, waited {}ms) {}".format(
+                    member_name, before_status, after_status, before_seq, after_seq,
+                    waited, "WOKE" if woke else "NO TRANSITION -- the nudge did not land"))
 
 
 def _adopt_bead(args: argparse.Namespace) -> int:
@@ -1388,7 +1999,10 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("cancel", "cancel an item (requester, manager or operator)"),
         ("update", "change an item's title, brief, dependencies or reviewers"),
         ("brief", "propose or accept a brief revision: --propose to stage a new revision, --apply to accept a proposed revision"),
+        ("deliberate", "post a deliberation move during adversarial review: --move challenge|evidence|counter|concede|disposition --text \"...\" [--in-response-to N] [--disposition sustained|overruled|withdrawn]"),
+        ("brief-panel-disposition", "submit your disposition on a brief panel: --disposition approved|changes|concern [--note \"...\"]"),
         ("next", "what you should run next, one command per item (--all for everyone's)"),
+        ("wake", "ask the notifier to wake an idle/done seat and report whether it actually moved (agent-reachable, not operator-gated)"),
         ("backend", "show or set the work backend (json or beads:tier1..4, beads:tier4:parallel)"),
         ("verify", "verify beads vs JSON consistency (beads:tier4:parallel only)"),
         ("merge-slot", "status: show merge-slot availability; release: release merge-slot; acquire: acquire merge-slot (git team)"),
@@ -1397,6 +2011,9 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("gate", "add W-N: add an async gate; list [W-N]: open gates; check: evaluate gates; resolve <id>: clear a gate"),
         ("sync", "sync work items with beads: --push (herdr->beads), --pull (beads->herdr), --full (both), --resolve <W-ID>"),
         ("adopt-bead", "give existing beads their own work id and adopt them (use instead of `bd create --parent`)"),
+        ("join", "join an item as a participant (self-join for a member of the item's team; add another seat with --member)"),
+        ("leave", "release a participant from an item (yourself, or --member X as the settler)"),
+        ("contribute", "record your contribution to the current attempt: it never settles, and a later correction is a new contribution"),
     ]
     parsers: Dict[str, argparse.ArgumentParser] = {}
     for name, help_text in specs:
@@ -1413,6 +2030,7 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--var", dest="template_vars", action="append", metavar="KEY=VALUE",
                    help="a formula variable (repeatable; used with --template)")
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="who must approve before it counts as done (repeatable)")
+    p.add_argument("--brief-panel", action="store_true", help="seat an adversarial panel on the brief at creation using config.work.adversarial_panels.brief-panel; dispositions required before claimable")
     p.add_argument("--quick", action="store_true", help="a small item: no brief fields expected")
     _brief_arguments(p)
     p = parsers["list"]
@@ -1433,18 +2051,39 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--summary", required=True, help="three sentences: what was done, what was found, what remains")
     p.add_argument("--deliverable", action="append", metavar="PATH|URL", help="what was produced (repeatable)")
     p.add_argument("--evidence", action="append", metavar="TEXT|URL", help="what proves the acceptance criteria (repeatable)")
+    p.add_argument("--force", action="store_true", help="settle over a missing participant contribution (records who it overrode)")
+    p.add_argument("--overlap-ok", dest="overlap_ok", action="store_true", help="acknowledge overlapping declared paths between two contributions (recorded on both)")
     p = parsers["rule"]
     p.add_argument("--outcome", required=True, metavar="SLUG", help="the ruling's own name: ruled_recover_on_origin_main, blocked_tree_collapse, accepted")
     p.add_argument("--status", required=True, choices=W.RULING_STATUSES, help="where the item stands after the ruling")
     p.add_argument("--summary", required=True, help="what the ruling decides, and on what evidence")
     p.add_argument("--evidence", action="append", metavar="TEXT|URL", help="what the ruling rests on (repeatable)")
     p = parsers["review"]
-    verdict = p.add_mutually_exclusive_group(required=True)
+    verdict = p.add_mutually_exclusive_group(required=False)
     verdict.add_argument("--approve", action="store_true")
     verdict.add_argument("--changes", metavar="TEXT", help="what to fix before it can be approved")
+    verdict.add_argument("--start", action="store_true", help="start an adversarial review session (no verdict)")
     p.add_argument("--note", metavar="TEXT", help="a remark with an approval")
+    p.add_argument("--overrule", action="store_true", help="overrule open challenges blocking approval (requires operator or lead)")
     for name in ("reopen", "close", "cancel"):
         parsers[name].add_argument("reason", nargs="?", help="why (a reopen must carry one: the defect it names)" if name == "reopen" else "why (optional)")
+    p = parsers["join"]
+    p.add_argument("id", metavar="W-N")
+    p.add_argument("--member", metavar="MEMBER", help="add this member instead of yourself (requester, manager or operator)")
+    p.add_argument("--role", choices=W.PARTICIPANT_ROLES, default="contributor", help="contributor owes a contribution before a plain settle; adviser does not")
+    p.add_argument("--settler", metavar="MEMBER", help="name the single settler of the current attempt (requester, manager or operator)")
+    p = parsers["leave"]
+    p.add_argument("id", metavar="W-N")
+    p.add_argument("--member", metavar="MEMBER", help="release this member instead of yourself (the settler, or a manager)")
+    p.add_argument("--reason", help="why (recorded on the release)")
+    p = parsers["contribute"]
+    p.add_argument("id", metavar="W-N")
+    p.add_argument("--summary", required=True, help="what you did and what you found")
+    p.add_argument("--outcome", choices=("progress", "finding", "blocked"), default=None, help="optional kind of contribution")
+    p.add_argument("--deliverable", action="append", metavar="PATH|URL", help="what you produced (repeatable)")
+    p.add_argument("--evidence", action="append", metavar="TEXT|URL", help="what proves it (repeatable)")
+    p.add_argument("--path", action="append", metavar="PATH", help="a file you touched; overlapping paths between two contributions are refused until acknowledged (repeatable)")
+    p.add_argument("--member", metavar="MEMBER", help=argparse.SUPPRESS)
     p = parsers["update"]
     p.add_argument("--title")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="replace the dependencies")
@@ -1454,8 +2093,29 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("id", metavar="W-N", help="the work item")
     p.add_argument("--propose", action="store_true", help="stage a new proposed revision of the brief (member proposes changes)")
     p.add_argument("--apply", dest="apply_rev", action="store_true", help="accept a proposed revision as the current brief (manager accepts)")
+    p.add_argument("--overrule", action="store_true", help="overrule open challenges blocking brief apply (requires operator or lead)")
+    p.add_argument("--answers", metavar="TEXT", help="answers to open challenges (format: \"challenge_id:answer;challenge_id:answer\")")
+    p.add_argument("--note", metavar="TEXT", help="reason for overrule (required with --overrule)")
     _brief_arguments(p)
+    p = parsers["deliberate"]
+    p.add_argument("id", metavar="W-N", help="the work item")
+    p.add_argument("--move", required=True, choices=W.DELIBERATION_MOVES, help="the deliberation move type")
+    p.add_argument("--text", required=True, help="the move text")
+    p.add_argument("--in-response-to", type=int, metavar="N", help="challenge ID this move responds to (for evidence, counter, concede, disposition)")
+    p.add_argument("--disposition", choices=W.DISPOSITION_OUTCOMES, help="disposition outcome (for disposition moves)")
+    p = parsers["brief-panel-disposition"]
+    p.add_argument("id", metavar="W-N", help="the work item")
+    p.add_argument("--disposition", required=True, choices=["approved", "changes", "concern"], help="your disposition on the brief")
+    p.add_argument("--note", metavar="TEXT", help="optional remark with your disposition")
     parsers["next"].add_argument("--all", action="store_true", help="every actionable item, not only yours")
+    p = parsers["wake"]
+    p.add_argument("member", metavar="MEMBER|me", help="the member to wake (name or me)")
+    p.add_argument("--prompt", metavar="TEXT",
+                   help="not supported: a wake goes through the notifier, which sends its own nudge text")
+    p.add_argument("--force", action="store_true",
+                   help="skip done_hold and the per-target interval (never the gate)")
+    p.add_argument("--wait", action="store_true", help="wait for a state transition (idle/done -> working/blocked)")
+    p.add_argument("--timeout", type=int, metavar="MS", default=8000, help="timeout in ms for --wait (default: 8000)")
     p = parsers["backend"]
     p.add_argument("mode", nargs="?", help="backend mode to set: json, beads:tier1, beads:tier2, beads:tier3, beads:tier4, beads:tier4:parallel")
     p.add_argument("--global", dest="global_default", action="store_true", help="set the global default instead of this team's")
@@ -1510,7 +2170,17 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
 def _resolve_sync_conflict(args: argparse.Namespace, layout: Any, team: Any,
                            team_name: str, author: Any, doc: Dict[str, Any],
                            store: Any, work_id: str) -> int:
-    """Resolve one work item whose cache state disagrees with authoritative beads."""
+    """Resolve one work item whose cache state disagrees with authoritative beads.
+
+    W-82: The resolve path previously read the cache (W.load) to decide the op,
+    then re-read the bead via load_item_native for the attempt generation, and
+    finally validated the planned op against the *cache* state via _native_append.
+    When cache and bead disagreed on status, the op chosen for the bead's status
+    was refused by the cache's validation. This fix loads the authoritative native
+    item ONCE and uses it for both the decision and the validation (via the
+    `before` parameter to _native_append). A dry run now plans against the same
+    state the real run validates against.
+    """
     import json
     from herdr_team import work_store as WS
 
@@ -1536,52 +2206,86 @@ def _resolve_sync_conflict(args: argparse.Namespace, layout: Any, team: Any,
     bead = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
     bead_status = bead.get("status", "")
 
-    if bead_status == "closed" and item.status == W.STATUS_CANCELLED:
+    # W-82: Load the authoritative native item ONCE. This is the state the bead
+    # actually represents. We use it for BOTH the decision and the validation.
+    # The raw bead status (from `bd show`) does not carry the synapse_review
+    # dimension; only the native item does. So we must decide based on the
+    # native item's status, not the raw bead status.
+    native = None
+    try:
+        native = WS.BeadsWorkStore().load_item_native(team, wid)
+    except Exception:  # noqa: BLE001 - if native read fails, fall back to cache for decision only
+        native = None
+
+    # Build the authoritative `before` map for validation. If native read
+    # succeeded, use it; otherwise fall back to the cache item (which may be
+    # stale but is all we have).
+    before_map = {wid: native} if native is not None else {wid: item}
+
+    # The authoritative status for decision-making comes from the native item
+    # (which includes synapse_review dimension), not the raw bead status.
+    # If native read failed, we cannot safely decide -- refuse and report both.
+    if native is None:
+        return emit(args, {"team": team_name, "resolved": wid, "success": False,
+                           "bead_status": bead_status, "cache_status": item.status},
+                    "cannot read native item for {}; bead={} cache={} -- refusing to guess".format(wid, bead_status, item.status))
+
+    auth_status = native.status
+
+    if auth_status == W.STATUS_CANCELLED and bead_status == "closed":
         # beads has no distinct cancelled state: a closed bead is the cache's
         # cancelled item already, so there is nothing to apply.
         return emit(args, {"team": team_name, "resolved": wid, "success": True,
                            "already_aligned": True, "bead_id": bead_id,
-                           "bead_status": bead_status},
+                           "bead_status": bead_status, "auth_status": auth_status},
                     "{} is already aligned (beads closed = herdr cancelled)".format(wid))
-    if bead_status == "closed":
-        op = W.OP_RULE
-        params = {
-            "outcome": "accepted", "status": W.STATUS_DONE,
-            "summary": "manual sync resolution: authoritative bead {} is closed".format(bead_id),
-            "evidence": ["bd show {}".format(bead_id)],
-        }
-    elif bead_status == "in_progress":
+    if auth_status == W.STATUS_DONE and bead_status == "closed":
+        # Already aligned: native says done, bead is closed
+        return emit(args, {"team": team_name, "resolved": wid, "success": True,
+                           "already_aligned": True, "bead_id": bead_id,
+                           "bead_status": bead_status, "auth_status": auth_status},
+                    "{} is already aligned (beads closed = herdr done)".format(wid))
+    if auth_status == W.STATUS_IN_REVIEW:
+        # Bead shows in_progress but native says in_review. We cannot resolve
+        # this -- the item is in review and the resolve path must not invent
+        # transitions bd cannot express. Report the divergence.
+        return emit(args, {"team": team_name, "resolved": wid, "success": False,
+                           "bead_status": bead_status, "auth_status": auth_status},
+                    "{} is in_review (bead={}, native={}); resolve path cannot act on in_review items".format(wid, bead_status, auth_status))
+    if auth_status == W.STATUS_CHANGES and bead_status == "in_progress":
+        # Native says changes_requested, bead is in_progress. This is a genuine
+        # divergence the resolve path should not silently align. Report it.
+        return emit(args, {"team": team_name, "resolved": wid, "success": False,
+                           "bead_status": bead_status, "auth_status": auth_status},
+                    "{} is changes_requested (bead={}, native={}); genuine divergence -- not auto-resolved".format(wid, bead_status, auth_status))
+    if auth_status == W.STATUS_IN_PROGRESS and bead_status == "in_progress":
         # The authoritative attempt carries its own fencing generation. Using
         # the resolving agent's generation produced a claim the real owner
         # could never settle, so prefer the native reconstruction's attempt.
         gen = member_generation(doc, author)
         claim_at = ""
-        try:
-            native = WS.BeadsWorkStore().load_item_native(team, wid)
-            if native is not None and native.attempts:
-                gen = int(native.attempts[-1].gen) or gen
-                claim_at = str(native.attempts[-1].claimed_at or "")
-        except Exception:  # noqa: BLE001 - fall back to the caller's generation
-            pass
+        if native.attempts:
+            gen = int(native.attempts[-1].gen) or gen
+            claim_at = str(native.attempts[-1].claimed_at or "")
         params = {"gen": gen}
         if claim_at:
             params["at"] = claim_at
         op = W.OP_CLAIM
-    elif bead_status == "open":
+    elif auth_status in (W.STATUS_OPEN, W.STATUS_ASSIGNED) and bead_status == "open":
         op, params = W.OP_REOPEN, {"reason": "manual sync resolution: authoritative bead {} is open".format(bead_id)}
-    elif bead_status == "blocked":
+    elif auth_status == W.STATUS_BLOCKED and bead_status == "blocked":
         op, params = W.OP_BLOCK, {"reason": "manual sync resolution: authoritative bead {} is blocked".format(bead_id)}
     else:
         return emit(args, {"team": team_name, "resolved": wid, "success": False,
-                           "bead_status": bead_status},
-                    "no resolution rule for bead status {!r}".format(bead_status))
+                           "bead_status": bead_status, "auth_status": auth_status},
+                    "no resolution rule for bead status {!r} / native status {!r}".format(bead_status, auth_status))
 
     if getattr(args, "dry_run", False):
         return emit(args, {"team": team_name, "resolved": wid, "would_apply": op,
                            "bead_status": bead_status, "dry_run": True},
                     "DRY RUN: would resolve {} with {} (bead {})".format(wid, op, bead_status))
     try:
-        _before, after, event = _native_append(team, author, doc, _event(author, doc, op, wid, **params))
+        _before, after, event = _native_append(team, author, doc, _event(author, doc, op, wid, **params), before=before_map)
     except HerdrTeamError as exc:
         return emit(args, {"team": team_name, "resolved": wid, "success": False,
                            "code": exc.code, "message": exc.message},
@@ -2498,8 +3202,58 @@ def _brief_apply(args, layout, team_name, team, doc, author, item, work_id) -> i
 
     proposed_by = item.revisions[-1].get("proposed_by") if item.revisions else None
 
+    # Check for open challenges blocking the brief apply (W-55)
+    open_chals = W.open_challenges(item)
+    if open_chals and not getattr(args, "overrule", False):
+        # Parse --answers if provided
+        answers_text = getattr(args, "answers", None)
+        if answers_text:
+            answers_dict = {}
+            for pair in answers_text.split(";"):
+                if ":" in pair:
+                    cid_str, answer = pair.split(":", 1)
+                    try:
+                        answers_dict[int(cid_str.strip())] = answer.strip()
+                    except ValueError:
+                        pass
+            # W-55 D3 / design A1: an applied revision CLOSES what it answers,
+            # in the same act. Posting these as `evidence` moves left the
+            # challenge blocking (or, worse, let the challenged party clear its
+            # own challenge unilaterally), so `--answers` could never satisfy
+            # the gate it was meant to satisfy. Each answer is therefore
+            # recorded as a disposition ACCEPTED by the person applying the
+            # revision, which is the act the design names.
+            for cid, answer in answers_dict.items():
+                chal = next((c for c in open_chals if c["id"] == cid), None)
+                if chal:
+                    event = _event(author, doc, W.OP_DELIBERATE, work_id,
+                                   move="disposition",
+                                   text="Answer to challenge #{}: {}".format(cid, answer),
+                                   in_response_to=cid, disposition="accepted")
+                    _before, _after, _ev = _native_append(team, author, doc, event)
+        
+        # After answers, check if all challenges are resolved
+        items_after = W.load(team)
+        item_after = items_after.get(work_id)
+        remaining_open = W.open_challenges(item_after) if item_after else open_chals
+        if remaining_open:
+            raise HerdrTeamError("work_challenges_open",
+                "{} has {} open challenge(s) blocking brief apply. Use --overrule to override, or provide --answers to address them.".format(
+                    work_id, len(remaining_open)), EXIT_REFUSED, {"id": work_id, "open_challenges": remaining_open})
+    elif open_chals and getattr(args, "overrule", False):
+        # Overrule: requires operator or lead authority (manager can be lead)
+        if not (author.trusted_human or (getattr(author, "operator", False) and author.is_member and author.verified)):
+            lead_holders = role_holders(doc, "lead")
+            is_lead = any(str(h.get("name")) == author.name for h in lead_holders)
+            if not is_lead:
+                raise HerdrTeamError("author_mismatch", "--overrule requires operator or lead authority", EXIT_REFUSED, {"id": work_id, "author": author.name})
+        # Overrule: record it
+        overrule_note = "Overruled by {}: {}".format(author.name, getattr(args, "note", "no reason given") or "no reason given")
+        audit(layout, team_name, "work_brief_apply_overrule", author,
+              {"id": work_id, "overruled_by": author.name, "open_challenges": [c["id"] for c in open_chals]})
+
     # The current brief is replaced by the proposed one; manager accept does NOT
-    # erase the member's own text — the proposed brief itself is the member's
+    # erase the member's own text -- the proposed brief itself is the member's
     # proposed text, and it becomes the live brief in full.
     new_brief = dict(proposed)
 
@@ -2520,14 +3274,15 @@ def _brief_apply(args, layout, team_name, team, doc, author, item, work_id) -> i
     new_rev = int(after[work_id].rev)
     audit(layout, team_name, "work_brief_apply", author,
           {"id": work_id, "rev": new_rev,
-           "proposed_by": proposed_by, "accepted_by": author.name})
+           "proposed_by": proposed_by, "accepted_by": author.name,
+           "overruled": getattr(args, "overrule", False)})
     return emit(args, {"team": team_name, "id": work_id, "op": "apply", "rev": new_rev,
                        "brief": new_brief,
-           "proposed_by": proposed_by,
-           "accepted_by": author.name},
-                "brief revision {} applied for {} (accepted by {}, proposed by {})".format(
-                    new_rev, work_id, author.name, proposed_by))
-
+            "proposed_by": proposed_by,
+            "accepted_by": author.name,
+            "overruled": getattr(args, "overrule", False)},
+                "brief revision {} applied for {} (accepted by {}, proposed by {}{})".format(
+                    new_rev, work_id, author.name, proposed_by, " [OVERULED]" if getattr(args, "overrule", False) else ""))
 
 def _brief_show(args, team_name, item) -> int:
     lines = []
@@ -2615,12 +3370,129 @@ def _work_gate(args: argparse.Namespace) -> int:
 
 
 
+
+
+def _join(args: argparse.Namespace) -> int:
+    """W-56: join an item as a participant (self-join for own-team members)."""
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    target = _owner_name(doc, team_name, author, args.member) if getattr(args, "member", None) else author.name
+    self_join = target == author.name
+    role = getattr(args, "role", None) or "contributor"
+    if role not in W.PARTICIPANT_ROLES:
+        raise UsageError("--role is one of {}".format(", ".join(W.PARTICIPANT_ROLES)))
+    # W-56 A3: join has its own predicate. It must NOT borrow
+    # _require_verified_member (the claim gate) or _require_manage (the manage
+    # gate): reusing either would silently widen that gate to cover joining.
+    if self_join:
+        _require_verified_member(author, "join")
+        if not author.is_member:
+            raise HerdrTeamError("not_a_member", "you are {}".format(author.name), EXIT_REFUSED, {"author": author.name})
+    else:
+        # Adding somebody else is an assignment of labour, not a self-join:
+        # the same authority that may assign may add a participant.
+        _require_manage(layout, team_name, author, item, doc, "join")
+    settler = getattr(args, "settler", None)
+    if settler:
+        settler = _owner_name(doc, team_name, author, settler)
+        if not self_join and not (author.name == item.requester or _can_manage(author, item, doc)):
+            raise HerdrTeamError(
+                "author_mismatch",
+                "only the requester, the manager or the operator names the settler",
+                EXIT_REFUSED, {"id": item.id, "author": author.name})
+    fields: Dict[str, Any] = {"participant": target, "role": role,
+                              "participant_team": team_name}
+    if settler:
+        fields["settler_name"] = settler
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_JOIN, item.id, **fields), before=items)
+    item = after[item.id]
+    audit(layout, team_name, "work_join", author, {"id": item.id, "participant": target, "role": role, "settler": item.settler})
+    seq = _post(layout, team, doc, author,
+                [item.requester, item.owner, target] + _managers(doc), "note",
+                "{}: {} joined as {}{}".format(item.id, target, role,
+                                               "; settler is {}".format(item.settler) if item.settler else ""),
+                {"id": item.id, "op": "join", "participant": target})
+    return emit(args, {"team": team_name, "work": _row(item, after, doc), "participant": target,
+                       "role": role, "settler": item.settler, "board_seq": seq},
+                "{} joined {} as {}".format(target, item.id, role))
+
+
+def _leave(args: argparse.Namespace) -> int:
+    """W-56: release a participant. Self-leave, or the settler/manager releasing
+    somebody else (that is what `work release --member X` is)."""
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    target = _owner_name(doc, team_name, author, args.member) if getattr(args, "member", None) else author.name
+    if target != author.name:
+        # Releasing another seat is a settler/manager act, never a peer's.
+        authority = W.settlement_authority(item)
+        if author.name != authority:
+            _require_manage(layout, team_name, author, item, doc, "release")
+    else:
+        _require_verified_member(author, "leave")
+    reason = getattr(args, "reason", None)
+    _before, after, _ev = _native_append(team, author, doc,
+                                          _event(author, doc, W.OP_LEAVE, item.id,
+                                                 participant=target, reason=reason), before=items)
+    item = after[item.id]
+    audit(layout, team_name, "work_leave", author, {"id": item.id, "participant": target, "reason": reason})
+    seq = _post(layout, team, doc, author,
+                [item.requester, item.owner, target] + _managers(doc), "note",
+                "{}: {} released{}".format(item.id, target, " ({})".format(reason) if reason else ""),
+                {"id": item.id, "op": "leave", "participant": target})
+    return emit(args, {"team": team_name, "work": _row(item, after, doc), "participant": target,
+                       "board_seq": seq},
+                "{} released from {}".format(target, item.id))
+
+
+def _contribute(args: argparse.Namespace) -> int:
+    """W-56: record a contribution for the current attempt. Never settles."""
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    summary = _clean(args.summary, W.MAX_SUMMARY_CHARS, "summary")
+    if not summary:
+        raise UsageError("--summary is required: what you did, what you found")
+    deliverables = [_clean(d, 500, "deliverable") for d in W.clean_list(args.deliverable, "deliverables")]
+    evidence = [_clean(e, 500, "evidence") for e in W.clean_list(args.evidence, "evidence entries")]
+    paths = [_clean(p, 500, "path") for p in W.clean_list(args.path, "paths")]
+    target = _owner_name(doc, team_name, author, args.member) if getattr(args, "member", None) else author.name
+    if target != author.name and not _can_manage(author, item, doc):
+        raise HerdrTeamError("author_mismatch",
+                             "a contribution is recorded by its own participant",
+                             EXIT_REFUSED, {"id": item.id, "author": author.name})
+    _before, after, _ev = _native_append(team, author, doc,
+                                          _event(author, doc, W.OP_CONTRIBUTE, item.id,
+                                                 participant=target, summary=summary,
+                                                 deliverables=deliverables, evidence=evidence,
+                                                 paths=paths,
+                                                 outcome=getattr(args, "outcome", None)),
+                                          before=items)
+    item = after[item.id]
+    audit(layout, team_name, "work_contribute", author,
+          {"id": item.id, "participant": target, "paths": paths})
+    overlaps = W.contribution_path_overlaps(item)
+    seq = _post(layout, team, doc, author,
+                [item.requester, item.owner, W.settlement_authority(item)] + _managers(doc), "note",
+                "{}: contribution from {}: {}".format(item.id, target, summary),
+                {"id": item.id, "op": "contribute", "participant": target})
+    payload: Dict[str, Any] = {"team": team_name, "work": _row(item, after, doc),
+                               "participant": target, "board_seq": seq}
+    if overlaps:
+        payload["overlaps"] = overlaps
+    text = "{} contributed to {}".format(target, item.id)
+    if overlaps:
+        text += "; WARNING overlapping paths: " + "; ".join(
+            "{} and {} on {}".format(o["a"], o["b"], ", ".join(o["paths"])) for o in overlaps)
+    return emit(args, payload, text)
+
+
 _ACTIONS = {
     "add": _add, "list": _list, "ready": _list, "show": _show, "claim": _claim, "assign": _assign,
     "block": _block, "unblock": _unblock, "done": _done, "review": _review, "rule": _rule,
     "reopen": lambda a: _decide(a, W.OP_REOPEN), "close": lambda a: _decide(a, W.OP_CLOSE), "cancel": lambda a: _decide(a, W.OP_CANCEL),
-    "update": _update, "brief": _brief, "next": _next, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
+    "update": _update, "brief": _brief, "deliberate": _deliberate, "brief-panel-disposition": _brief_panel_disposition, "next": _next, "wake": _wake, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
     "epic": _epic, "swarm": _swarm, "gate": _work_gate, "adopt-bead": _adopt_bead,
+    "join": _join, "leave": _leave, "contribute": _contribute,
 }
 
 

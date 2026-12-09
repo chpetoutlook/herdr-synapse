@@ -914,3 +914,314 @@ class BackendAssignerCli(Rig):
         self.assertIsNone(payload["fallback_after"])
         doc = store.read_json(self.ts.team.team_json)
         self.assertNotIn("fallback_after", (doc.get("config") or {}).get("work") or {})
+
+
+class AdversarialReviewDeliberation(Rig):
+    """W-55: typed deliberation moves, challenge-aware review gate, --overrule, --answers."""
+
+    def _setup_adversarial_item(self):
+        """Create an item with adversarial review and return its ID."""
+        # Add more agent members for adversarial panel (need at least 2)
+        doc = store.read_json(self.ts.team.team_json)
+        # Add two more agent members
+        extra_members = [
+            {
+                "name": "alpha-security", "role": "security", "kind": "codex", "terminal_id": "term_sec",
+                "pane_id": "w2:p3", "workspace_id": "w2", "tab_id": "w2:t1", "label": "team:alpha/security",
+                "cwd": "/tmp/work", "managed": False, "session": None, "status": "active", "generation": 1,
+                "delivery": "nudge", "joined_at": "2026-09-04T10:00:00Z", "last_seen_at": None,
+                "briefed_at": None, "briefing_seq": None, "charter_seq_acked": None, "brief": None,
+            },
+            {
+                "name": "alpha-performance", "role": "performance", "kind": "claude", "terminal_id": "term_perf",
+                "pane_id": "w2:p4", "workspace_id": "w2", "tab_id": "w2:t1", "label": "team:alpha/performance",
+                "cwd": "/tmp/work", "managed": False, "session": None, "status": "active", "generation": 1,
+                "delivery": "nudge", "joined_at": "2026-09-04T10:00:00Z", "last_seen_at": None,
+                "briefed_at": None, "briefing_seq": None, "charter_seq_acked": None, "brief": None,
+            },
+        ]
+        doc["members"].extend(extra_members)
+        # Make reviewer a lead so they can act as chair
+        for m in doc["members"]:
+            if m["name"] == REVIEWER:
+                m["role"] = "lead"
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        # Add item with adversarial review (use "auto" to pick available agents)
+        payload = self.ok(self.human("work", "add", "Test adversarial", "--to", WORKER,
+                                      "--review-by", "adversarial:auto", "--quick"))
+        return payload["work"]["id"]
+
+    def test_deliberation_moves_are_recorded(self):
+        """challenge, evidence, counter, concede, disposition moves are appended to deliberations."""
+        item_id = self._setup_adversarial_item()
+        # Start adversarial review (reviewer does this)
+        self.ok(self.reviewer("work", "review", item_id))
+        # Panel member (reviewer) posts a challenge
+        payload = self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                                        "--text", "Missing error handling"))
+        self.assertEqual(payload["move"], "challenge")
+        # The payload includes move type
+        self.assertEqual(payload["move"], "challenge")
+        # Panel member posts evidence
+        payload = self.ok(self.reviewer("work", "deliberate", item_id, "--move", "evidence",
+                                        "--text", "See line 42", "--in-response-to", "1"))
+        self.assertEqual(payload["move"], "evidence")
+        self.assertEqual(payload["in_response_to"], 1)
+        # Panel member posts counter
+        payload = self.ok(self.reviewer("work", "deliberate", item_id, "--move", "counter",
+                                        "--text", "Error handling is in middleware", "--in-response-to", "1"))
+        self.assertEqual(payload["move"], "counter")
+        # Chair posts disposition: sustained
+        payload = self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                                        "--text", "Challenge stands", "--in-response-to", "1",
+                                        "--disposition", "sustained"))
+        self.assertEqual(payload["move"], "disposition")
+        self.assertEqual(payload["disposition"], "sustained")
+        # Verify all moves are in deliberations
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        deliberations = item.get("deliberations", [])
+        self.assertEqual(len(deliberations), 4)
+        moves = [d["move"] for d in deliberations]
+        self.assertEqual(moves, ["challenge", "evidence", "counter", "disposition"])
+
+    def test_sustained_disposition_keeps_challenge_blocking(self):
+        """A 'sustained' disposition means the challenge stands - it still blocks approval."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs tests"))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                              "--text", "Sustained", "--in-response-to", "1",
+                              "--disposition", "sustained"))
+        # Challenge should still block
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        challenges = item.get("challenges", [])
+        self.assertEqual(len(challenges), 1)
+        self.assertEqual(challenges[0]["status"], "sustained")
+        self.assertEqual(challenges[0]["disposition"], "sustained")
+        # has_open_blocking_challenges should return True
+        items = W.load(self.ts.team)
+        self.assertTrue(W.has_open_blocking_challenges(items[item_id]))
+        # Approval should be blocked
+        code, _, err = self.reviewer("work", "review", item_id, "--approve")
+        self.assertNotEqual(code, 0)
+        self.assertIn("challenge", str(err).lower())
+
+    def test_overruled_disposition_clears_challenge(self):
+        """An 'overruled' disposition clears the challenge - approval proceeds."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs docs"))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                              "--text", "Overruled - docs exist", "--in-response-to", "1",
+                              "--disposition", "overruled"))
+        # Challenge should be cleared
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        challenges = item.get("challenges", [])
+        self.assertEqual(challenges[0]["status"], "disposed")
+        self.assertEqual(challenges[0]["disposition"], "overruled")
+        # has_open_blocking_challenges should return False
+        items = W.load(self.ts.team)
+        self.assertFalse(W.has_open_blocking_challenges(items[item_id]))
+        # Approval should succeed (reviewer is lead so can overrule if needed, but here no open challenges)
+        payload = self.ok(self.reviewer("work", "review", item_id, "--approve"))
+        self.assertEqual(payload["work"]["status"], "done")
+
+    def test_withdrawn_disposition_clears_challenge(self):
+        """A 'withdrawn' disposition (concede) clears the challenge."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs refactor"))
+        # Concede the challenge
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "concede",
+                              "--text", "You're right, I'll fix it", "--in-response-to", "1"))
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        challenges = item.get("challenges", [])
+        self.assertEqual(challenges[0]["status"], "conceded")
+        self.assertEqual(challenges[0]["disposition"], "withdrawn")
+        items = W.load(self.ts.team)
+        self.assertFalse(W.has_open_blocking_challenges(items[item_id]))
+
+    def test_evidence_answer_does_not_clear_the_challenge(self):
+        """W-55 D3: an evidence move ANSWERS a challenge; it does not clear it.
+
+        The party a challenge was raised against must not be able to clear its
+        own challenge by asserting evidence. ``answered`` is a
+        pending-acceptance state that still blocks; a chair or the challenger
+        must dispose of it (design A1: an applied revision closes what it
+        answers, in the same act).
+        """
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs validation"))
+        # Answer with evidence
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "evidence",
+                              "--text", "Validation added in v2", "--in-response-to", "1"))
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        challenges = item.get("challenges", [])
+        self.assertEqual(challenges[0]["status"], "answered")
+        # No disposition was recorded: answering is not accepting.
+        self.assertIsNone(challenges[0]["disposition"])
+        items = W.load(self.ts.team)
+        self.assertTrue(W.has_open_blocking_challenges(items[item_id]),
+                        "an answered challenge still blocks until it is accepted")
+        # Approval is still refused.
+        code, _, err = self.reviewer("work", "review", item_id, "--approve")
+        self.assertNotEqual(code, 0)
+        self.assertIn("challenge", str(err).lower())
+        # A disposition by the chair then clears it, and approval proceeds.
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                              "--text", "Answer accepted", "--in-response-to", "1",
+                              "--disposition", "accepted"))
+        items = W.load(self.ts.team)
+        self.assertFalse(W.has_open_blocking_challenges(items[item_id]))
+        payload = self.ok(self.reviewer("work", "review", item_id, "--approve"))
+        self.assertEqual(payload["work"]["status"], "done")
+
+    def test_sustained_challenge_can_be_redispositioned(self):
+        """W-55 D1b: an upheld challenge must not be a permanent dead end.
+
+        The disposition arm matched only ``status == "open"``, so once a
+        challenge was ``sustained`` a second disposition matched nothing, did
+        nothing, and reported success. With sustained now blocking, that trap
+        would jam the row forever.
+        """
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs tests"))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                              "--text", "Sustained", "--in-response-to", "1",
+                              "--disposition", "sustained"))
+        items = W.load(self.ts.team)
+        self.assertTrue(W.has_open_blocking_challenges(items[item_id]))
+
+        # Re-disposition: the appeal succeeds and the challenge clears.
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                              "--text", "Overturned on appeal", "--in-response-to", "1",
+                              "--disposition", "overruled"))
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        self.assertEqual(item["challenges"][0]["status"], "disposed")
+        self.assertEqual(item["challenges"][0]["disposition"], "overruled")
+        items = W.load(self.ts.team)
+        self.assertFalse(W.has_open_blocking_challenges(items[item_id]),
+                         "the second disposition must actually take effect")
+
+    def test_a_disposition_must_name_a_real_outcome(self):
+        """A typo in --disposition must be refused, not silently do nothing."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs docs"))
+        code, _, err = self.reviewer("work", "deliberate", item_id, "--move", "disposition",
+                                     "--text", "typo", "--in-response-to", "1",
+                                     "--disposition", "sustaned")
+        self.assertNotEqual(code, 0)
+        self.assertIn("disposition", str(err).lower())
+
+    def test_overrule_requires_operator_or_lead(self):
+        """--overrule on review is refused for non-operator, non-lead reviewers."""
+        item_id = self._setup_adversarial_item()
+        # Make reviewer NOT a lead, just a regular member
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == REVIEWER:
+                m.pop("role", None)
+                m["manager"] = False
+        store.write_json(self.ts.team.team_json, doc)
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Blocker"))
+        # Reviewer tries to overrule - should fail
+        code, _, err = self.reviewer("work", "review", item_id, "--approve", "--overrule")
+        self.assertNotEqual(code, 0)
+        self.assertIn("operator or lead", str(err))
+
+    def test_lead_can_overrule(self):
+        """A lead can overrule open challenges."""
+        item_id = self._setup_adversarial_item()  # reviewer is lead
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Blocker"))
+        # Lead overrules - should succeed
+        payload = self.ok(self.reviewer("work", "review", item_id, "--approve", "--overrule"))
+        self.assertEqual(payload["work"]["status"], "done")
+        # overruled is in the board post meta; verify item is approved despite challenge
+        self.assertEqual(payload["work"]["status"], "done")
+
+    def test_brief_apply_answers_closes_challenges(self):
+        """work brief --apply --answers closes what it answers (design A1)."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs more detail"))
+        # Member proposes brief revision
+        self.ok(self.worker("work", "brief", item_id, "--propose",
+                            "--target", "Updated target", "--deliverable", "Updated deliverable"))
+        # Manager applies with --answers
+        payload = self.ok(self.reviewer("work", "brief", item_id, "--apply",
+                                        "--answers", "1:Added detail in section 3"))
+        self.assertEqual(payload["rev"], 2)
+        # A1: the applied revision disposed of the challenge it answered.
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        challenges = item.get("challenges", [])
+        self.assertEqual(challenges[0]["status"], "disposed")
+        self.assertEqual(challenges[0]["disposition"], "accepted",
+                         "an applied revision records an accepted disposition")
+        # ...and the gate is actually cleared by that act.
+        items = W.load(self.ts.team)
+        self.assertFalse(W.has_open_blocking_challenges(items[item_id]))
+
+    def test_brief_apply_without_answers_is_refused_while_a_challenge_is_open(self):
+        """The other half of A1: --apply may not simply walk past an open challenge.
+
+        ``test_brief_apply_answers_closes_challenges`` only exercises the
+        answered path, so ``remaining_open`` is always empty there and the
+        refusal at the end of ``_brief_apply`` never runs. Neutralising that
+        refusal left every apply test green: the gate existed but nothing
+        required it to fire. This is the case that requires it.
+        """
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Needs more detail"))
+        self.ok(self.worker("work", "brief", item_id, "--propose",
+                            "--target", "Updated target", "--deliverable", "Updated deliverable"))
+        # Apply with NO --answers and no --overrule: the challenge still stands.
+        code, _payload, err = self.reviewer("work", "brief", item_id, "--apply")
+        self.assertNotEqual(code, 0, "an unanswered open challenge must block --apply")
+        self.assertIn("work_challenges_open", str(err))
+        # Not cosmetic: the revision must not have landed.
+        item = self.ok(self.human("work", "show", item_id))["work"]
+        self.assertEqual(item.get("rev", 1), 1, "a refused apply must not bump the revision")
+        self.assertIn(item["challenges"][0]["status"], W.BLOCKING_CHALLENGE_STATUSES)
+
+    def test_brief_apply_overrule_requires_authority(self):
+        """work brief --apply --overrule requires operator or lead."""
+        item_id = self._setup_adversarial_item()
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Blocker"))
+        self.ok(self.worker("work", "brief", item_id, "--propose",
+                            "--target", "Updated", "--deliverable", "Updated"))
+        # Worker (not lead) tries to overrule - should fail
+        code, _, err = self.worker("work", "brief", item_id, "--apply", "--overrule")
+        self.assertNotEqual(code, 0)
+        self.assertIn("operator or lead", str(err))
+
+    def test_brief_apply_overrule_works_for_lead(self):
+        """A lead can overrule on brief apply."""
+        item_id = self._setup_adversarial_item()  # reviewer is lead
+        self.ok(self.reviewer("work", "review", item_id))
+        self.ok(self.reviewer("work", "deliberate", item_id, "--move", "challenge",
+                              "--text", "Blocker"))
+        self.ok(self.worker("work", "brief", item_id, "--propose",
+                            "--target", "Updated", "--deliverable", "Updated"))
+        # Lead applies with overrule
+        payload = self.ok(self.reviewer("work", "brief", item_id, "--apply", "--overrule", "--note", "Timeboxed"))
+        self.assertEqual(payload["rev"], 2)
+        self.assertTrue(payload.get("overruled", False))

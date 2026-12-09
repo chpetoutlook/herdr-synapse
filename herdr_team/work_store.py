@@ -62,8 +62,21 @@ def native_enabled(team) -> bool:
     return bool(_team_config(team).get("beads_native", False))
 
 
-class NativeWriteError(RuntimeError):
-    """A bead mutation succeeded but its lifecycle comment did not (CC-01)."""
+class NativeWriteError(HerdrTeamError):
+    """A bead mutation succeeded but its lifecycle comment did not (CC-01).
+
+    It subclasses HerdrTeamError so the CLI emits the one-JSON-object-on-stderr
+    contract (exit 1, stable ``code``) instead of a Python traceback. It used to
+    subclass RuntimeError, which ``cli.main`` does not catch: a clean, expected
+    refusal -- "cannot reassign cima-65i: held by synapse-runner3 (in_progress)"
+    -- escaped as a traceback with no machine-readable code, so no caller could
+    branch on the condition. ``cli.py`` already states the principle for OSError:
+    name the condition instead of dumping a traceback (2026-12-08, W-71).
+    """
+
+    def __init__(self, message: str, code: str = "native_write_failed",
+                 details: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(code, str(message), EXIT_REFUSED, details)
 
 
 def beads_tier(mode: str) -> int:
@@ -574,6 +587,49 @@ class BeadsWorkStore(WorkStore):
             items[item.id] = item
         return items or None
 
+    def _dep_wid_map(self, team, bead: Dict[str, Any]) -> Dict[str, str]:
+        """Resolve this bead's dependency BEAD ids to their work ids.
+
+        ``_bead_to_item`` keeps a dependency only when the map resolves it, so a
+        missing map is indistinguishable from "no dependencies". The detail read
+        therefore has to resolve them: passing ``{}`` made the per-item view
+        report ``deps=[]`` while the bulk view reported the real edges, so
+        ``_native_append``'s pre-check passed and ``W.append`` refused -- the
+        one-sided write window W-61 diagnosed, reproduced live on W-56
+        (2026-12-08: a claim was recorded on the bead and refused by the cache).
+        """
+        dep_ids: List[str] = []
+        for dep in (bead.get("dependencies") or []):
+            if not isinstance(dep, dict):
+                continue
+            if (dep.get("dependency_type") or dep.get("type")) not in _BEAD_DEP_TYPES:
+                continue
+            dep_id = str(dep.get("depends_on_id") or dep.get("id") or "")
+            if dep_id and dep_id != str(bead.get("id") or ""):
+                dep_ids.append(dep_id)
+        mapping: Dict[str, str] = {}
+        if not dep_ids:
+            return mapping
+        db = get_db_path(team)
+        for dep_id in dep_ids:
+            # One read per edge, the same cost profile this detail path already
+            # pays for `bd state` and `bd comments`. Dependencies are few.
+            rc, out, _err = _run_bd(["show", dep_id, "--json"], db_path=db)
+            if rc != 0 or not out:
+                continue
+            try:
+                row = json.loads(out)
+            except Exception:
+                continue
+            if isinstance(row, list):
+                row = row[0] if row else None
+            if not isinstance(row, dict):
+                continue
+            dep_wid = self._work_id_from_labels(row.get("labels", []))
+            if dep_wid:
+                mapping[dep_id] = dep_wid
+        return mapping
+
     def load_item_native(self, team, wid: str) -> Optional[W.Item]:
         """Reconstruct ONE work item from beads (the only native detail read)."""
         db = get_db_path(team)
@@ -588,7 +644,7 @@ class BeadsWorkStore(WorkStore):
         for bead in rows if isinstance(rows, list) else []:
             if not isinstance(bead, dict):
                 continue
-            item = bead_to_item(team, bead, {})
+            item = bead_to_item(team, bead, self._dep_wid_map(team, bead))
             if item is not None and item.id == wid:
                 return item
         return None
@@ -2245,11 +2301,40 @@ def _nf(event: Dict[str, Any], key: str) -> Optional[str]:
 
 
 def _nlist(value: Any) -> str:
+    """Join a list into one structured-comment token, losslessly.
+
+    W-67 (F6): the token is space-delimited at the top level, so an item that
+    contains whitespace, ``;`` or ``%`` cannot be written raw without the reader
+    losing part of it. Percent-escaping the three characters that would otherwise
+    be structural makes ``_split_items`` an exact inverse. A path's ``/`` is NOT
+    escaped: it is ordinary data, and the old reader wrongly treated it as a
+    separator (which is the defect this pair now closes).
+    """
     if not value:
         return "-"
     if isinstance(value, (list, tuple)):
-        return ";".join(str(v) for v in value) or "-"
-    return str(value)
+        return ";".join(_nescape(str(v)) for v in value) or "-"
+    return _nescape(str(value))
+
+
+#: Characters that carry structure in a space-delimited ``key=`` token.
+_NSTRUCTURAL = (("%", "%25"), (";", "%3B"), (" ", "%20"), ("\t", "%09"),
+                ("\n", "%0A"), ("\r", "%0D"))
+_NUNESCAPE = {code: char for char, code in _NSTRUCTURAL}
+
+
+def _nescape(text: str) -> str:
+    for char, code in _NSTRUCTURAL:
+        text = text.replace(char, code)
+    return text
+
+
+def _nunescape(text: str) -> str:
+    # Single left-to-right pass: decoding %25 to '%' first would let a later
+    # pass reinterpret the bytes of an item that legitimately contained "%3B".
+    return re.sub(r"%([0-9A-Fa-f]{2})",
+                  lambda m: _NUNESCAPE.get("%" + m.group(1).upper(), m.group(0)),
+                  text)
 
 
 def _native_bead_id(team, wid: str) -> str:
@@ -2284,7 +2369,9 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
         # W-60: also carry proposed_brief and rev so a native read can reconstruct
         # a staged proposal (work brief --propose) and show rev+1 with the
         # proposed field.
-        fields = sorted(k for k in ("title", "brief", "deps", "review_by") if event.get(k) is not None)
+        # W-58: also carry brief_panel_members so a native read can reconstruct
+        # the brief panel at creation.
+        fields = sorted(k for k in ("title", "brief", "deps", "review_by", "brief_panel_members") if event.get(k) is not None)
         parts = ["UPDATE: fields={} title={} by={} at={}".format(
             _nlist(fields) or "-", _nf(event, "title") or "-", by, at)]
         if event.get("proposed_brief") is not None:
@@ -2293,6 +2380,14 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
             parts.append("proposed_brief={}".format(json.dumps(event["proposed_brief"], separators=(",", ":"))))
         if event.get("rev") is not None:
             parts.append("rev={}".format(event["rev"]))
+        if event.get("brief_panel_members") is not None:
+            # brief_panel_members is a list; serialize compactly for the comment.
+            import json
+            parts.append("brief_panel_members={}".format(json.dumps(event["brief_panel_members"], separators=(",", ":"))))
+        if event.get("brief_panel_dispositions") is not None:
+            # brief_panel_dispositions is a dict; serialize compactly for the comment.
+            import json
+            parts.append("brief_panel_dispositions={}".format(json.dumps(event["brief_panel_dispositions"], separators=(",", ":"))))
         return " ".join(parts)
     if op == W.OP_SETTLE:
         # ATTEMPT #<n> must use the attempt number (event["n"]), not the member
@@ -2325,6 +2420,19 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
     if op == W.OP_UNBLOCK:
         return "UNBLOCKED: by={} at={} blocked_from={}".format(
             by, at, _nf(event, "blocked_from") or "-")
+    if op == W.OP_BRIEF_PANEL:
+        # Generate an UPDATE comment carrying the brief panel state so a native
+        # read can reconstruct it. This mirrors the OP_UPDATE comment format.
+        fields = ["brief_panel_members", "brief_panel_dispositions"]
+        parts = ["UPDATE: fields={} title={} by={} at={}".format(
+            _nlist(fields) or "-", _nf(event, "title") or "-", by, at)]
+        if event.get("brief_panel_members") is not None:
+            import json
+            parts.append("brief_panel_members={}".format(json.dumps(event["brief_panel_members"], separators=(",", ":"))))
+        if event.get("brief_panel_dispositions") is not None:
+            import json
+            parts.append("brief_panel_dispositions={}".format(json.dumps(event["brief_panel_dispositions"], separators=(",", ":"))))
+        return " ".join(parts)
     return None
 
 
@@ -2463,7 +2571,8 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             deps=list(event.get("deps") or []), review_by=list(event.get("review_by") or []),
             epic=event.get("epic"), run=event.get("run"),
             brief={k: str(v) for k, v in (event.get("brief") or {}).items()
-                   if k in W.BRIEF_FIELDS and v})
+                   if k in W.BRIEF_FIELDS and v},
+            brief_panel_members=list(event.get("brief_panel_members") or []))
         bead_id = BeadsWorkStore().add_mirror(team, item) or ""
         for reviewer in (event.get("review_by") or []):
             _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
@@ -2562,7 +2671,21 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             bead_status = "in_progress"
         rc, out, err = _run_bd(["update", bead_id, "--status", bead_status], db_path=db)
     elif op == W.OP_ASSIGN:
-        rc, out, err = _run_bd(["update", bead_id, "--assignee", str(event.get("owner") or "")], db_path=db)
+        # Parity with the legacy BeadsWorkStore._update_assignee: an assign
+        # resets the bead to the assigned state AND survives a claim still held
+        # by the previous owner. Writing only --assignee left a reassigned item's
+        # bead in_progress under the old holder, so work verify reported a status
+        # divergence on every reassignment -- and the write failed outright with
+        # "held by <name>" whenever the previous attempt was still live. A herdr
+        # `work assign` is an explicit, audited reassignment (cmd_work._assign
+        # posts an unassign note to the previous owner), so --force is the
+        # faithful mirror of that decision, not a bypass (2026-12-08, W-71).
+        assign_args = ["update", bead_id,
+                       "--status", _status_to_beads(W.STATUS_ASSIGNED),
+                       "--assignee", str(event.get("owner") or "")]
+        rc, out, err = _run_bd(assign_args, db_path=db)
+        if rc != 0 and "held by" in str(err or "").lower():
+            rc, out, err = _run_bd(assign_args + ["--force"], db_path=db)
     elif op == W.OP_UPDATE:
         # runner3 A13: native update was a no-op. Apply title via bd update,
         # brief via description, deps/reviewers via labels. Best-effort per field
@@ -2616,9 +2739,30 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
                 rc, out, err = _run_bd(["update", bead_id, "--description", desc], db_path=db)
                 if rc != 0:
                     _warn_native(team, "update description failed for {}: {}".format(wid, (err or out)[:200]))
-        for reviewer in (event.get("review_by") or []):
-            if reviewer:
-                _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
+        # Reviewer labels must track the event as a REPLACEMENT, because the cache
+        # replaces them (work.py: `item.review_by = _strs(event["review_by"])`).
+        # Writing only the additions left removed reviewers on the bead forever,
+        # and the next settle then decided from two different truths: the cache
+        # saw no reviewers and set `done`, while the bead still carried a
+        # `synapse-review-by:` label and was kept `in_progress`. That split is
+        # exactly W-74 (2026-12-08): cache done, bead in_progress, verify
+        # reporting status_mismatch. `work assign` triggers it by handing an item
+        # to its own reviewer -- `_reviewable` drops the reviewer and writes
+        # `review_by=[]`.
+        #
+        # Guarded on the KEY being present: an owner-only update omits review_by
+        # and must never be read as "no reviewers left".
+        if "review_by" in event:
+            wanted = {str(r) for r in (event.get("review_by") or []) if r}
+            current_labels = _native_bead_labels(team, bead_id)
+            have = {lab.split(":", 1)[1] for lab in current_labels
+                    if isinstance(lab, str) and lab.startswith("synapse-review-by:")}
+            for reviewer in sorted(have - wanted):
+                _run_bd(["label", "remove", bead_id,
+                         "synapse-review-by:{}".format(reviewer)], db_path=db)
+            for reviewer in sorted(wanted - have):
+                _run_bd(["label", "add", bead_id,
+                         "synapse-review-by:{}".format(reviewer)], db_path=db)
         # A deps update must reach bd's dependency graph, not just the cache and
         # an UPDATE comment. _sync_bead_deps is idempotent and raises on any
         # failed dep add/remove, so a silently unwired graph is impossible.
@@ -2626,7 +2770,14 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             _sync_bead_deps(team, bead_id, event.get("deps") or [])
         rc, out, err = 0, "", ""  # update success defined by individual field ops above
     if rc != 0:
-        raise NativeWriteError("bead mutation failed for {} ({}): {}".format(wid, op, (err or out)[:200]))
+        detail = (err or out)[:200]
+        # A claim held by another actor is its own condition: the caller can
+        # branch on it (coordinate, or pass --force for an abandoned claim)
+        # without parsing prose. Everything else stays the generic write fault.
+        code = "claim_held_by_other" if "held by" in detail.lower() else "native_write_failed"
+        raise NativeWriteError(
+            "bead mutation failed for {} ({}): {}".format(wid, op, detail),
+            code=code, details={"id": wid, "op": op})
 
     # 2. CC-04: native review state dimension (atomic, with event bead).
     # On approval the item is settled: close the bead and clear review state to
@@ -2661,6 +2812,49 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
                                 "--reason", "work done {}".format(wid)], db_path=db)
         if rc != 0:
             raise NativeWriteError("settle state failed for {}: {}".format(wid, (err or out)[:200]))
+    elif op == W.OP_BRIEF_PANEL:
+        # Brief panel disposition: update the item's dispositions and write an
+        # UPDATE comment carrying the full dispositions dict so a native read
+        # can reconstruct the panel state.
+        # The event from cmd_work.py uses 'panel_member' (str) and 'disposition' (str).
+        # We convert to the internal format: brief_panel_members (list) and
+        # brief_panel_dispositions (dict).
+        panel_member = event.get("panel_member")
+        disposition = event.get("disposition")
+        current: Optional[W.Item] = None
+        try:
+            current = W.load(team).get(wid)
+        except Exception:  # noqa: BLE001 - the cache is a hint, not a gate
+            current = None
+        if current is None:
+            # Cache miss: the bead is the only other complete view of the
+            # dispositions. Read the bead's comments to reconstruct panel state.
+            comments = []
+            rc_comments, out_comments, _err_comments = _run_bd(["comments", bead_id, "--json"], db_path=db)
+            if rc_comments == 0 and out_comments:
+                try:
+                    comments = json.loads(out_comments)
+                except Exception:
+                    comments = []
+            parsed = parse_native_comments(comments)
+            panel_members = parsed.get("brief_panel_members") or []
+            panel_dispositions = parsed.get("brief_panel_dispositions") or {}
+            current = W.Item(id=wid, title="", requester="", created_at="",
+                             brief={}, brief_panel_members=panel_members,
+                             brief_panel_dispositions=panel_dispositions)
+        # Merge existing dispositions with the new one from the event.
+        existing_disp = dict(getattr(current, "brief_panel_dispositions", None) or {})
+        existing_members = list(getattr(current, "brief_panel_members", None) or [])
+        merged_disp = {**existing_disp}
+        if panel_member and disposition:
+            merged_disp[panel_member] = disposition
+        # Ensure the panel member is in the members list
+        if panel_member and panel_member not in existing_members:
+            existing_members.append(panel_member)
+        event["brief_panel_dispositions"] = merged_disp
+        event["brief_panel_members"] = existing_members
+        # No bead mutation for disposition; the UPDATE comment carries the state.
+        rc, out, err = 0, "", ""
     elif op in (W.OP_CLOSE, W.OP_CANCEL):
         # Terminal: never leave a stale `awaiting` state behind.
         s_rc, s_out, s_err = _run_bd(
@@ -2724,7 +2918,21 @@ def _split_list_value(text: str, key: str) -> Optional[str]:
 def _split_items(value: Optional[str]) -> List[str]:
     if not value:
         return []
-    return [part.strip() for part in re.split(r"[;/]", value) if part.strip()]
+    # W-67 (F6): the writer (_nlist) joins with ";", so we split ONLY on ";".
+    # Path slashes are data, not separators. Then unescape each element.
+    return [_nunescape(part.strip()) for part in value.split(";") if part.strip()]
+
+
+def _split_ruling_evidence(value: Optional[str]) -> List[str]:
+    """Split RULING evidence on ' / ' (spaced slash) only.
+
+    The colon-continuation evidence line uses ' / ' as a human-readable separator.
+    This is a different grammar from the structured-comment token and must not
+    treat bare path slashes as separators.
+    """
+    if not value:
+        return []
+    return [part.strip() for part in value.split(" / ") if part.strip()]
 
 
 #: Comment prefixes that record a real movement of the work item. Only these
@@ -2779,6 +2987,22 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                         out["rev"] = int(rv)
                     except Exception:
                         out["rev"] = 0
+                # W-58: parse brief_panel_members and brief_panel_dispositions from
+                # UPDATE comments so a native read reconstructs the panel state.
+                bpm_match = re.search(r"(?:^|[\s;])brief_panel_members=(\[.*?\])(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", line)
+                if bpm_match:
+                    import json
+                    try:
+                        out["brief_panel_members"] = json.loads(bpm_match.group(1))
+                    except Exception:
+                        out["brief_panel_members"] = None
+                bpd_match = re.search(r"(?:^|[\s;])brief_panel_dispositions=(\{.*?\})(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", line)
+                if bpd_match:
+                    import json
+                    try:
+                        out["brief_panel_dispositions"] = json.loads(bpd_match.group(1))
+                    except Exception:
+                        out["brief_panel_dispositions"] = None
             elif line.startswith("CLAIM:"):
                 gen = int(_split_value(line, "gen") or 0)
                 # ATTEMPT #N is keyed by the attempt number (n), not the member
@@ -2859,7 +3083,7 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                     "outcome": _split_value(line, "outcome"), "status": _split_value(line, "status"),
                     "summary": _split_tail(text, "summary") or _colon_value(text, "summary"),
                     "by": by, "at": at,
-                    "evidence": _split_items(_split_list_value(text, "evidence") or _colon_value(text, "evidence")),
+                    "evidence": _split_ruling_evidence(_split_list_value(text, "evidence") or _colon_value(text, "evidence")),
                 })
                 state = _split_value(line, "status")
                 if state in W.RULING_STATUSES:
@@ -3071,6 +3295,12 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
         base.proposed_brief = parsed["proposed_brief"]
     if parsed.get("rev") is not None:
         base.rev = parsed["rev"]
+    # W-58: apply brief_panel_members and brief_panel_dispositions from parsed
+    # UPDATE comments so a native read reconstructs the panel state.
+    if parsed.get("brief_panel_members"):
+        base.brief_panel_members = parsed["brief_panel_members"]
+    if parsed.get("brief_panel_dispositions"):
+        base.brief_panel_dispositions = parsed["brief_panel_dispositions"]
     attempts = []
     for row in parsed["attempts"]:
         attempts.append(W.Attempt(
@@ -3093,6 +3323,17 @@ def _replay_events(item) -> List[Dict[str, Any]]:
     on what a bead means. Order is the item's real history: create, attempts,
     rulings, reviews, blocks, the authoritative owner, and a terminal ruling for
     a bead that carries no structured attempt.
+
+    The stream is emitted in CHRONOLOGICAL order, which matters more than it
+    looks: ``W.append``/``W.load`` replay a log in file order, so the stream's
+    order IS the resulting status. Emitting by kind (all attempts, then all
+    reviews) replays an older review after a newer claim, and the older verdict
+    wins -- a row that was sent back and then re-claimed read as
+    ``changes_requested`` while under active work (W-55, 2026-12-08: bead
+    ``in_progress``, cache ``changes_requested``, verify reporting a
+    high-severity divergence). The bead was right; the rebuild corrupted it.
+    ``parse_native_comments`` already sorts comments by ``created_at`` for the
+    same reason -- this keeps the derived stream faithful to that order.
     """
     out: List[Dict[str, Any]] = []
     out.append({"op": W.OP_CREATE, "id": item.id, "title": item.title,
@@ -3100,44 +3341,57 @@ def _replay_events(item) -> List[Dict[str, Any]]:
                 "review_by": list(item.review_by), "epic": item.epic,
                 "run": item.run, "bead_id": item.bead_id,
                 "at": item.created_at or ""})
+    # Everything below is HISTORY and is sorted by its own timestamp before it
+    # is emitted. Grouping by kind was the defect: replay is file-order, so an
+    # 11:43 REVIEW CHANGES emitted after a 15:38 CLAIM made the row read
+    # changes_requested while it was in progress.
+    history: List[Dict[str, Any]] = []
     for attempt in item.attempts:
-        out.append({"op": W.OP_CLAIM, "id": item.id, "by": attempt.owner,
-                    "gen": attempt.gen, "at": attempt.claimed_at})
+        history.append({"op": W.OP_CLAIM, "id": item.id, "by": attempt.owner,
+                        "gen": attempt.gen, "at": attempt.claimed_at})
         if attempt.outcome or attempt.settled_at:
-            out.append({"op": W.OP_SETTLE, "id": item.id, "by": attempt.owner,
-                        "gen": attempt.gen, "outcome": attempt.outcome,
-                        "summary": attempt.summary, "deliverables": attempt.deliverables,
-                        "evidence": attempt.evidence, "submissions": attempt.submissions,
-                        "at": attempt.settled_at or ""})
+            history.append({"op": W.OP_SETTLE, "id": item.id, "by": attempt.owner,
+                            "gen": attempt.gen, "outcome": attempt.outcome,
+                            "summary": attempt.summary, "deliverables": attempt.deliverables,
+                            "evidence": attempt.evidence, "submissions": attempt.submissions,
+                            "at": attempt.settled_at or ""})
     for ruling in item.rulings:
-        out.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),
-                    "status": ruling.get("status"), "summary": ruling.get("summary"),
-                    "evidence": ruling.get("evidence") or [], "by": ruling.get("by"),
-                    "at": ruling.get("at")})
+        history.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),
+                        "status": ruling.get("status"), "summary": ruling.get("summary"),
+                        "evidence": ruling.get("evidence") or [], "by": ruling.get("by"),
+                        "at": ruling.get("at")})
     # Reviews are part of the item's real history. Omitting them made a
     # later REVIEW CHANGES invisible to the rebuilt cache, which replayed an
     # older RULING(status=done) and reported the item as done.
     for review in item.reviews:
-        out.append({"op": W.OP_REVIEW, "id": item.id,
-                    "verdict": "approved" if review.get("op") == "approved" else "changes",
-                    "note": review.get("note"), "by": review.get("by"),
-                    "at": review.get("at")})
+        history.append({"op": W.OP_REVIEW, "id": item.id,
+                        "verdict": "approved" if review.get("op") == "approved" else "changes",
+                        "note": review.get("note"), "by": review.get("by"),
+                        "at": review.get("at")})
     # Replay BLOCK/UNBLOCK history so the rebuilt cache reflects the
     # bead's real standing (W-350: blocked at 22:46 after a partial settle).
     for h in getattr(item, "history", []):
         if h.get("op") == "blocked":
-            out.append({"op": W.OP_BLOCK, "id": item.id,
-                        "reason": h.get("reason"), "at": h.get("at"),
-                        "blocked_from": h.get("blocked_from"),
-                        "by": h.get("by")})
+            history.append({"op": W.OP_BLOCK, "id": item.id,
+                            "reason": h.get("reason"), "at": h.get("at"),
+                            "blocked_from": h.get("blocked_from"),
+                            "by": h.get("by")})
         elif h.get("op") == "unblocked":
-            out.append({"op": W.OP_UNBLOCK, "id": item.id,
-                        "at": h.get("at"), "by": h.get("by")})
+            history.append({"op": W.OP_UNBLOCK, "id": item.id,
+                            "at": h.get("at"), "by": h.get("by")})
+    # Stable sort: equal timestamps keep the emission order above, so a claim
+    # and its own settle at the same instant still replay in that order. An
+    # event with no timestamp sorts first, which is what an un-dated claim
+    # should do (it cannot be newer than a dated review).
+    history.sort(key=lambda e: str(e.get("at") or ""))
+    out.extend(history)
     # The bead's assignee is authoritative for ownership, but replaying the
     # attempt comments can leave the last claimant as the owner after the
     # bead was reassigned (W-359/W-354: last attempt Git-Executor, assignee
     # git-helper2/git-helper1). Close with an owner-only update so the
     # rebuilt cache cannot report an assignee the bead does not have.
+    # These two are CURRENT TRUTH, not history, so they stay last regardless
+    # of clock skew between the bead and its comments.
     if item.owner:
         out.append({"op": W.OP_UPDATE, "id": item.id, "owner": item.owner,
                     "bead_id": item.bead_id, "by": "beads-rebuild",
@@ -3388,62 +3642,13 @@ def rebuild_cache(team) -> Dict[str, Any]:
     import herdr_team.store as _st
     path = W.work_jsonl(team)
     events: List[Dict[str, Any]] = []
+    # One replay builder for the whole-file rebuild and for single-item adoption
+    # (adopt_item_events). This was duplicated inline here, which is how the
+    # rebuild kept emitting a kind-grouped, non-chronological stream long after
+    # the shared helper had been introduced -- and why a re-claimed row could
+    # rebuild as changes_requested (W-55, 2026-12-08).
     for item in items.values():
-        events.append({"op": W.OP_CREATE, "id": item.id, "title": item.title,
-                       "owner": item.owner, "deps": list(item.deps),
-                       "review_by": list(item.review_by), "epic": item.epic,
-                       "run": item.run, "bead_id": item.bead_id,
-                       "at": item.created_at or ""})
-        for attempt in item.attempts:
-            events.append({"op": W.OP_CLAIM, "id": item.id, "by": attempt.owner,
-                           "gen": attempt.gen, "at": attempt.claimed_at})
-            if attempt.outcome or attempt.settled_at:
-                events.append({"op": W.OP_SETTLE, "id": item.id, "by": attempt.owner,
-                               "gen": attempt.gen, "outcome": attempt.outcome,
-                               "summary": attempt.summary, "deliverables": attempt.deliverables,
-                               "evidence": attempt.evidence, "submissions": attempt.submissions,
-                               "at": attempt.settled_at or ""})
-        for ruling in item.rulings:
-            events.append({"op": W.OP_RULE, "id": item.id, "outcome": ruling.get("outcome"),
-                           "status": ruling.get("status"), "summary": ruling.get("summary"),
-                           "evidence": ruling.get("evidence") or [], "by": ruling.get("by"),
-                           "at": ruling.get("at")})
-        # Reviews are part of the item's real history. Omitting them made a
-        # later REVIEW CHANGES invisible to the rebuilt cache, which replayed an
-        # older RULING(status=done) and reported the item as done.
-        for review in item.reviews:
-            events.append({"op": W.OP_REVIEW, "id": item.id,
-                           "verdict": "approved" if review.get("op") == "approved" else "changes",
-                           "note": review.get("note"), "by": review.get("by"),
-                           "at": review.get("at")})
-        # Replay BLOCK/UNBLOCK history so the rebuilt cache reflects the
-        # bead's real standing (W-350: blocked at 22:46 after a partial settle).
-        for h in getattr(item, "history", []):
-            if h.get("op") == "blocked":
-                events.append({"op": W.OP_BLOCK, "id": item.id,
-                               "reason": h.get("reason"), "at": h.get("at"),
-                               "by": h.get("by")})
-            elif h.get("op") == "unblocked":
-                events.append({"op": W.OP_UNBLOCK, "id": item.id,
-                               "at": h.get("at"), "by": h.get("by")})
-        # The bead's assignee is authoritative for ownership, but replaying the
-        # attempt comments can leave the last claimant as the owner after the
-        # bead was reassigned (W-359/W-354: last attempt Git-Executor, assignee
-        # git-helper2/git-helper1). Close with an owner-only update so the
-        # rebuilt cache cannot report an assignee the bead does not have.
-        if item.owner:
-            events.append({"op": W.OP_UPDATE, "id": item.id, "owner": item.owner,
-                           "bead_id": item.bead_id, "by": "beads-rebuild",
-                           "at": item.updated_at or ""})
-        # A bead can be terminal without a structured attempt/ruling (legacy
-        # items). Replay of create+claim would leave it assigned/open, so emit
-        # an explicit ruling to make the rebuilt cache reproduce bead truth.
-        if item.status in W.RULING_STATUSES:
-            events.append({"op": W.OP_RULE, "id": item.id, "outcome": "accepted",
-                           "status": item.status,
-                           "summary": "cache rebuilt from authoritative bead status",
-                           "evidence": ["bead:" + str(item.bead_id or "")],
-                           "by": "beads-rebuild", "at": item.updated_at or ""})
+        events.extend(_replay_events(item))
     with _st.team_lock(team):
         path.parent.mkdir(parents=True, exist_ok=True)
         # Read the concurrent tail and swap the rebuilt stream in atomically.

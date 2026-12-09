@@ -62,11 +62,13 @@ def _open(args: argparse.Namespace) -> Tuple[Any, Any, Any, Optional[str]]:
 
 
 def _require_operator(layout: Any, author: Any, action: str, team: Optional[str]) -> None:
-    """Watch is the operator's, and a delegate's for its own team.
+    """Watch is the operator's, a delegate's for its own team, and a team lead's.
 
     A delegate holds the operator's authority for its team, so it may watch
     that team's members: watching is how the lead sees what its seats are
-    doing, and a lead that cannot watch still needs the operator.
+    doing, and a lead that cannot watch still needs the operator. The same
+    reasoning gives the team's own manager or lead the verb (operator
+    instruction, 2026-12-08): the flagged seat is still only this team's.
     """
     from herdr_team import identity as _identity
 
@@ -74,12 +76,31 @@ def _require_operator(layout: Any, author: Any, action: str, team: Optional[str]
         return
     if _identity.is_operator_delegate(author, getattr(author, "team", None)):
         return
+    if team and _is_lead_of(layout, team, author):
+        return
     audit(layout, author.team or team, "author_mismatch", author, {"action": action})
     if author.is_human:
         message = authority_refusal(action, author)
     else:
         message = "{} is for the operator in person; {} is an agent, so ask the operator on the board".format(action, author.name)
     raise HerdrTeamError("author_mismatch", message, EXIT_REFUSED, {"action": action, "author": author.name, "via": author.via})
+
+
+def _is_lead_of(layout: Any, team: str, author: Any) -> bool:
+    """Does ``team`` staff ``author`` as its manager (the flag) or its lead (``role: lead``)?"""
+    if not (getattr(author, "is_member", False) and getattr(author, "verified", False)):
+        return False
+    if author.name in _managers_of(layout, team):
+        return True
+    doc = store.read_json(layout.team(team).team_json, default=None)
+    members = (doc.get("members") if isinstance(doc, dict) else None) or []
+    for member in members:
+        if not isinstance(member, dict) or str(member.get("name")) != author.name:
+            continue
+        if member.get("status") == "left":
+            return False
+        return str(member.get("role") or "").strip().lower() == "lead"
+    return False
 
 
 def _managers_of(layout: Any, team: str) -> List[str]:

@@ -80,6 +80,37 @@ BRIEF_FIELDS = ("target", "deliverable", "constraints", "ownership", "acceptance
 ACCEPTANCE_POLICIES = ("off", "warn", "require")
 DEFAULT_ACCEPTANCE_POLICY = "warn"
 
+# Deliberation move types for adversarial review (W-55)
+DELIBERATION_MOVES = ("challenge", "evidence", "counter", "concede", "disposition")
+# A challenge is "blocking" while its status is in BLOCKING_CHALLENGE_STATUSES
+# (below): "open", "sustained", or "answered".
+# A disposition resolves a challenge: "sustained" (challenge stands -- still
+# blocking), "overruled" (challenge rejected -- cleared), "withdrawn"
+# (challenger concedes -- cleared), "accepted" (an applied brief revision
+# accepted what it answers -- cleared).
+# An evidence move in response to a challenge ANSWERS it: the challenge becomes
+# "answered", which is a PENDING-ACCEPTANCE state and still blocks. Evidence is
+# a reply, not an acceptance; only a disposition by the chair or the challenger
+# clears it (design A1).
+DISPOSITION_OUTCOMES = ("sustained", "overruled", "withdrawn", "accepted")
+
+#: W-56 participant roles. A contributor does work on the item; an adviser may
+#: join the dialogue but is never expected to contribute before a settle.
+PARTICIPANT_ROLES = ("contributor", "adviser")
+
+#: W-55 D1. Challenge statuses that still block approval. ``sustained`` is here
+#: because a sustained challenge was UPHELD by the chair and therefore stands;
+#: treating it as cleared inverted the review gate.
+#:
+#: W-55 D3: ``answered`` is here too. An evidence move answers a challenge; it
+#: does not accept it. If ``answered`` did not block, the party a challenge was
+#: raised against could clear its own challenge by asserting evidence, with no
+#: chair or challenger anywhere in the decision. Design A1 closes a challenge
+#: only when an applied revision disposes of it in the same act -- so
+#: ``answered`` is a pending-acceptance state that still blocks, and only
+#: ``disposed`` (overruled/withdrawn/accepted) or ``conceded`` clears it.
+BLOCKING_CHALLENGE_STATUSES = ("open", "sustained", "answered")
+
 MAX_TITLE_CHARS = 200
 MAX_FIELD_CHARS = 1000
 MAX_SUMMARY_CHARS = 800
@@ -102,7 +133,20 @@ OP_UPDATE = "update"
 #: It is a decision, not a settlement: the operator may rule on work nobody
 #: has started, and the ruling is the outcome.
 OP_RULE = "rule"
-OPS = (OP_CREATE, OP_ASSIGN, OP_CLAIM, OP_BLOCK, OP_UNBLOCK, OP_SETTLE, OP_REVIEW, OP_REOPEN, OP_CLOSE, OP_CANCEL, OP_UPDATE, OP_RULE)
+#: A deliberation move during adversarial review: challenge, evidence, counter, concede, disposition
+OP_DELIBERATE = "deliberate"
+#: A disposition on a brief panel (adversarial:brief-panel). Panel members submit
+#: their disposition on the brief at creation time. Dispositions required before claimable.
+OP_BRIEF_PANEL = "brief_panel"
+#: W-56: several agents on one item. ``join``/``leave`` move one participant in
+#: and out; ``contribute`` records one participant's work on the current
+#: attempt. None of the three settles: only OP_SETTLE does, and only for the
+#: settled attempt's settler. ``release`` is a join/leave variant with an
+#: explicit member (the settler removes an unresponsive participant).
+OP_JOIN = "join"
+OP_LEAVE = "leave"
+OP_CONTRIBUTE = "contribute"
+OPS = (OP_CREATE, OP_ASSIGN, OP_CLAIM, OP_BLOCK, OP_UNBLOCK, OP_SETTLE, OP_REVIEW, OP_REOPEN, OP_CLOSE, OP_CANCEL, OP_UPDATE, OP_RULE, OP_DELIBERATE, OP_BRIEF_PANEL, OP_JOIN, OP_LEAVE, OP_CONTRIBUTE)
 
 
 def work_jsonl(team: TeamPaths) -> Any:
@@ -142,6 +186,9 @@ class Attempt:
     evidence: List[str] = field(default_factory=list)
     submissions: int = 0
     closed: bool = False  # reopened, reassigned or cancelled: nothing more settles here
+    #: W-56: participants whose contribution this settlement went without
+    #: (a forced settle). Empty means nothing was overridden.
+    overridden: List[str] = field(default_factory=list)
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -149,6 +196,7 @@ class Attempt:
             "settled_at": self.settled_at, "outcome": self.outcome, "summary": self.summary,
             "deliverables": list(self.deliverables), "evidence": list(self.evidence),
             "submissions": self.submissions, "closed": self.closed,
+            "overridden": list(self.overridden),
         }
 
 
@@ -171,6 +219,13 @@ class Item:
     owner: Optional[str] = None
     deps: List[str] = field(default_factory=list)
     review_by: List[str] = field(default_factory=list)
+    #: Brief panel members for adversarial:brief-panel review spec.
+    #: List of agent names seated on the brief panel at creation.
+    brief_panel_members: List[str] = field(default_factory=list)
+    #: Brief panel dispositions for adversarial:brief-panel review spec.
+    #: Maps panel member name -> disposition ("approved" | "changes" | "concern").
+    #: Used to enforce "dispositions required before claimable" for brief panels.
+    brief_panel_dispositions: Dict[str, str] = field(default_factory=dict)
     status: str = STATUS_OPEN
     updated_at: Optional[str] = None
     updated_by: Optional[str] = None
@@ -178,6 +233,27 @@ class Item:
     blocked_from: Optional[str] = None  # the status a block interrupted; unblock returns to it
     attempts: List[Attempt] = field(default_factory=list)
     reviews: List[Dict[str, Any]] = field(default_factory=list)
+    #: Deliberation moves during adversarial review: challenge, evidence, counter, concede, disposition
+    #: Each entry: {"at": iso_ts, "by": author, "move": str, "text": str, "in_response_to": Optional[int], "disposition": Optional[str]}
+    deliberations: List[Dict[str, Any]] = field(default_factory=list)
+    #: W-56 participants. One settlement authority, many participants. Each
+    #: entry: {"principal": name, "name": name, "team": team, "joined_at": iso,
+    #: "joined_by": name, "role": "contributor"|"adviser", "released_at": iso|None,
+    #: "released_by": name|None}. An empty list is the single-participant case
+    #: and keeps every pre-W-56 behaviour exactly (the compatibility rule).
+    participants: List[Dict[str, Any]] = field(default_factory=list)
+    #: W-56 contributions. Immutable once recorded: a corrected contribution is
+    #: a new contribution, never an edit. Each entry: {"participant": name,
+    #: "attempt": int|None, "at": iso, "outcome": str, "summary": str,
+    #: "deliverables": [str], "evidence": [str], "paths": [str],
+    #: "source_moves": [str], "overridden": bool, "overlap_ok": bool,
+    #: "overlap_ack_by": name|None}.
+    contributions: List[Dict[str, Any]] = field(default_factory=list)
+    #: W-56 the single principal who may settle the current attempt. None means
+    #: the owner settles (the pre-W-56 behaviour). Named at join --settler.
+    settler: Optional[str] = None
+    #: Open challenges that block approval. Each entry: {"id": int, "at": iso_ts, "by": author, "text": str, "status": "open|conceded|disposed", "disposition": Optional[str]}
+    challenges: List[Dict[str, Any]] = field(default_factory=list)
     history: List[Dict[str, Any]] = field(default_factory=list)
     #: The operator's rulings on this item, newest last. A ruling is not an
     #: attempt: it decides an item that has none.
@@ -217,8 +293,18 @@ class Item:
             "epic": self.epic, "run": self.run,
             "attempt": current.to_json() if current is not None else None,
             "attempts": [a.to_json() for a in self.attempts], "reviews": list(self.reviews),
+            "deliberations": [dict(d) for d in self.deliberations],
+
+            "participants": [dict(p) for p in self.participants],
+
+            "contributions": [dict(c) for c in self.contributions],
+
+            "settler": self.settler,
+            "challenges": [dict(c) for c in self.challenges],
             "rulings": [dict(r) for r in self.rulings],
             "summary": self.summary,
+            "brief_panel_members": list(self.brief_panel_members),
+            "brief_panel_dispositions": dict(self.brief_panel_dispositions),
         }
 
 
@@ -331,6 +417,8 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             current.deliverables = [str(d) for d in event.get("deliverables") or [] if d is not None] if isinstance(event.get("deliverables"), list) else []
             current.evidence = [str(e) for e in event.get("evidence") or [] if e is not None] if isinstance(event.get("evidence"), list) else []
             current.submissions += 1
+            if isinstance(event.get("overridden"), list):
+                current.overridden = [str(n) for n in event["overridden"] if n is not None]
         outcome = event.get("outcome")
         if outcome == "succeeded":
             item.status = STATUS_IN_REVIEW if item.review_by else STATUS_DONE
@@ -338,12 +426,37 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             item.status = STATUS_PARTIAL
         else:
             item.status = STATUS_FAILED
+        # W-56 8.3: a forced settle over missing contributions records exactly
+        # who it went without, on the attempt, so the gap is auditable later.
+        owed = awaiting_contribution(item)
+        if owed:
+            event.setdefault("overridden", owed)
+            for contribution in item.contributions:
+                if (contribution.get("attempt") == (current.n if current else None)
+                        and contribution.get("participant") in owed):
+                    contribution["overridden"] = True
+        # W-56 8.4: an acknowledged overlap is recorded on BOTH contributions,
+        # so the same pair is not refused again on this attempt.
+        if event.get("overlap_ok"):
+            acknowledged = {str(n) for pair in contribution_path_overlaps(item)
+                            for n in (pair["a"], pair["b"])}
+            for contribution in item.contributions:
+                if (contribution.get("attempt") == (current.n if current else None)
+                        and contribution.get("participant") in acknowledged):
+                    contribution["overlap_ok"] = True
+                    contribution["overlap_ack_by"] = by
         item.block_reason = None
         entry.update({"attempt": current.n if current else None, "outcome": outcome})
     elif op == OP_REVIEW:
         verdict = event.get("verdict")
         item.reviews.append({"at": at, "by": by, "verdict": verdict, "note": event.get("note")})
-        item.status = STATUS_DONE if verdict == "approved" else STATUS_CHANGES
+        if verdict == "approved":
+            item.status = STATUS_DONE
+        elif verdict == "changes":
+            item.status = STATUS_CHANGES
+        elif verdict == "started":
+            # Adversarial review session started - transition to in_review
+            item.status = STATUS_IN_REVIEW
         entry.update({"verdict": verdict})
     elif op == OP_REOPEN:
         if current is not None:
@@ -416,6 +529,12 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             item.deps = _strs(event["deps"])
         if isinstance(event.get("review_by"), list):
             item.review_by = _strs(event["review_by"])
+        if isinstance(event.get("brief_panel_members"), list):
+            item.brief_panel_members = _strs(event["brief_panel_members"])
+            # Initialize dispositions for new panel members
+            for member in item.brief_panel_members:
+                if member not in item.brief_panel_dispositions:
+                    item.brief_panel_dispositions[member] = ""
         if event.get("bead_id") is not None:
             item.bead_id = str(event["bead_id"])
         if isinstance(event.get("owner"), str):
@@ -452,6 +571,153 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         if "run" in event:
             item.run = str(event["run"]) if isinstance(event.get("run"), str) and event["run"] else None
         entry["fields"] = sorted(k for k in event if k not in ("v", "op", "id", "at", "by", "by_via", "by_gen"))
+    elif op == OP_DELIBERATE:
+        # Deliberation move: challenge, evidence, counter, concede, disposition
+        move = str(event.get("move") or "")
+        text = str(event.get("text") or "")
+        in_response_to = event.get("in_response_to")
+        disposition = event.get("disposition")
+        if move not in DELIBERATION_MOVES:
+            return
+        deliberation_entry = {
+            "at": at, "by": by, "move": move, "text": text,
+            "in_response_to": in_response_to, "disposition": disposition,
+        }
+        item.deliberations.append(deliberation_entry)
+        
+        # Track challenges for the review gate
+        if move == "challenge":
+            challenge_id = len(item.challenges) + 1
+            item.challenges.append({
+                "id": challenge_id,
+                "at": at,
+                "by": by,
+                "text": text,
+                "status": "open",
+                "disposition": None,
+            })
+        elif move == "disposition" and in_response_to is not None:
+            # W-55 D1b: a challenge that is still BLOCKING may be re-dispositioned.
+            # Matching only "open" made `sustained` a dead end: a second
+            # disposition matched nothing, did nothing, and still reported
+            # success, so the only way past an upheld challenge was --overrule
+            # (which bypasses the gate instead of resolving it). Since sustained
+            # now blocks, that dead end would be a permanent trap.
+            for challenge in item.challenges:
+                if (challenge["id"] == in_response_to
+                        and challenge["status"] in BLOCKING_CHALLENGE_STATUSES
+                        and challenge["status"] != "disposed"):
+                    # Only overruled and withdrawn clear the challenge; sustained keeps it blocking.
+                    if disposition in ("overruled", "withdrawn", "accepted"):
+                        challenge["status"] = "disposed"
+                        challenge["disposition"] = disposition
+                    elif disposition == "sustained":
+                        challenge["status"] = "sustained"
+                        challenge["disposition"] = disposition
+                    break
+        elif move == "concede" and in_response_to is not None:
+            # Concede a challenge (equivalent to withdrawn). Only the challenger
+            # who raised it may concede it, and only while it still blocks.
+            # W-55 D5: that standing rule is ENFORCED in cmd_work._deliberate
+            # (work_no_standing), not here -- validate() leaves actor authority
+            # to the caller. This arm trusts the caller and records the move.
+            for challenge in item.challenges:
+                if (challenge["id"] == in_response_to
+                        and challenge["status"] in BLOCKING_CHALLENGE_STATUSES):
+                    challenge["status"] = "conceded"
+                    challenge["disposition"] = "withdrawn"
+                    break
+        elif move == "evidence" and in_response_to is not None:
+            # W-55 D3: evidence ANSWERS a challenge, it does not clear it.
+            # Previously this set "answered", which is non-blocking, so the party
+            # a challenge was raised against could clear its own challenge by
+            # asserting evidence -- consensus theatre with extra steps. Design
+            # A1 closes a challenge only when an applied revision disposes of it
+            # in the same act; a bare evidence move is not an acceptance.
+            # "answered" therefore remains a BLOCKING pending-acceptance state:
+            # the chair or the challenger must dispose of it.
+            for challenge in item.challenges:
+                if (challenge["id"] == in_response_to
+                        and challenge["status"] in BLOCKING_CHALLENGE_STATUSES):
+                    challenge["status"] = "answered"
+                    challenge["disposition"] = None
+                    challenge["answered_at"] = at
+                    challenge["answered_by"] = by
+                    break
+        entry.update({"move": move, "in_response_to": in_response_to, "disposition": disposition})
+    elif op == OP_JOIN:
+        # W-56. A join adds one participant. Re-joining after a release
+        # reactivates the same row rather than growing a second one, so an
+        # active-participant count never double-counts a seat that left and
+        # came back. The settler may be named on the join that appoints it.
+        name = str(event.get("participant") or by)
+        team_of = str(event.get("participant_team") or "")
+        role = str(event.get("role") or "contributor")
+        if role not in PARTICIPANT_ROLES:
+            role = "contributor"
+        existing = None
+        for p in item.participants:
+            if p.get("name") == name:
+                existing = p
+                break
+        if existing is None:
+            item.participants.append({
+                "principal": name, "name": name, "team": team_of,
+                "joined_at": at, "joined_by": by, "role": role,
+                "released_at": None, "released_by": None,
+            })
+        else:
+            existing["released_at"] = None
+            existing["released_by"] = None
+            existing["role"] = role
+            if team_of:
+                existing["team"] = team_of
+        if event.get("settler_name"):
+            item.settler = str(event["settler_name"])
+        entry.update({"participant": name, "role": role,
+                      "settler": item.settler})
+    elif op == OP_LEAVE:
+        # W-56. Releasing is not deleting: the row stays with released_at set so
+        # the audit trail keeps who was there and when they left.
+        name = str(event.get("participant") or by)
+        for p in item.participants:
+            if p.get("name") == name and not p.get("released_at"):
+                p["released_at"] = at
+                p["released_by"] = by
+                break
+        entry.update({"participant": name, "reason": event.get("reason")})
+    elif op == OP_CONTRIBUTE:
+        # W-56. A contribution is recorded against the CURRENT attempt and never
+        # changes status: only a settle does that. An entry is append-only, so a
+        # corrected contribution is a new entry rather than an edit.
+        current_attempt = item.attempt
+        item.contributions.append({
+            "participant": str(event.get("participant") or by),
+            "attempt": current_attempt.n if current_attempt is not None else None,
+            "at": at,
+            "outcome": str(event.get("outcome") or ""),
+            "summary": str(event.get("summary") or ""),
+            "deliverables": [str(d) for d in event.get("deliverables") or [] if d is not None] if isinstance(event.get("deliverables"), list) else [],
+            "evidence": [str(e) for e in event.get("evidence") or [] if e is not None] if isinstance(event.get("evidence"), list) else [],
+            "paths": [str(p) for p in event.get("paths") or [] if p is not None] if isinstance(event.get("paths"), list) else [],
+            "source_moves": [str(m) for m in event.get("source_moves") or [] if m is not None] if isinstance(event.get("source_moves"), list) else [],
+            "overridden": bool(event.get("overridden")),
+            "overlap_ok": bool(event.get("overlap_ok")),
+            "overlap_ack_by": event.get("overlap_ack_by") or None,
+        })
+        entry.update({"participant": str(event.get("participant") or by),
+                      "attempt": current_attempt.n if current_attempt is not None else None})
+    elif op == OP_BRIEF_PANEL:
+        # Brief panel disposition: panel member submits their disposition on the brief
+        # Event fields: panel_member (str), disposition (str: "approved"|"changes"|"concern"), note (optional str)
+        panel_member = str(event.get("panel_member") or "")
+        disposition = str(event.get("disposition") or "")
+        note = event.get("note")
+        if not panel_member or not disposition:
+            return
+        # Store the disposition
+        item.brief_panel_dispositions[panel_member] = disposition
+        entry.update({"panel_member": panel_member, "disposition": disposition, "note": note})
     else:
         return
     item.history.append(entry)
@@ -674,8 +940,40 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     elif op == OP_SETTLE:
         if item.status not in ACTIVE or current is None:
             raise _refuse("work_not_active", "{} has no attempt in progress ({})".format(item.id, item.status), item)
-        if current.owner != by:
+        # W-56: the attempt's settler, not merely its claimer. An item nobody
+        # joined has settler == owner, so this is the pre-W-56 rule unchanged.
+        authority = settlement_authority(item)
+        if current.owner != by and by != authority:
             raise _refuse("work_not_owner", "attempt {} of {} belongs to {}".format(current.n, item.id, current.owner), item, owner=current.owner)
+        if by != authority and not event.get("force"):
+            raise _refuse(
+                "work_not_settler",
+                "{} is settled by {}, not {} (join --settler names the settler)".format(
+                    item.id, authority, by), item, settler=authority)
+        # W-56 8.3: every active contributor must have contributed or been
+        # released. --force settles over a missing contribution and records the
+        # names it overrode, so the gap is visible rather than absent.
+        owed = awaiting_contribution(item)
+        if owed and not event.get("force"):
+            raise _refuse(
+                "work_awaiting_contribution",
+                "{} still owes a contribution from {}; they contribute or the settler releases them, or settle with --force".format(
+                    item.id, ", ".join(owed)), item, awaiting=owed)
+        if owed and event.get("force"):
+            # Stamped here rather than in _apply because ``force`` is stripped
+            # before the event is stored, while the override it authorises must
+            # survive into the record. Same shape as OP_CLAIM's ``event["n"]``.
+            event["overridden"] = owed
+        # W-56 8.4: two live contributions declaring the same path is refused
+        # until the settler acknowledges the overlap once.
+        overlaps = contribution_path_overlaps(item)
+        if overlaps and not event.get("overlap_ok"):
+            first = overlaps[0]
+            raise _refuse(
+                "work_path_overlap",
+                "{}: {} and {} both declare {}; the settler acknowledges the overlap with --overlap-ok".format(
+                    item.id, first["a"], first["b"], ", ".join(first["paths"])),
+                item, overlaps=overlaps)
         gen = _int(event.get("gen"), 1)
         if current.gen != gen:
             raise _refuse(
@@ -688,7 +986,12 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         if current.settled_at and not resubmitting:
             raise _refuse("work_already_settled", "attempt {} of {} already settled".format(current.n, item.id), item, attempt=current.n)
     elif op == OP_REVIEW:
-        if item.status != STATUS_IN_REVIEW:
+        verdict = str(event.get("verdict") or "")
+        # Allow "started" verdict for adversarial review initiation from assigned/in_progress
+        is_adversarial_start = (verdict == "started" and item.review_by and 
+                                 any(r.startswith("adversarial:") for r in item.review_by) and
+                                 item.status in (STATUS_ASSIGNED, STATUS_IN_PROGRESS))
+        if not is_adversarial_start and item.status != STATUS_IN_REVIEW:
             raise _refuse("work_not_in_review", "{} is {}, not waiting for review".format(item.id, item.status), item)
     elif op == OP_REOPEN:
         if item.status not in FINAL + SETTLED_NEEDS_DECISION + (STATUS_IN_REVIEW,):
@@ -719,20 +1022,170 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             raise _refuse("work_bad_status", "{}: a ruling leaves the item {}".format(status or "(none)", ", ".join(RULING_STATUSES)), item)
         if not str(event.get("summary") or "").strip():
             raise _refuse("work_no_summary", "{}: a ruling says what it decides".format(item.id), item)
+    elif op == OP_JOIN:
+        # W-56: only a live item takes participants. A final one has closed its
+        # dialogue (design 7.5) and a participant joining it would be recorded
+        # against work nobody may change.
+        if item.status in FINAL:
+            raise _refuse("work_final", "{} is {}; nothing to join".format(item.id, item.status), item)
+        name = str(event.get("participant") or by)
+        role = str(event.get("role") or "contributor")
+        if role not in PARTICIPANT_ROLES:
+            raise _refuse("work_bad_role", "{}: a participant role is one of {}".format(role, ", ".join(PARTICIPANT_ROLES)), item)
+        if is_participant(item, name):
+            raise _refuse("work_already_participant", "{} is already on {}".format(name, item.id), item, participant=name)
+    elif op == OP_LEAVE:
+        name = str(event.get("participant") or by)
+        if not is_participant(item, name):
+            raise _refuse("work_not_participant", "{} is not on {}".format(name, item.id), item, participant=name)
+    elif op == OP_CONTRIBUTE:
+        name = str(event.get("participant") or by)
+        if not is_participant(item, name):
+            raise _refuse("work_not_participant", "only a participant contributes to {}; {} must join first".format(item.id, name), item, participant=name)
+        attempt = item.attempt
+        if item.status not in ACTIVE or attempt is None:
+            raise _refuse("work_not_active", "{} has no attempt to contribute to ({})".format(item.id, item.status), item)
+        if not str(event.get("summary") or "").strip():
+            raise _refuse("work_no_summary", "{}: a contribution says what was done".format(item.id), item)
+        # A contribution never settles, so it must not arrive after the attempt
+        # it belongs to was settled.
+        if attempt.settled_at:
+            raise _refuse("work_already_settled", "attempt {} of {} already settled".format(attempt.n, item.id), item, attempt=attempt.n)
+    elif op == OP_DELIBERATE:
+        # Deliberation moves are only allowed during adversarial review (in_review status)
+        if item.status != STATUS_IN_REVIEW:
+            raise _refuse("work_not_in_review", "deliberation moves only allowed during review; {} is {}".format(item.id, item.status), item)
+        move = str(event.get("move") or "")
+        if move not in DELIBERATION_MOVES:
+            raise _refuse("work_bad_move", "{}: deliberation move must be one of {}".format(move, ", ".join(DELIBERATION_MOVES)), item)
+        if not str(event.get("text") or "").strip():
+            raise _refuse("work_no_text", "deliberation move requires text", item)
+        # disposition and concede must reference a challenge
+        if move in ("disposition", "concede") and event.get("in_response_to") is None:
+            raise _refuse("work_no_reference", "{}: must reference a challenge with --in-response-to".format(move), item)
+        # A disposition must name a real outcome. Accepting a free-form string
+        # let a typo land as a no-op that still reported success (and made
+        # ``sustained`` unreachable when a caller spelled it differently).
+        if move == "disposition":
+            outcome = str(event.get("disposition") or "")
+            if outcome not in DISPOSITION_OUTCOMES:
+                raise _refuse("work_bad_disposition",
+                              "{}: a disposition is one of {}".format(
+                                  outcome or "(none)", ", ".join(DISPOSITION_OUTCOMES)), item)
+
+
+def has_open_blocking_challenges(item: Item) -> bool:
+    """Check if the item has any open challenges that block approval.
+
+    W-55 D1: a ``sustained`` challenge BLOCKS. ``apply_move`` records
+    ``disposition=sustained`` as ``status="sustained"``, and sustained means the
+    chair upheld the challenge - it stands. Blocking only ``status == "open"``
+    inverted the gate: agreeing a challenge was valid made the item approvable,
+    which defeats the mechanism the gate exists to protect.
+
+    Only ``overruled``, ``withdrawn``, ``conceded``, ``answered`` and ``disposed``
+    clear a challenge.
+    """
+    return bool(_blocking_challenges(item))
+
+
+def _blocking_challenges(item: Item) -> List[Dict[str, Any]]:
+    """Challenges that still block approval. Single source for both readers."""
+    return [c for c in (item.challenges or [])
+            if c.get("status") in BLOCKING_CHALLENGE_STATUSES]
+
+
+# --------------------------------------------------------------------------
+# W-56: participants, contributions and the single settler
+
+
+def active_participants(item: Item) -> List[Dict[str, Any]]:
+    """Participants who have not been released, in join order."""
+    return [p for p in (item.participants or []) if not p.get("released_at")]
+
+
+def is_participant(item: Item, name: str) -> bool:
+    return any(p.get("name") == name for p in active_participants(item))
+
+
+def settlement_authority(item: Item) -> Optional[str]:
+    """The one principal who may settle the current attempt.
+
+    W-56 §8.1: the owner, or whoever the requester named at ``join --settler``.
+    ``None`` means the item's owner -- the pre-W-56 authority, so an item
+    nobody joined behaves exactly as it always did.
+    """
+    if item.settler:
+        return item.settler
+    attempt = item.attempt
+    return attempt.owner if attempt is not None else item.owner
+
+
+def awaiting_contribution(item: Item) -> List[str]:
+    """Active participants who have neither contributed to the current attempt
+    nor been released: they gate a plain (non-forced) settle.
+
+    Advisers are excluded deliberately -- an adviser joined to be heard, not to
+    be owed. Only contributors owe a contribution.
+    """
+    attempt = item.attempt
+    n = attempt.n if attempt is not None else None
+    contributed = {c.get("participant") for c in (item.contributions or [])
+                   if c.get("attempt") == n}
+    return [str(p["name"]) for p in active_participants(item)
+            if p.get("role") == "contributor" and p.get("name") not in contributed]
+
+
+def contribution_path_overlaps(item: Item) -> List[Dict[str, Any]]:
+    """Live contribution pairs on the current attempt whose declared paths overlap.
+
+    W-56 §8.4: this is not a merge. It is a refusal to let two seats silently
+    edit one file. A pair the settler already acknowledged (``overlap_ok``) is
+    not reported again: the acknowledgement is recorded on both contributions
+    and is the one-time escape.
+    """
+    attempt = item.attempt
+    n = attempt.n if attempt is not None else None
+    live = [c for c in (item.contributions or []) if c.get("attempt") == n]
+    out: List[Dict[str, Any]] = []
+    for i, first in enumerate(live):
+        for second in live[i + 1:]:
+            if first.get("overlap_ok") and second.get("overlap_ok"):
+                continue
+            shared = sorted(set(first.get("paths") or []) & set(second.get("paths") or []))
+            if shared:
+                out.append({"a": first.get("participant"), "b": second.get("participant"),
+                            "paths": shared})
+    return out
+
+
+def open_challenges(item: Item) -> List[Dict[str, Any]]:
+    """Return list of open (blocking) challenges for the item.
+
+    W-55 D1: includes ``sustained``. This is what the refusal message lists, so
+    an upheld challenge must appear here or the reviewer is told nothing blocks.
+    """
+    return _blocking_challenges(item)
 
 
 def next_id(items: Dict[str, Item]) -> str:
     return "W-{}".format(max([id_number(i) for i in items] + [0]) + 1)
 
 
-def append(team: TeamPaths, event: Dict[str, Any], lock_timeout: float = store.TEAM_LOCK_TIMEOUT_S) -> Tuple[Dict[str, Item], Dict[str, Item], Dict[str, Any]]:
+def append(team: TeamPaths, event: Dict[str, Any], lock_timeout: float = store.TEAM_LOCK_TIMEOUT_S, before: Optional[Dict[str, Item]] = None) -> Tuple[Dict[str, Item], Dict[str, Item], Dict[str, Any]]:
     """Validate ``event`` against the current state and append it, under ``team.lock``.
 
     ``event["id"]`` may be ``None`` for a create: the next id is allocated
     inside the lock. Returns ``(before, after, event)``.
+
+    If ``before`` is provided, it is used as the authoritative state for
+    validation and ID allocation instead of loading from the cache. This is
+    used in native mode (W-87) where the cache may lag the bead's
+    authoritative state (e.g., synapse_review dimension carrying in_review).
     """
     with store.team_lock(team, lock_timeout):
-        before = load(team)
+        if before is None:
+            before = load(team)
         event = dict(event)
         if event.get("op") == OP_CREATE and not event.get("id"):
             event["id"] = next_id(before)

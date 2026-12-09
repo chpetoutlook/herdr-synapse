@@ -124,6 +124,56 @@ def _human_only(layout: Layout, team: Optional[str], author: Author, action: str
     raise HerdrTeamError("author_mismatch", _identity.authority_refusal(action, author), EXIT_REFUSED, {"action": action, "author": author.name, "via": author.via})
 
 
+def _is_team_lead(layout: Layout, team: Optional[str], author: Author) -> Optional[str]:
+    """``"manager"``/``"lead"`` when ``author`` leads ``team``, else ``None``.
+
+    The roster fact behind ``_team_ops``: a verified member this team staffs as
+    its manager (the flag) or its lead (``role: lead``). Read-only, and any
+    unreadable roster is ``None`` -- a team whose members cannot be read has
+    nobody this function may vouch for, so the caller keeps its original refusal.
+    """
+    if not team or not (author.is_member and author.verified):
+        return None
+    try:
+        doc = store.read_json(layout.team(team).team_json, default=None)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    for member in agent_members(doc) or []:
+        if not isinstance(member, dict) or str(member.get("name")) != author.name:
+            continue
+        if member.get("status") == "left":
+            return None
+        if member.get("manager"):
+            return "manager"
+        if str(member.get("role") or "").strip().lower() == "lead":
+            return "lead"
+        return None
+    return None
+
+
+def _team_ops(layout: Layout, team: Optional[str], author: Author, action: str) -> None:
+    """``_human_only`` for the team-operations surfaces, which also admit the team's lead.
+
+    The operator is not in the team's loop, so a team-management verb that only
+    the operator can run is one a team cannot run itself (operator instruction,
+    2026-12-08). This admits the operator, a delegate, a superuser, and THIS
+    team's own manager or lead -- never a plain member, and never another team's.
+
+    It is deliberately NOT used for the constitutional layer: appointing a
+    manager, granting operator authority, creating from a charter or template,
+    and binding seats stay with ``_human_only``/``_strictly_human``, because
+    those are how authority is conferred rather than how a team is run.
+    """
+    name = _is_team_lead(layout, team, author)
+    if name:
+        audit(layout, team, "lead_action", author, {"action": action, "resolved": author.name,
+                                                    "via": author.via, "authority": name})
+        return
+    _human_only(layout, team, author, action)
+
+
 def _author(args: argparse.Namespace, layout: Layout, api: Any, team: Optional[str] = None, require_server: bool = True, as_human: bool = False) -> Author:
     hint = team if team is not None else resolve_team(args, layout, None, required=False)
     return resolve_author(args, layout, api, team=hint, require_server=require_server, as_human=as_human)
@@ -1567,7 +1617,7 @@ def _run_remove(args: argparse.Namespace) -> int:
     api = api_for(args, layout)
     team_name = _paths.validate_team_name(args.team_pos)
     author = _author(args, layout, api, team=team_name)
-    _human_only(layout, team_name, author, "remove")
+    _team_ops(layout, team_name, author, "remove")
     check_write_session(args, layout, team_name)
     result = _roster.Roster(layout, team_name).remove_member(api, args.name, keep_name=args.keep_name, reason="removed by {}".format(author.name), socket=os.fspath(layout.socket))
     payload = {"team": team_name, "removed": result["removed"], "tokens_cleared": bool(result["tokens_cleared"]), "name_cleared": bool(result["name_cleared"])}
@@ -2413,7 +2463,7 @@ def _run_dissolve(args: argparse.Namespace) -> int:
     api = api_for(args, layout)
     team_name = _paths.validate_team_name(args.team_pos)
     author = _author(args, layout, api, team=team_name, require_server=False)
-    _human_only(layout, team_name, author, "dissolve")
+    _team_ops(layout, team_name, author, "dissolve")
     doc = _roster.load_team(layout.team(team_name))
     if not args.yes:
         live = len([m for m in doc.members if not m.is_human and m.status != "left"])
@@ -2514,7 +2564,7 @@ def _run_rename(args: argparse.Namespace) -> int:
     author = _author(args, layout, api)
     team_name = resolve_team(args, layout, author)
     assert team_name is not None
-    _human_only(layout, team_name, author, "rename")
+    _team_ops(layout, team_name, author, "rename")
     check_write_session(args, layout, team_name)
     team = _roster.load_team(layout.team(team_name))
     member = team.find(args.old)
@@ -2913,7 +2963,7 @@ def _run_charter(args: argparse.Namespace) -> int:
         return emit(args, {"team": team_name, "history": history}, lambda: "\n".join("#{} charter {} ({}): {}".format(h["seq"], h["charter_seq"], h["ts"], (h.get("text") or "").split("\n")[0][:120]) for h in history) or "no charter history")
     check_write_session(args, layout, team_name)
     if action == "edit":
-        _human_only(layout, team_name, author, "charter edit")
+        _team_ops(layout, team_name, author, "charter edit")
         current = charter_of(load_doc(team_paths))
         edited = _editor_text(str((current or {}).get("text") or ""), env_of(args))
         fd, tmp = tempfile.mkstemp(prefix="herdr-synapse-charter-", suffix=".md", dir=os.fspath(team_paths.root))

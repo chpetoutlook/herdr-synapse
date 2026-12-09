@@ -1,0 +1,26 @@
+# Line-ending policy.
+#
+# `herdr_team/work_store.py` is genuinely MIXED in HEAD: 3566 CRLF + 162 bare LF.
+# `tests/test_native_mode.py` is genuinely ALL-LF in HEAD: 0 CRLF.
+#
+# With core.autocrlf=false and no attributes file, any editor that normalises on
+# save rewrites every line of a mixed file, so a 161-line change records as
+# 3720/3566 and blame for the whole module is lost. That has happened four times.
+#
+# `-text` tells git to never convert either way (checkout, diff, stage), which is
+# the only setting that preserves these files byte-for-byte. The generic rules come
+# FIRST so the specific per-file rules below win — git uses the last match.
+* text=auto
+
+# Mixed endings in HEAD; must not be normalised by git.
+herdr_team/work_store.py -text
+herdr_team/work.py -text
+
+# All-LF in HEAD; must not be converted to CRLF on checkout.
+tests/test_native_mode.py -text
+
+# CRLF in HEAD; must not be normalised by git (W-57 landing review).
+herdr_team/cmd_work.py -text
+herdr_team/cmd_roster.py -text
+tests/test_work.py -text
+tests/test_delegate_authority.py -text

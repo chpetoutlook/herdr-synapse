@@ -31,7 +31,7 @@ from herdr_team import store
 from herdr_team import workdir as _workdir
 from herdr_team.cli import Command, api_for, emit, layout_for
 from herdr_team.cmd_board import check_write_session, load_doc, resolve_team
-from herdr_team.cmd_roster import _author, _editor_text, _human_only
+from herdr_team.cmd_roster import _author, _editor_text, _human_only, _team_ops
 from herdr_team.errors import EXIT_REFUSED, HerdrTeamError, UsageError
 
 
@@ -453,7 +453,7 @@ def _adopt_instructions(args: argparse.Namespace, layout: Any, team_name: str, a
     """
     from . import document_sync as _sync
 
-    _human_only(layout, team_name, author, "instructions --adopt")
+    _team_ops(layout, team_name, author, "instructions --adopt")
     path = _mirror_path(layout, team_name, member_name)
     if path is None:
         raise HerdrTeamError("no_project_dir", "team {} has no project folder; set one with herdr-synapse project set <path>".format(team_name), EXIT_REFUSED, {"team": team_name})
@@ -534,7 +534,7 @@ def _discard_instructions(args: argparse.Namespace, layout: Any, team_name: str,
     """Write this team's version of the member document over what is in the folder, after a checked copy of it."""
     from . import document_sync as _sync
 
-    _human_only(layout, team_name, author, "instructions --discard")
+    _team_ops(layout, team_name, author, "instructions --discard")
     path = _mirror_path(layout, team_name, member_name)
     if path is None:
         raise HerdrTeamError("no_project_dir", "team {} has no project folder".format(team_name), EXIT_REFUSED, {"team": team_name})

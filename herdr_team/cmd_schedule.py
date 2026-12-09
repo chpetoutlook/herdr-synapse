@@ -96,10 +96,10 @@ def _open(args: argparse.Namespace, write: bool) -> Any:
 
 def _authorize(layout: Any, team: str, author: Author, action: str, precheck: bool) -> None:
     """Operator authority, and the operator in person for anything that can run a precheck."""
-    from herdr_team.cmd_roster import _human_only, _strictly_human
+    from herdr_team.cmd_roster import _human_only, _strictly_human, _team_ops
 
     if not precheck:
-        _human_only(layout, team, author, "schedule {}".format(action))
+        _team_ops(layout, team, author, "schedule {}".format(action))
         return
     if not author.trusted_human and getattr(author, "operator", False):
         audit(layout, team, "author_mismatch", author, {"action": "schedule {} (precheck)".format(action), "resolved": author.name, "via": author.via})

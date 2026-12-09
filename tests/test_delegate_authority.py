@@ -66,9 +66,9 @@ class DelegateCapabilityTests(unittest.TestCase):
         charter.require_human(self.layout, TEAM, self.delegate, "instructions set")
 
     def test_the_delegate_may_give_the_verdicts_the_operator_used_to_give(self):
-        cmd_work._require_operator(self.layout, TEAM, self.delegate, self.item, "review in place of human")
-        cmd_work._require_operator(self.layout, TEAM, self.delegate, self.item, "close")
-        cmd_work._require_operator(self.layout, TEAM, self.delegate, self.item, "update --review-by")
+        cmd_work._require_lead(self.layout, TEAM, self.delegate, self.item, self.doc, "review in place of human")
+        cmd_work._require_lead(self.layout, TEAM, self.delegate, self.item, self.doc, "close")
+        cmd_work._require_lead(self.layout, TEAM, self.delegate, self.item, self.doc, "update --review-by")
 
     def test_the_delegate_may_assign_and_reroute(self):
         cmd_work._require_manage(self.layout, TEAM, self.delegate, self.item, self.doc, "assign")
