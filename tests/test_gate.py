@@ -137,6 +137,20 @@ class DecisionTableTests(unittest.TestCase):
         self.assertEqual(run(snap(), pend(force=True, broadcast=True)).reason, "broadcast")
         self.assertEqual(run(snap(stable_since_ms=NOW - 100), pend(force=True)).reason, "unstable")
 
+    def test_priority_skips_done_hold_and_global_interval_only(self):
+        # an answer to the member's own ask: no done_hold, no global bucket
+        d = run(snap(idle_since_ms=NOW - 1000), pend(priority=True), global_last=NOW - 100)
+        self.assertTrue(d.deliver)
+        self.assertNotIn("bypass", [k for k, v in d.details.items() if v is True])
+        # every safety hold still applies
+        self.assertEqual(run(snap(agent_status="working"), pend(priority=True)).reason, "not_idle")
+        self.assertEqual(run(snap(stable_since_ms=NOW - 100), pend(priority=True)).reason, "unstable")
+        self.assertEqual(run(snap(detection_text=fixture("claude_permission_dialog")), pend(priority=True)).reason, "dialog")
+        self.assertEqual(run(snap(detection_text=fixture("claude_draft")), pend(priority=True)).reason, "draft_present")
+        self.assertEqual(run(snap(in_flight=True), pend(priority=True)).reason, "in_flight")
+        self.assertEqual(run(snap(last_nudge_ms=NOW - 5000), pend(priority=True)).reason, "interval")
+        self.assertEqual(run(snap(focused=True), pend(priority=True)).reason, "focused")
+
     def test_done_hold_boundary(self):
         self.assertEqual(run(snap(idle_since_ms=NOW - 59999)).reason, "done_hold")
         self.assertTrue(run(snap(idle_since_ms=NOW - 60000)).deliver)
@@ -148,6 +162,40 @@ class DecisionTableTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             GateConfig.from_mapping({"bogus": 1})
         self.assertIs(GateConfig.from_mapping(cfg), cfg)
+
+
+class StallSurfaceTests(unittest.TestCase):
+    """Every gate hold is classified by how it ends, so a new one cannot be silently unbounded.
+
+    The three unbounded classes that bit us have shapes worth naming: a briefing inherited a
+    read seq (``read_before_nudge``); a stray draft blocked delivery with alternating holds
+    resetting the escalation clock (``draft_present``); a member sat on a real dependency
+    (``not_idle``) which is normal and must NOT be escalated. A hold added without a class
+    fails here and the author has to decide which it is.
+    """
+
+    #: The gate itself ends it: the pending is dropped and nothing waits.
+    DECIDED = {"HOLD_NOTHING_PENDING", "HOLD_READ_BEFORE_NUDGE", "HOLD_EXPIRED", "HOLD_SELF",
+               "HOLD_NO_TERMINAL", "HOLD_BROADCAST"}
+    #: Ends by itself within a known bound (a timer, a turn, a window, a lease).
+    BOUNDED = {"HOLD_NOT_IDLE", "HOLD_UNSTABLE", "HOLD_WEAK_IDLE", "HOLD_DONE_HOLD", "HOLD_FOCUSED",
+               "HOLD_PANE_STUCK", "HOLD_IN_FLIGHT", "HOLD_INTERVAL", "HOLD_GLOBAL_INTERVAL",
+               "HOLD_PAIR_BUDGET", "HOLD_MUTED", "HOLD_RENUDGE_WAIT", "HOLD_STOP_BLOCKED"}
+    #: Can last until someone acts; the daemon must escalate it after the hold cap.
+    ESCALATED = {"HOLD_DIALOG", "HOLD_DRAFT_PRESENT", "HOLD_BLOCKED"}
+    #: Can last until a human or a reconciler acts; it must be visible in ``who`` and the sweep.
+    NEEDS_HUMAN = {"HOLD_ABSENT", "HOLD_KIND_MISMATCH", "HOLD_KIND_UNVERIFIED", "HOLD_LAUNCH_PENDING",
+                   "HOLD_NAME_MISMATCH", "HOLD_VISIBLE_BLOCKER", "HOLD_SKIP_STATE_UPDATE"}
+
+    def test_every_hold_is_classified(self):
+        declared = {name for name in dir(gate) if name.startswith("HOLD_") and isinstance(getattr(gate, name), str)}
+        classes = {"DECIDED": self.DECIDED, "BOUNDED": self.BOUNDED, "ESCALATED": self.ESCALATED, "NEEDS_HUMAN": self.NEEDS_HUMAN}
+        classified = set().union(*classes.values())
+        self.assertEqual(declared - classified, set(),
+                         "classify the new hold in StallSurfaceTests: how does it end, and who is told?")
+        for left, right in (("DECIDED", "BOUNDED"), ("DECIDED", "ESCALATED"), ("DECIDED", "NEEDS_HUMAN"),
+                            ("BOUNDED", "ESCALATED"), ("BOUNDED", "NEEDS_HUMAN"), ("ESCALATED", "NEEDS_HUMAN")):
+            self.assertEqual(classes[left] & classes[right], set(), "{} and {} overlap".format(left, right))
 
 
 class StableWindowTests(unittest.TestCase):

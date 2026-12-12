@@ -186,6 +186,21 @@ class DoctorTests(unittest.TestCase):
             self.assertIn("never by writing board.jsonl directly", warning[0])
             self.assertIn(str(seq), warning[0])
 
+    def test_doctor_names_a_held_session_change_and_a_shared_terminal(self):
+        """A flapping session and two members on one terminal are invisible everywhere else."""
+        with TempState() as ts:
+            api = FakeApi()
+            ts.members[0].update({
+                "session_guard": {"value": "s3", "hits": 1,
+                                  "since": "2026-12-10T00:00:00Z", "last": "2026-12-10T00:01:00Z"}})
+            ts.members[1]["terminal_id"] = ts.members[0]["terminal_id"]
+            ts.write_team_json()
+            code, payload, err = json_out(run_cli(["--json", "doctor"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            warnings = payload["warnings"]
+            self.assertTrue(any("restart is held" in w for w in warnings), warnings)
+            self.assertTrue(any("share terminal" in w for w in warnings), warnings)
+
     def test_doctor_plugin_list_only_when_allowed(self):
         with TempState() as ts:
             api = FakeApi()

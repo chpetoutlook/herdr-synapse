@@ -628,6 +628,19 @@ def _run_doctor(args: argparse.Namespace) -> int:
             continue
         members = agent_members(doc)
         missing = len([m for m in members if m.get("status") not in ("active", "starting")])
+        terminals: Dict[str, List[str]] = {}
+        for m in members:
+            if m.get("terminal_id"):
+                terminals.setdefault(str(m["terminal_id"]), []).append(str(m.get("name")))
+        for terminal, names in terminals.items():
+            if len(names) > 1:
+                warnings.append("team {}: {} share terminal {}; their session reports are ambiguous - rebind one: herdr-synapse --team {} bind <name> <pane>".format(
+                    name, ", ".join(sorted(names)), terminal, name))
+        for m in members:
+            guard = m.get("session_guard")
+            if isinstance(guard, dict) and int(guard.get("hits") or 0) < 2:
+                warnings.append("team {}: {}'s pane reported session {} once and the restart is held (since {}); check for two agents on one terminal, then: herdr-synapse --team {} bind {} <pane>".format(
+                    name, m.get("name"), guard.get("value"), guard.get("since"), name, m.get("name")))
         try:
             knowledge = _workdir.status(layout, name)
             missing_missions = list(knowledge.get("missing_missions") or [])

@@ -366,6 +366,11 @@ class PendingWork:
     #: Deliberately not routed through ``urgent``, which would also bypass the
     #: done-hold and the per-member interval.
     from_manager: bool = False
+    #: One of these seqs answers a peer ask this member authored. The answer
+    #: arrived, so the member must not idle behind the soft pacing holds: it
+    #: skips done_hold and global_interval. Safety holds (not idle, dialog,
+    #: draft, in-flight, wrong occupant, per-member interval) still apply.
+    priority: bool = False
 
 
 @dataclass
@@ -835,7 +840,7 @@ def evaluate(snapshot: MemberSnapshot, pending: PendingWork, now_ms: float, glob
             return hold(6, reason, "{:.0f}/{} ms".format(elapsed, required), stable_elapsed_ms=elapsed)
         if snapshot.fresh_state_change_seq is not None and snapshot.fresh_state_change_seq != snapshot.state_change_seq:
             return hold(6, HOLD_UNSTABLE, "fresh agent.get seq {} != {}".format(snapshot.fresh_state_change_seq, snapshot.state_change_seq))
-        if not bypass_holds and snapshot.idle_since_ms is not None:
+        if not bypass_holds and not pending.priority and snapshot.idle_since_ms is not None:
             idle_for = now_ms - snapshot.idle_since_ms
             if idle_for < cfg.done_hold_ms:
                 return hold(6, HOLD_DONE_HOLD, "{:.0f}/{} ms".format(idle_for, cfg.done_hold_ms))
@@ -901,7 +906,7 @@ def evaluate(snapshot: MemberSnapshot, pending: PendingWork, now_ms: float, glob
             if not follow_up:
                 return hold(11, HOLD_INTERVAL, "{:.0f}/{} ms".format(since_last, cfg.min_interval_ms))
             details["follow_up"] = True
-    if global_last_nudge_ms is not None and now_ms - global_last_nudge_ms < cfg.global_interval_ms:
+    if not pending.priority and global_last_nudge_ms is not None and now_ms - global_last_nudge_ms < cfg.global_interval_ms:
         return hold(11, HOLD_GLOBAL_INTERVAL, "{:.0f}/{} ms".format(now_ms - global_last_nudge_ms, cfg.global_interval_ms))
     if pair_exchanges >= cfg.pair_budget:
         return hold(11, HOLD_PAIR_BUDGET, "{} exchanges in {} ms".format(pair_exchanges, cfg.pair_window_ms))
