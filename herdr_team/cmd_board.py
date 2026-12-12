@@ -722,7 +722,7 @@ def build_record(
     origin.setdefault("socket", socket_path)
     return {
         "v": 1, "seq": 0, "ts": None,
-        "from": author.name, "from_label": author.from_label, "from_kind": author.kind,
+        "from": author.attribution or author.name, "from_label": author.from_label, "from_kind": author.kind,
         "from_pane": author.pane_id, "from_terminal": author.terminal_id, "from_gen": from_gen,
         "origin": origin,
         "to": list(to), "to_role": to_role, "kind": kind, "text": text, "refs": list(refs or []),
@@ -2119,6 +2119,175 @@ def _run_task(args: argparse.Namespace) -> int:
     return emit(args, {"team": team_name, "member": author.name, "task": head, "set_at": set_at}, "task for {}: {}".format(author.name, head))
 
 
+def _todo_lines(entries):
+    lines = []
+    for entry in entries:
+        line = "#{id} [{status}] {text}".format(**entry)
+        if entry.get("item"):
+            line += " ({})".format(entry["item"])
+        lines.append(line)
+    return lines
+
+
+def _fmt_ids(entries):
+    return ", ".join("#{}".format(e.get("id")) for e in entries)
+
+
+def _todo_ids(args):
+    """The ids a bulk verb targets: ``--ids`` when given, else the positional id.
+
+    ``None`` means nothing was named -- a different answer from an empty
+    selection, since ``archive`` with no ids archives by status instead.
+    """
+    from herdr_team import todos as _todos
+
+    spec = args.ids if args.ids else args.value
+    if not spec:
+        return None
+    try:
+        return _todos.parse_ids(spec)
+    except ValueError:
+        raise UsageError("todo takes entry ids and ranges, got {!r}".format(spec))
+
+
+def _todo_one_id(args, action):
+    """The single entry id a verb names. A list is a refusal, not a truncation."""
+    from herdr_team import todos as _todos
+
+    spec = args.ids if args.ids else args.value
+    if not spec:
+        raise UsageError("todo {} needs an entry id".format(action))
+    try:
+        ids = _todos.parse_ids(spec)
+    except ValueError:
+        raise UsageError("todo {} takes entry ids and ranges, got {!r}".format(action, spec))
+    if len(ids) != 1:
+        raise UsageError("todo {} takes exactly one entry id, got {!r}".format(action, spec))
+    return ids[0]
+
+
+def _todo_gone(entry_id, author):
+    return HerdrTeamError("todo_not_found",
+                          "no todo #{} for {}".format(entry_id, author.name), EXIT_REFUSED)
+
+
+def _add_todo_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("action", nargs="?", default="list",
+                        choices=("add", "list", "start", "done", "drop", "clear",
+                                 "edit", "move", "rm", "archive", "prune"))
+    parser.add_argument("value", nargs="?", help="the text (add) or the entry id")
+    parser.add_argument("extra", nargs="?", help="the new text (edit)")
+    parser.add_argument("--item", help="the work item this step serves (optional)")
+    parser.add_argument("--ids", help="entry ids and ranges to act on, e.g. 1,3,5-8")
+    parser.add_argument("--to", dest="move_to", type=int,
+                        help="move: the 1-based position to land on (clamped to the ends)")
+    parser.add_argument("--up", action="store_true", help="move: one place up")
+    parser.add_argument("--down", action="store_true", help="move: one place down")
+    parser.add_argument("--all", dest="show_all", action="store_true",
+                        help="list: closed entries too | archive: entries of any status")
+    parser.add_argument("--closed", dest="clear_closed", action="store_true",
+                        help="clear only done/dropped entries")
+    parser.add_argument("--archived", action="store_true",
+                        help="list: read the archive instead of the pad")
+    parser.add_argument("--older-than", dest="older_than_h", type=float,
+                        help="prune: closed entries older than N hours (default 24)")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="rm/archive/prune: report the move, perform none of it")
+
+
+def _run_todo(args: argparse.Namespace) -> int:
+    """The member's own scratchpad: a short sequence of steps and their status.
+
+    Deliberately not work items: no owner, no review, no nudge. See
+    ``herdr_team.todos``.
+    """
+    from herdr_team import todos as _todos
+
+    layout, api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    require_member(author, "todo")
+    action = args.action
+    if action == "add":
+        if not args.value:
+            raise UsageError("todo add needs text")
+        entry = _todos.add(team, author.name, args.value, item=args.item)
+        return emit(args, {"team": team_name, "member": author.name, "todo": entry},
+                    "#{id} added [{status}]: {text}".format(**entry))
+    if action in ("start", "done", "drop"):
+        if not args.value:
+            raise UsageError("todo {} needs an entry id".format(action))
+        try:
+            entry_id = int(args.value)
+        except ValueError:
+            raise UsageError("todo {} takes an entry id, got {!r}".format(action, args.value))
+        status = {"start": "doing", "done": "done", "drop": "dropped"}[action]
+        entry = _todos.set_status(team, author.name, entry_id, status)
+        if entry is None:
+            raise HerdrTeamError("todo_not_found",
+                                 "no todo #{} for {}".format(entry_id, author.name), EXIT_REFUSED)
+        return emit(args, {"team": team_name, "member": author.name, "todo": entry},
+                    "#{id} {status}: {text}".format(**entry))
+    if action == "clear":
+        removed = _todos.clear(team, author.name, closed_only=args.clear_closed)
+        return emit(args, {"team": team_name, "member": author.name, "cleared": removed},
+                    "cleared {} todo(s)".format(removed))
+    if action == "edit":
+        entry_id = _todo_one_id(args, "edit")
+        if not args.extra and not args.item:
+            raise UsageError("todo edit needs new text, or --item to retarget")
+        entry = _todos.edit(team, author.name, entry_id, text=args.extra, item=args.item)
+        if entry is None:
+            raise _todo_gone(entry_id, author)
+        return emit(args, {"team": team_name, "member": author.name, "todo": entry},
+                    "#{id} {status}: {text}".format(**entry))
+    if action == "move":
+        entry_id = _todo_one_id(args, "move")
+        if args.move_to is None and not args.up and not args.down:
+            raise UsageError("todo move needs --to N, --up, or --down")
+        entry = _todos.move(team, author.name, entry_id,
+                            to=args.move_to, up=args.up, down=args.down)
+        if entry is None:
+            raise _todo_gone(entry_id, author)
+        return emit(args, {"team": team_name, "member": author.name, "todo": entry},
+                    "#{id} at #{pos} {status}: {text}".format(**entry))
+    if action == "rm":
+        ids = _todo_ids(args)
+        if ids is None:
+            raise UsageError("todo rm needs an entry id, or --ids 1,3,5-8")
+        if args.dry_run:
+            doomed = [e for e in _todos.load(team, author.name, include_closed=True)
+                      if e["id"] in set(ids)]
+            return emit(args, {"team": team_name, "member": author.name,
+                               "would_remove": doomed},
+                        "would remove " + (_fmt_ids(doomed) or "nothing"))
+        removed = _todos.remove(team, author.name, ids)
+        return emit(args, {"team": team_name, "member": author.name, "removed": removed},
+                    "removed " + (_fmt_ids(removed) or "nothing"))
+    if action == "archive":
+        ids = _todo_ids(args)
+        moved = _todos.archive(team, author.name, everything=args.show_all,
+                               ids=ids, dry_run=args.dry_run)
+        label = "would archive " if args.dry_run else "archived "
+        key = "would_archive" if args.dry_run else "archived"
+        return emit(args, {"team": team_name, "member": author.name, key: moved},
+                    label + (_fmt_ids(moved) or "nothing"))
+    if action == "prune":
+        hours = 24.0 if args.older_than_h is None else args.older_than_h
+        removed = _todos.prune(team, author.name, older_than_s=hours * 3600,
+                               dry_run=args.dry_run)
+        label = "would prune " if args.dry_run else "pruned "
+        key = "would_prune" if args.dry_run else "pruned"
+        return emit(args, {"team": team_name, "member": author.name, key: removed},
+                    label + (_fmt_ids(removed) or "nothing"))
+    if args.archived:
+        kept = _todos.archive_entries(team, author.name)
+        return emit(args, {"team": team_name, "member": author.name, "archived": kept},
+                    "\n".join(_todo_lines(kept)) or "no archived todos")
+    entries = _todos.load(team, author.name, include_closed=args.show_all)
+    lines = _todo_lines(entries)
+    return emit(args, {"team": team_name, "member": author.name, "todos": entries},
+                "\n".join(lines) or "no todos")
+
+
 def _run_ack(args: argparse.Namespace) -> int:
     if env_of(args).get("HERDR_TEAM_HOOK") == "1":
         raise HerdrTeamError("ack_from_hook", "ack must be run by the member itself, not from a hook", EXIT_REFUSED)
@@ -2486,6 +2655,8 @@ COMMANDS: List[Command] = [
     Command("retract", "retract one of your posts", _seq_only, _run_retract),
     Command("edit", "supersede one of your posts with new text", _add_edit_arguments, _run_edit),
     Command("task", "set your current task headline", _text_only, _run_task),
+    Command("todo", "your own scratchpad: add/list/start/done/drop/clear, plus "
+                    "edit/move/rm/archive/prune", _add_todo_arguments, _run_todo),
     Command("export", "save the whole board to a file (md, json, jsonl, text)", _add_export_arguments, _run_export),
     Command("ack", "acknowledge the briefing and charter, move your cursor past what you have read", _no_arguments, _run_ack),
     Command("wipe", "empty the board: every post moves to the archive (--purge deletes it all, operator only); operator or team manager, asks first", _add_wipe_arguments, _run_wipe),
