@@ -411,11 +411,13 @@ class Row21Reassign(CliRig):
 
 
 class Row22LinkedTeam(CliRig):
-    def test_submitting_into_another_team_without_a_link_is_refused(self):
+    def test_submitting_into_another_team_without_a_manager_is_refused(self):
+        # Links are on by default; delivery goes to the other team's manager,
+        # so a team with none is still refused and nothing is routed.
         self.make_team("beta")
         code, _payload, err = self.as_worker("queue", "submit", "x", "--member", "team:beta")
         self.assertEqual(code, 1)
-        self.assertIn(err["code"], ("link_missing", "cross_team_not_linked"))
+        self.assertEqual(err["code"], "link_no_manager")
         self.assertEqual(S.load(self.ts.session.team("beta")).items, {})   # nothing routed
 
 

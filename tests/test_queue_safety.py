@@ -156,11 +156,12 @@ class EchoAndSeats(CliRig):
 
 
 class CrossTeam(CliRig):
-    def test_cross_team_without_link_refused(self):
-        # A second team exists, no link: the target is refused, never silently routed.
+    def test_cross_team_without_link_still_needs_a_manager(self):
+        # Links are on by default, but delivery goes to the other team's
+        # manager: a team with none is refused, never silently routed.
         self._make_team("beta")
         code, _p, err = self.worker("queue", "submit", "x", "--member", "team:beta")
-        self.assertEqual((code, err["code"]), (1, "link_missing"))
+        self.assertEqual((code, err["code"]), (1, "link_no_manager"))
 
     def test_cross_team_to_self_refused(self):
         code, _p, err = self.worker("queue", "submit", "x", "--member", "team:alpha")

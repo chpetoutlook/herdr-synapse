@@ -158,7 +158,12 @@ def link(session: SessionPaths, a: str, b: str, by: str, note: Optional[str] = N
 
 
 def unlink(session: SessionPaths, a: str, b: str, by: str) -> Link:
-    """Break the link; it stays in the registry as ``broken`` so ``links`` shows the history."""
+    """Break the link; it stays in the registry as ``broken`` so ``links`` shows the history.
+
+    A pair that was never registered is linked by default, so unlinking it
+    records the opt-out as a broken entry instead of refusing: after this,
+    posts across the pair are refused until it is linked again.
+    """
     a, b = validate_team_name(a), validate_team_name(b)
     with store.FileLock(session.links_lock):
         links = load(session)
@@ -172,7 +177,12 @@ def unlink(session: SessionPaths, a: str, b: str, by: str) -> Link:
                 existing.history.append({"at": now_iso(), "by": by, "event": "broken"})
                 _save(session, links)
                 return existing
-    raise HerdrTeamError("link_missing", "{} and {} are not linked; link them with: herdr-synapse link {} {}".format(a, b, a, b), EXIT_REFUSED, {"teams": [a, b]})
+        created = Link(id=link_id(a, b), teams=sorted((a, b)), status=STATUS_BROKEN,
+                       broken_at=now_iso(), broken_by=by,
+                       history=[{"at": now_iso(), "by": by, "event": "broken"}])
+        links.append(created)
+        _save(session, links)
+        return created
 
 
 def break_all_for(session: SessionPaths, team: str, by: str, why: str = "dissolved") -> List[Link]:
@@ -222,7 +232,12 @@ def state(session: SessionPaths, link: Link) -> str:
 
 
 def require_endpoint(session: SessionPaths, team: str, other: str) -> Tuple[Link, List[str], List[str]]:
-    """The active link plus both teams' manager lists, or why not: ``link_missing``, ``link_broken``, ``link_no_manager``.
+    """The active link plus both teams' manager lists, or why not: ``link_broken``, ``link_no_manager``.
+
+    Links are on by default (operator decision, 2026-12-11): a pair with no
+    registry entry is treated as linked, so teams can talk when work actually
+    crosses them without a ``link`` step first. ``unlink`` records a broken
+    entry and is the opt-out -- a pair the operator separated stays refused.
 
     The lists are the authority: any manager of a team may speak for it across
     the link, and a message from the other side is delivered to all of its
@@ -230,7 +245,9 @@ def require_endpoint(session: SessionPaths, team: str, other: str) -> Tuple[Link
     """
     found = find(session, team, other)
     if found is None:
-        raise HerdrTeamError("link_missing", "{} is not linked to {}; the operator links them with: herdr-synapse link {} {}".format(team, other, team, other), EXIT_REFUSED, {"teams": [team, other]})
+        # Default-on: no entry means linked. Nothing is written here; the pair
+        # enters links.json only when someone links or unlinks it explicitly.
+        found = Link(id=link_id(team, other), teams=sorted((team, other)))
     if not found.active:
         raise HerdrTeamError("link_broken", "the link between {} and {} was broken {}; relink with: herdr-synapse link {} {}".format(team, other, found.broken_at or "earlier", team, other), EXIT_REFUSED, {"link": found.id})
     mine = managers_of(session, team)

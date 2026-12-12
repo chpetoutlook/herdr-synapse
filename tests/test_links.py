@@ -166,13 +166,23 @@ class CrossPostTests(Rig):
         self.assertEqual(code, 0, err)
         self.assertEqual(next(r for r in self.board("beta") if r["seq"] == payload["link"]["delivered_seq"])["from"], "human")
 
-    def test_no_link_broken_link_and_a_missing_manager_are_named(self):
+    def test_broken_link_and_a_missing_manager_are_named_and_an_unlinked_pair_posts(self):
         links.unlink(self.ts.session, "alpha", "beta", "human")
         code, _payload, err = self.cli(["post", "--to", "team:beta", "x"], env=self.as_manager())
         self.assertEqual((code, err["code"]), (1, "link_broken"))
+        # Default-on: a pair never registered is linked. gamma has no manager
+        # yet, so the manager rule is what refuses it.
         add_team(self.ts, "gamma", "w8")
         code, _payload, err = self.cli(["post", "--to", "team:gamma", "x"], env=self.as_manager())
-        self.assertEqual((code, err["code"]), (1, "link_missing"))
+        self.assertEqual((code, err["code"], err["team"]), (1, "link_no_manager", "gamma"))
+        set_manager(self.ts, "gamma", "gamma-worker")
+        code, payload, err = self.cli(["post", "--to", "team:gamma", "x"], env=self.as_manager())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(payload["link"]["other_manager"], "gamma-worker")
+        # An explicit unlink is the opt-out: the pair is refused after it.
+        links.unlink(self.ts.session, "alpha", "gamma", "human")
+        code, _payload, err = self.cli(["post", "--to", "team:gamma", "x"], env=self.as_manager())
+        self.assertEqual((code, err["code"]), (1, "link_broken"))
         self.link()
         set_manager(self.ts, "beta", B_MANAGER, False)
         code, _payload, err = self.cli(["post", "--to", "team:beta", "x"], env=self.as_manager())

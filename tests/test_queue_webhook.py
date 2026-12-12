@@ -145,9 +145,13 @@ class LinkedTeamRouting(TwoTeamRig):
         self.assertEqual([i["id"] for i in self.items("beta").values()], [payload["id"]])
 
     def test_an_unlinked_team_is_refused(self):
+        # Links are on by default: the opt-out is an explicit unlink, which
+        # records a broken entry. The prompt is then refused, never rerouted.
+        from herdr_team import links as _links
+        _links.unlink(self.ts.session, "alpha", "beta", "human")
         code, _payload, err = self.manager_cli(["queue", "submit", "x", "--member", "team:beta"])
         self.assertNotEqual(code, 0)
-        self.assertIn(err["code"], ("cross_team_not_linked", "link_missing"))
+        self.assertEqual(err["code"], "link_broken")
 
     def test_a_non_manager_member_cannot_speak_across_a_link(self):
         self.link()
