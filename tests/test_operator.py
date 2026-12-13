@@ -12,7 +12,7 @@ import os
 import unittest
 from unittest import mock
 
-from herdr_team import charter as _charter, identity
+from herdr_team import asks, charter as _charter, identity
 from herdr_team import platform_compat as _compat
 from herdr_team import identity, operator, roster, store
 from herdr_team.errors import HerdrTeamError
@@ -326,6 +326,28 @@ class OperatorCommandTests(unittest.TestCase):
                                        "superuser designate", scope="session")
         self.assertEqual(caught.exception.code, "author_mismatch")
 
+    def test_a_manager_superuser_cannot_grant_itself_operator_authority(self):
+        """A manager/lead is a superuser by office; it may pass that on, not take it."""
+        from herdr_team import cmd_roster
+        from herdr_team.identity import Author
+
+        seat = Author(self.member, "codex", identity.VIA_CLI, True, team=self.state.team_name)
+        seat.superuser = True
+        seat.origin = {"designation_source": "manager_default"}
+        with self.assertRaises(HerdrTeamError) as caught:
+            cmd_roster._refuse_self_grant(seat, [self.member, "another-seat"])
+        self.assertEqual(caught.exception.code, "self_grant_refused")
+        cmd_roster._refuse_self_grant(seat, ["another-seat"])  # passing it on is still allowed
+
+    def test_a_designated_superuser_is_not_hit_by_the_self_grant_guard(self):
+        from herdr_team import cmd_roster
+        from herdr_team.identity import Author
+
+        seat = Author(self.member, "codex", identity.VIA_CLI, True, team=self.state.team_name)
+        seat.superuser = True
+        seat.origin = {"designation_source": "designation"}
+        cmd_roster._refuse_self_grant(seat, [self.member])
+
 
 class DelegatedOrchestrationTests(unittest.TestCase):
     """The whole point of the delegation: an agent building a team end to end."""
@@ -361,6 +383,80 @@ class DelegatedOrchestrationTests(unittest.TestCase):
             audit = ts.layout.team("beta").audit_jsonl.read_text(encoding="utf-8")
             self.assertIn("operator_action", audit)
             self.assertIn("alpha-worker", audit)
+
+
+class RoleDefaultAuthorityTests(unittest.TestCase):
+    """Team leads and managers hold the operator's authority by default (gates).
+
+    Operator instruction 2026-12-12: the roles that coordinate a team are the
+    operator's hands for operator-only governance verbs, without a separate
+    grant. The default is team-scoped, never expires, and is reported as its
+    own source so an audit can tell it from an explicit delegation. It does
+    NOT reclassify a manager as a delegate: ``active`` stays grants-only so
+    the manager lane keeps its own, narrower limits.
+    """
+
+    MANAGER = {"name": "alpha-mgr", "role": "lead", "kind": "codex", "terminal_id": "term_r1",
+               "pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1", "status": "active",
+               "manager": True, "joined_at": "2026-09-04T10:00:00Z"}
+    PLAIN = {"name": "alpha-worker", "role": "worker", "kind": "claude", "terminal_id": "term_w1",
+             "pane_id": "w2:p2", "workspace_id": "w2", "tab_id": "w2:t1", "status": "active",
+             "manager": False, "joined_at": "2026-09-04T10:00:00Z"}
+
+    def setUp(self):
+        self.state = TempState(members=[dict(self.MANAGER), dict(self.PLAIN),
+                                        {"name": "human", "role": "operator", "kind": "human",
+                                         "terminal_id": None, "status": "active"}])
+        self.addCleanup(self.state.cleanup)
+        self.team = self.state.team_name
+
+    def author(self, name):
+        return identity.Author(name, "codex", identity.VIA_CLI, True, team=self.team)
+
+    def test_the_default_names_its_source_and_never_expires(self):
+        grant = operator.role_default(self.state.session, self.team, "alpha-mgr")
+        self.assertIsNotNone(grant)
+        self.assertEqual(grant["source"], "role_default")
+        self.assertIsNone(grant["expires_at"])
+
+    def test_a_plain_member_has_no_default(self):
+        self.assertIsNone(operator.role_default(self.state.session, self.team, "alpha-worker"))
+
+    def test_the_default_is_team_scoped(self):
+        self.assertIsNone(operator.role_default(self.state.session, "other-team", "alpha-mgr"))
+
+    def test_active_stays_grants_only_so_the_manager_lane_survives(self):
+        """The manager lane's classification (search/watch/facts) reads this."""
+        self.assertIsNone(operator.active(self.state.session, self.team, "alpha-mgr"))
+        operator.grant(self.state.session, self.team, "alpha-mgr", ttl_s=0, note="explicit")
+        grant = operator.active(self.state.session, self.team, "alpha-mgr")
+        self.assertEqual(grant["note"], "explicit")
+        self.assertNotEqual(grant.get("source"), "role_default")
+
+    def test_the_human_only_gate_admits_a_manager(self):
+        from herdr_team import cmd_roster
+
+        cmd_roster._human_only(self.state.layout, self.team, self.author("alpha-mgr"), "charter set")
+        with self.assertRaises(HerdrTeamError):
+            cmd_roster._human_only(self.state.layout, self.team, self.author("alpha-worker"), "charter set")
+
+    def test_granting_gate_admits_a_manager_only_inside_its_team(self):
+        from herdr_team import cmd_roster
+
+        cmd_roster._strictly_human(self.state.layout, self.team, self.author("alpha-mgr"),
+                                  "manager add", scope="team")
+        with self.assertRaises(HerdrTeamError):
+            cmd_roster._strictly_human(self.state.layout, self.team, self.author("alpha-mgr"),
+                                      "superuser designate", scope="session")
+        with self.assertRaises(HerdrTeamError):
+            cmd_roster._strictly_human(self.state.layout, self.team, self.author("alpha-worker"),
+                                      "manager add", scope="team")
+
+    def test_a_managers_answer_closes_an_ask(self):
+        rec = {"from": "alpha-mgr", "reply_to": 5}
+        self.assertEqual(asks.answered_by(rec, session=self.state.session, team=self.team), 5)
+        self.assertIsNone(asks.answered_by({"from": "alpha-worker", "reply_to": 5},
+                                           session=self.state.session, team=self.team))
 
 
 if __name__ == "__main__":

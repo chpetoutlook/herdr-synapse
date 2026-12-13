@@ -126,6 +126,11 @@ class Author:
     #: A superuser agent (``herdr-synapse`` superuser kind). Can exercise
     #: operator authority from a harness pane without an operator grant.
     superuser: bool = False
+    #: The seat name a board record's ``from`` line carries when the AUTHORITY
+    #: layer resolved this caller as the operator (a designated superuser
+    #: agent). Authority checks keep reading ``name`` (``human``); readers of
+    #: the board see the agent that wrote the record (W-102).
+    attribution: Optional[str] = None
 
     @property
     def is_human(self) -> bool:
@@ -1093,6 +1098,15 @@ def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict
             author.origin["designation_source"] = "designation"
             author.origin["pane_id"] = current_pane
             author.reason = "designated superuser pane/session"
+        elif member.manager or str(member.role or "").strip().lower() == "lead":
+            # Operator decision 2026-12-11: a team's manager or lead carries
+            # superuser authority by default, with no separate designation.
+            # The source is recorded so the self-grant guard in cmd_roster can
+            # tell this apart from an operator designation, and the audit can too.
+            author.superuser = True
+            author.origin = dict(origin)
+            author.origin["designation_source"] = "manager_default"
+            author.reason = "manager/lead of the team (default superuser)"
         if as_human:
             raise refuse_as_human(layout, author, {"tier": TIER_PANE, "kind": kind})
         return author
@@ -1315,6 +1329,41 @@ def _designated_pane_confirmed(
     return None, reason
 
 
+def _seat_name_for_pane(layout: Layout, pane_id: str, env: Dict[str, str]) -> Optional[str]:
+    """The roster name of the agent seat on ``pane_id``, for a record's from line.
+
+    A designated superuser resolves as the operator for AUTHORITY, but a board
+    record it writes must name the seat it came from (W-102). The name is
+    never taken from the environment alone: it must match a live member bound
+    to this same pane in a team of this session.
+    """
+    from herdr_team import roster as _roster
+
+    wanted_team = env.get("HERDR_TEAM")
+    wanted_name = env.get("HERDR_TEAM_MEMBER")
+    try:
+        team_names = list(layout.session.list_teams())
+    except Exception:  # noqa: BLE001 - attribution is cosmetic, never fatal
+        team_names = []
+    if wanted_team in team_names:
+        team_names.remove(wanted_team)
+        team_names.insert(0, wanted_team)
+    found: Optional[str] = None
+    for team_name in team_names:
+        try:
+            doc = _roster.load_team(layout.team(team_name))
+        except Exception:  # noqa: BLE001 - one unreadable team must not stop the rest
+            continue
+        for member in doc.members:
+            if member.is_human or member.status == "left" or member.pane_id != pane_id:
+                continue
+            if wanted_name and member.name == wanted_name:
+                return member.name
+            if found is None:
+                found = member.name
+    return found
+
+
 def _designated_superuser_author(
     env: Dict[str, str],
     layout: Layout,
@@ -1374,6 +1423,11 @@ def _designated_superuser_author(
     if session_env:
         origin_extra["session_id"] = session_env
     author.origin = origin_extra
+    # W-102: authority stays the operator's (name ``human``); the record's
+    # from line names the seat behind the designation.
+    seat = _seat_name_for_pane(layout, confirmed_pane, env)
+    if seat:
+        author.attribution = seat
     author.reason = "designated superuser pane/session"
     audit(layout, resolved_team, "superuser_action", author,
           {"action": "designated_superuser_pane_session", "pane_id": confirmed_pane,

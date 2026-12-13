@@ -149,6 +149,18 @@ class IdentityAuthorityTests(unittest.TestCase):
     def _resolve(self, env: Dict[str, str]):
         return identity.resolve_author(env, self.ts.layout, self.api, team=self.team, require_server=True)
 
+    def test_a_lead_is_a_superuser_by_default(self) -> None:
+        """Operator decision 2026-12-11: managers and leads carry superuser authority."""
+        author = self._resolve(self._agent_env())
+        self.assertTrue(author.superuser, "the team's lead did not resolve as superuser")
+        self.assertEqual(author.origin.get("designation_source"), "manager_default")
+        self.assertEqual(author.name, "agent-one", "the member identity is kept")
+
+    def test_a_plain_member_is_not_a_superuser(self) -> None:
+        author = self._resolve(self._agent_env(pane_id="wX:p2", session=OTHER_SESSION))
+        self.assertFalse(author.superuser)
+        self.assertNotEqual(author.origin.get("designation_source"), "manager_default")
+
     # ---------------------------------------------------------------- the holes
 
     @unittest.skipUnless(IS_WINDOWS, "the session-id branch is the Windows one")
@@ -814,6 +826,52 @@ class DesignationBeforeTheGatesTests(unittest.TestCase):
         with self.assertRaises(HerdrTeamError) as caught:
             self._resolve(env)
         self.assertEqual(caught.exception.code, "team_required")
+
+
+class CrossTeamAttributionTests(unittest.TestCase):
+    """W-102: a designated superuser's cross-team record names the seat, not human.
+
+    The AUTHORITY layer must keep resolving the seat as the operator (name
+    ``human``) - that is the W-16 design every human-only gate relies on. The
+    RECORD it writes is attributed to the agent seat, so readers of the other
+    team's board see who sent it.
+    """
+
+    PANE = "wX:p1"
+
+    def setUp(self) -> None:
+        members = [
+            {"name": "agent-one", "role": "lead", "kind": "opencode",
+             "terminal_id": "term_wX:p1", "pane_id": "wX:p1", "status": "active"},
+        ]
+        self.ts = TempState(members=members)
+        self.panes = [_pane("wX:p1", agent="opencode", session=SESSION, name="agent-one")]
+        self.api = FakeApi(self.panes)
+        self.api.inside = None
+        from herdr_team import roster as _roster
+        from herdr_team import superuser_designations as _des
+        _roster.create_team(self.ts.layout, "beta")   # the OTHER team: the seat is no member here
+        _des.DesignationRegistry(self.ts.layout.session).designate(
+            pane_id=self.PANE, session_id=SESSION, source="test")
+
+    def tearDown(self) -> None:
+        self.ts.cleanup()
+
+    def test_the_record_names_the_seat_while_authority_stays_the_operator(self) -> None:
+        from herdr_team import cmd_board
+
+        env = self.ts.env_with(
+            HERDR_PANE_ID=self.PANE, HERDR_WORKSPACE_ID="wX", HERDR_TAB_ID="wX:t1",
+            OPENCODE_SESSION_ID=SESSION, HERDR_TEAM="beta", HERDR_TEAM_MEMBER="agent-one",
+        )
+        author = identity._designated_superuser_author(env, self.ts.layout, self.api, "beta")
+        self.assertIsNotNone(author)
+        self.assertEqual(author.name, "human", "the authority layer must keep resolving the operator")
+        self.assertTrue(author.superuser)
+        self.assertEqual(author.attribution, "agent-one")
+        record = cmd_board.build_record(author, ["beta-member"], "note", "cross-team", socket_path=self.ts.layout.socket)
+        self.assertEqual(record["from"], "agent-one", "the from line must name the seat, not human")
+        self.assertEqual(record["from_kind"], "superuser")
 
 
 if __name__ == "__main__":

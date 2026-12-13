@@ -120,6 +120,15 @@ def _human_only(layout: Layout, team: Optional[str], author: Author, action: str
     if getattr(author, "superuser", False):
         audit(layout, team, "superuser_action", author, {"action": action, "resolved": author.name, "via": author.via})
         return
+    if team and getattr(author, "is_member", False) and getattr(author, "verified", False):
+        from herdr_team import operator as _operator
+
+        if _operator.role_default(layout.session, team, author.name) is not None:
+            # The team's lead/manager holds the operator's authority by default
+            # (operator instruction 2026-12-12), team-scoped like every grant.
+            audit(layout, team, "operator_action", author,
+                  {"action": action, "resolved": author.name, "via": author.via, "authority": "role_default"})
+            return
     audit(layout, team, "author_mismatch", author, {"action": action, "resolved": author.name, "via": author.via})
     raise HerdrTeamError("author_mismatch", _identity.authority_refusal(action, author), EXIT_REFUSED, {"action": action, "author": author.name, "via": author.via})
 
@@ -1608,8 +1617,12 @@ def _run_add(args: argparse.Namespace) -> int:
 
 def _add_remove_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("team_pos", metavar="team")
-    parser.add_argument("name")
+    parser.add_argument("name", nargs="?")
     parser.add_argument("--keep-name", dest="keep_name", action="store_true")
+    parser.add_argument("--purge", action="store_true",
+                        help="delete left tombstones instead of removing a live member (never touches a live member)")
+    parser.add_argument("--all", dest="all_left", action="store_true",
+                        help="with --purge: every left member of the team")
 
 
 def _run_remove(args: argparse.Namespace) -> int:
@@ -1619,6 +1632,13 @@ def _run_remove(args: argparse.Namespace) -> int:
     author = _author(args, layout, api, team=team_name)
     _team_ops(layout, team_name, author, "remove")
     check_write_session(args, layout, team_name)
+    if args.purge:
+        result = _roster.Roster(layout, team_name).purge_members(
+            args.name, all_left=args.all_left, reason="purged by {}".format(author.name))
+        payload = {"team": team_name, "purged": result["purged"], "count": result["count"]}
+        return emit(args, payload, "purged {} left member(s) from {}".format(result["count"], team_name))
+    if not args.name:
+        raise UsageError("remove needs a member name (or --purge --all)")
     result = _roster.Roster(layout, team_name).remove_member(api, args.name, keep_name=args.keep_name, reason="removed by {}".format(author.name), socket=os.fspath(layout.socket))
     payload = {"team": team_name, "removed": result["removed"], "tokens_cleared": bool(result["tokens_cleared"]), "name_cleared": bool(result["name_cleared"])}
     return emit(args, payload, "{} removed from {}".format(result["removed"], team_name))
@@ -1782,6 +1802,16 @@ def _strictly_human(layout: Layout, team: str, author: Author, action: str, scop
     if getattr(author, "superuser", False):
         audit(layout, team, "superuser_action", author, {"action": action, "resolved": author.name, "via": author.via})
         return
+    if scope == "team" and getattr(author, "is_member", False) and getattr(author, "verified", False):
+        from herdr_team import operator as _operator
+
+        if _operator.role_default(layout.session, team, author.name) is not None:
+            # A team's lead/manager holds the operator's authority by default
+            # (operator instruction 2026-12-12). It stays team-scoped: naming a
+            # session-wide superuser is ``scope="session"`` and still refused.
+            audit(layout, team, "operator_action", author,
+                  {"action": action, "resolved": author.name, "via": author.via, "authority": "role_default"})
+            return
     audit(layout, team, "author_mismatch", author, {"action": action, "resolved": author.name, "via": author.via})
     raise HerdrTeamError(
         "author_mismatch",
@@ -1789,6 +1819,40 @@ def _strictly_human(layout: Layout, team: str, author: Author, action: str, scop
         EXIT_REFUSED,
         {"action": action, "author": author.name, "via": author.via},
     )
+
+
+def _manager_of(layout: Layout, team: str, author: Author) -> bool:
+    """Is ``author`` a verified member of ``team`` carrying its manager flag?"""
+    if not getattr(author, "is_member", False) or not getattr(author, "verified", False):
+        return False
+    if getattr(author, "team", None) != team:
+        return False
+    try:
+        doc = _roster.load_team(layout.team(team))
+    except HerdrTeamError:
+        return False
+    member = next((m for m in doc.members if m.name == author.name), None)
+    return bool(member is not None and member.manager)
+
+
+def _superuser_authority(layout: Layout, team: str, author: Author, action: str, session_scope: bool) -> None:
+    """The superuser designation gate.
+
+    Operator delegation policy (2026-12-11): a per-team designation is the
+    team's own business, and a global one is delegated too -- the team's
+    manager or its operator-grant holder may make either. The grant records who
+    acted (``manager_action`` / ``operator_action`` with ``delegated``), so the
+    chain back to the operator stays visible. ``_strictly_human`` remains the
+    fallback for every other caller and scope.
+    """
+    if _manager_of(layout, team, author):
+        audit(layout, team, "manager_action", author, {"action": action, "resolved": author.name, "via": author.via})
+        return
+    if session_scope and _identity.is_operator_delegate(author, team):
+        audit(layout, team, "operator_action", author,
+              {"action": action, "resolved": author.name, "via": author.via, "delegated": True})
+        return
+    _strictly_human(layout, team, author, action, scope="session" if session_scope else "team")
 
 
 def _grant_to_one(doc: Any, member: Any, layout: Any, team_name: str, author: Any, args: Any, ttl_s: int) -> int:
@@ -1880,12 +1944,11 @@ def _run_superuser(args: argparse.Namespace) -> int:
         return emit(args, {"team": team_name, "designations": entries, "mirror": mirror},
                     lambda: _render_designations(entries))
 
-    # Designate or revoke require operator authority. A per-team designation is
-    # the team's own business, so the team's delegate may make it; a global one
-    # names a pane with authority across the session, and that stays the
-    # operator's.
-    _strictly_human(layout, team_name, author, "superuser {}".format(action),
-                    scope="session" if getattr(args, "global_designation", False) else "team")
+    # Designate or revoke require operator authority. Under the operator
+    # delegation policy a team's manager or operator-grant holder may make it,
+    # per-team or global; _superuser_authority records which authority acted.
+    _superuser_authority(layout, team_name, author, "superuser {}".format(action),
+                         bool(getattr(args, "global_designation", False)))
     check_write_session(args, layout, team_name)
 
     # The mirror path the daemon reads for ask-reroute: per-team, or the
@@ -1934,7 +1997,19 @@ def _run_superuser(args: argparse.Namespace) -> int:
             "designated_by": author.name,
             "designated_at": _time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        mirror_path.write_text(json.dumps(designation, indent=2), encoding="utf-8")
+        # The mirror holds every designated pane, not just the last one: a
+        # second designation used to overwrite the first. One entry per pane;
+        # a single entry is still written in the old object shape.
+        mirror_entries: List[Dict[str, Any]] = []
+        try:
+            if mirror_path.is_file():
+                mirror_entries = _superuser_designations.mirror_entries(
+                    json.loads(mirror_path.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError):
+            mirror_entries = []
+        mirror_entries = [e for e in mirror_entries if e.get("pane") != args.pane] + [designation]
+        mirror_path.write_text(
+            json.dumps(_superuser_designations.mirror_doc(mirror_entries), indent=2), encoding="utf-8")
         scope = "Global superuser" if getattr(args, "global_designation", False) else "Pane"
         _roster.append_system_record(
             layout.team(team_name), "superuser_designated",
@@ -1961,7 +2036,17 @@ def _run_superuser(args: argparse.Namespace) -> int:
             raise UsageError("pass --pane or --principal")
         revoked = registry.revoke(pane_id=args.pane)
         if mirror_path.exists():
-            mirror_path.unlink()
+            # Drop only this pane; the other designated panes stay.
+            try:
+                left = [e for e in _superuser_designations.mirror_entries(
+                    json.loads(mirror_path.read_text(encoding="utf-8"))) if e.get("pane") != args.pane]
+            except (json.JSONDecodeError, OSError):
+                left = []
+            if left:
+                mirror_path.write_text(
+                    json.dumps(_superuser_designations.mirror_doc(left), indent=2), encoding="utf-8")
+            else:
+                mirror_path.unlink()
         _roster.append_system_record(
             layout.team(team_name), "superuser_designated",
             "Pane {} revoked superuser by {}".format(args.pane, author.name),
@@ -1988,17 +2073,42 @@ def _render_designations(entries: List[Dict[str, Any]]) -> str:
 
 
 def _read_designation_mirror(layout: Layout, team_name: str) -> Optional[Dict[str, Any]]:
-    """The daemon-side mirror file, if one is present (ask-reroute source)."""
+    """The daemon-side mirror file, if one is present (ask-reroute source).
+
+    The file may hold several designated panes; the display keeps the old
+    single-entry shape and shows the first.
+    """
     for path in (layout.session.root / "superuser-designation.json",
                  layout.team(team_name).root / "superuser-designation.json"):
         try:
             if path.is_file():
-                doc = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(doc, dict):
-                    return dict(doc, path=os.fspath(path))
+                entries = _superuser_designations.mirror_entries(
+                    json.loads(path.read_text(encoding="utf-8")))
+                if entries:
+                    return dict(entries[0], path=os.fspath(path))
         except (json.JSONDecodeError, OSError):
             continue
     return None
+
+
+def _refuse_self_grant(author: Author, names: List[str]) -> None:
+    """A superuser by office cannot grant operator authority to itself.
+
+    A team's manager or lead is a superuser by default (operator decision
+    2026-12-11), so it may pass authority on -- but taking it for oneself is
+    the one step that would make the delegation self-rooting. A designated
+    superuser or an operator delegate is not refused here: the first is an
+    operator act already, the second is handled by _strictly_human.
+    """
+    origin = getattr(author, "origin", None) or {}
+    if origin.get("designation_source") != "manager_default":
+        return
+    if author.name in names:
+        raise HerdrTeamError(
+            "self_grant_refused",
+            "{} is a superuser by office (manager/lead) and cannot grant operator authority to itself".format(author.name),
+            EXIT_REFUSED, {"author": author.name, "names": names},
+        )
 
 
 def _run_operator(args: argparse.Namespace) -> int:
@@ -2067,6 +2177,7 @@ def _run_operator(args: argparse.Namespace) -> int:
     if args.all:
         if not agent_members:
             raise UsageError("team has no agent members to grant to")
+        _refuse_self_grant(author, [m.name for m in agent_members])
         return _grant_to_all(doc, agent_members, layout, team_name, author, args, ttl_s)
     else:
         if not args.member:
@@ -2075,6 +2186,7 @@ def _run_operator(args: argparse.Namespace) -> int:
         if member is None or member.is_human or member.status == "left":
             raise HerdrTeamError("member_not_found", "{!r} is not an agent member of team {!r}".format(args.member, team_name), EXIT_REFUSED,
                                  {"name": args.member, "team": team_name, "roster": doc.names()})
+        _refuse_self_grant(author, [member.name])
         return _grant_to_one(doc, member, layout, team_name, author, args, ttl_s)
 
 
@@ -2684,6 +2796,11 @@ def _run_me(args: argparse.Namespace) -> int:
     from herdr_team import cmd_whiteboard as _whiteboard
 
     payload["whiteboard"] = _whiteboard.switch_view(layout.session, team_paths, doc)
+    from herdr_team import todos as _todos
+
+    # The member's own scratchpad: a step list for self-organisation, never a
+    # work ledger (see herdr_team.todos). Shown only when it is not empty.
+    payload["todos"] = _todos.summary(team_paths, author.name)
     from herdr_team import work as _work
     from herdr_team import work_store as _ws
 
@@ -2788,7 +2905,14 @@ def _who_payload(args: argparse.Namespace, layout: Layout, api: Any, team_name: 
     for m in members:
         name = str(m.get("name"))
         cursor = int((cursors.get(name) or {}).get("seq", 0))
-        m["unread"] = sum(1 for r in records if r["seq"] > cursor and r.get("from") != name and addressed_to(r, name, False))
+        unread = [r for r in records if r["seq"] > cursor and r.get("from") != name and addressed_to(r, name, False)]
+        m["unread"] = len(unread)
+        if unread:
+            # The count says a seat is behind; the age says whether it is a
+            # burst it will drain or a day it stopped reading.
+            stamps = [s for s in (_daemon._parse_iso(r.get("ts")) for r in unread) if s is not None]
+            if stamps:
+                m["unread_oldest_age_s"] = int(max(0.0, _time.time() - min(stamps)))
         if not m.get("last_headline"):
             task = read_task(team_paths, name) if _paths.FILE_STEM_RE.match(name) else None
             if task:
@@ -3090,7 +3214,7 @@ def _no_arguments(parser: argparse.ArgumentParser) -> None:
 COMMANDS: List[Command] = [
     Command("create", "form a team from live agents (--member/--from-workspace) or fresh panes (--new --spawn)", _add_create_arguments, _run_create),
     Command("add", "add one live agent to a team", _add_add_arguments, _run_add),
-    Command("remove", "remove a member (operator-authorized; tokens and label cleared, tombstone kept)", _add_remove_arguments, _run_remove),
+    Command("remove", "remove a member (operator-authorized; tokens and label cleared, tombstone kept); --purge drops left tombstones", _add_remove_arguments, _run_remove),
     Command("leave", "leave your team (from a member pane)", _no_arguments, _run_leave),
     Command("bind", "re-attach a missing member to a live agent", _add_bind_arguments, _run_bind),
     Command("resume", "reopen a member's own harness session in this pane (human only)", _add_resume_arguments, _run_resume),
