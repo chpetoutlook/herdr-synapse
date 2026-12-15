@@ -303,6 +303,41 @@ def _team_label(team) -> str:
     return "team:{}".format(name)
 
 
+def item_type_labels(item: W.Item) -> List[str]:
+    """The bead labels for an item's task type and fill (item_type, W-225).
+
+    One label per fact: ``task_type:<t>``, ``fill_role:<r>`` (sorted), and
+    ``fill_team:<t>``. Sorted so the same item always yields the same list.
+    """
+    out: List[str] = []
+    if getattr(item, "task_type", None):
+        out.append("task_type:{}".format(item.task_type))
+    fill = item.fill if isinstance(getattr(item, "fill", None), dict) else {}
+    if str(fill.get("by") or "open") == "role":
+        for role in sorted({str(r) for r in (fill.get("roles") or []) if r}):
+            out.append("fill_role:{}".format(role))
+    if fill.get("team"):
+        out.append("fill_team:{}".format(fill.get("team")))
+    return out
+
+
+def item_type_label_divergence(item: W.Item, labels: Iterable[str]) -> List[str]:
+    """The disagreements between an item and its bead labels (empty = clean).
+
+    The comparison is on SETS: a missing label, an extra one, or a duplicate is
+    a divergence - a bead with two ``task_type:`` labels says two things.
+    """
+    want = set(item_type_labels(item))
+    have = [str(l) for l in labels or [] if str(l).startswith(("task_type:", "fill_role:", "fill_team:"))]
+    out: List[str] = []
+    for label, count in {l: have.count(l) for l in set(have)}.items():
+        if count > 1:
+            out.append("duplicate {}".format(label))
+    if set(have) != want:
+        out.append("bead {} != item {}".format(sorted(set(have)), sorted(want)))
+    return out
+
+
 def _status_to_beads(status: str) -> str:
     mapping = {
         W.STATUS_OPEN: "open",
@@ -412,7 +447,7 @@ class BeadsWorkStore(WorkStore):
         # the child's own id is the one that is not the epic.
         return next((x for x in work_labels if x != epic_id), work_labels[-1])
 
-    def _bead_to_item(self, bead: dict, team, bead_to_w: Optional[Dict[str, str]] = None) -> W.Item:
+    def _bead_to_item(self, bead: dict, team, bead_to_w: Optional[Dict[str, str]] = None) -> Optional[W.Item]:
         """Convert a bead JSON dict to a W.Item for Tier 3."""
         bead_id = bead.get("id", "")
         title = bead.get("title", "")
@@ -470,13 +505,41 @@ class BeadsWorkStore(WorkStore):
             if other_w and other_w != (w_id or bead.get("id")):
                 deps.append(other_w)
 
+        rank: Optional[int] = None
+        for label in bead.get("labels") or []:
+            if isinstance(label, str) and label.startswith("synapse-rank:"):
+                try:
+                    rank = int(label.split(":", 1)[1])
+                except ValueError:
+                    rank = None
+                break
+
+        # A bead with no work id is not a herdr work item. It is beads-side
+        # bookkeeping -- a mint epic, a manual row, a container for rows that
+        # are -- and keying it by its raw bead id projected it into the work
+        # list under an id the work-id grammar rejects, so `work ready`
+        # advertised it while `work claim`/`work show` refused it (RC=2,
+        # "a work id looks like W-4"). Measured 2026-12-13 on team git: 355
+        # team-labelled beads, 354 carrying synapse-work-id, exactly 1 not --
+        # demolith-py6u, the epic Git-Executor created 2026-12-12 to hold the
+        # 25 provenance-repair beads (W-554..W-583) as dependents under the
+        # GIT-PLAN-RULING-MINT-20261211-0340 ruling, whose own description
+        # says "Dry-run only - operator applies". Six projection sites in
+        # this file already carry this guard; the ones below did not, so one
+        # bead read as work in one path and as nothing in another. None is
+        # the refusal every caller of this projection already handles.
+        if not w_id:
+            return None
+
         item = W.Item(
-            id=w_id or bead_id,
+            id=w_id,
             title=title,
             requester=bead.get("created_by", "human"),
             created_at=created_at,
             brief=brief,
             owner=owner,
+            priority=_priority_of_bead(bead),
+            rank=rank,
             deps=deps,
             review_by=[label.split(":", 1)[1].strip()
                        for label in (bead.get("labels") or [])
@@ -529,6 +592,8 @@ class BeadsWorkStore(WorkStore):
             # single-item detail paths (R2 §5 "Performance"). Doing it here makes
             # work list / verify / show pay one bd round-trip per bead.
             item = self._bead_to_item(bead, team, bead_to_w)
+            if item is None:
+                continue
             items[item.id] = item
         return items or None
 
@@ -669,6 +734,8 @@ class BeadsWorkStore(WorkStore):
                         items = {}
                         for bead in beads:
                             item = self._bead_to_item(bead, team)
+                            if item is None:
+                                continue
                             items[item.id] = item
                         if items:
                             return [i for i in W.sorted_items(items) if W.is_ready(i, items)]
@@ -688,6 +755,8 @@ class BeadsWorkStore(WorkStore):
                         items = {}
                         for bead in beads:
                             item = self._bead_to_item(bead, team)
+                            if item is None:
+                                continue
                             items[item.id] = item
                         if items:
                             return [i for i in W.sorted_items(items) if i.status == W.STATUS_BLOCKED]
@@ -739,6 +808,10 @@ class BeadsWorkStore(WorkStore):
         desc = _make_description(item)
         args = ["create", item.title, "--description", desc, "--label", label,
                 "--label", "synapse-work-id:{}".format(item.id)]
+        for extra in item_type_labels(item):
+            args += ["--label", extra]
+        if W.priority_of(item) != W.DEFAULT_PRIORITY:
+            args += ["--priority", str(W.priority_of(item))]
         if getattr(item, "run", None):
             slug = str(item.run)
             if slug.startswith("run:"):
@@ -1754,6 +1827,8 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
             "beads_native": native_enabled(team),
             "cache_fresh": True,
             "stale_items": [],
+            "unprojected": [],
+            "unprojected_count": 0,
         }
 
         if not self.available(team):
@@ -1817,6 +1892,11 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                         break
 
             # Compare each bead
+            # W-647: a team-labelled bead with no `synapse-work-id:` label is
+            # unprojectable, so it never reaches the comparison below. `total`
+            # already counts it; collecting the names here is what stops the
+            # skip from being silent.
+            unprojected: List[Dict[str, Any]] = []
             for bead in beads:
                 # Get W-N ID from label
                 w_id = None
@@ -1826,6 +1906,10 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                         break
 
                 if not w_id:
+                    unprojected.append({
+                        "bead_id": bead.get("id"),
+                        "title": str(bead.get("title") or "")[:120],
+                    })
                     continue  # No matching JSON item
 
                 # Find JSON item
@@ -1929,6 +2013,13 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                     result["divergent"] += 1
                     result["critical"] += 1
 
+            # W-647: name the beads this run could not project. Without this,
+            # `total` counts a row that no divergence, no residue class and no
+            # cache comparison ever mentions -- the invisible phantom.
+            result["unprojected"] = unprojected[:10]
+            result["unprojected_truncated"] = len(unprojected) > 10
+            result["unprojected_count"] = len(unprojected)
+
             # Advisory residue check (F-8): gate/label/tracker/probe clutter that
             # work-item comparison cannot see. Never changes divergence counts.
             try:
@@ -1953,6 +2044,8 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                         if not isinstance(bead, dict):
                             continue
                         nitem = self._bead_to_item(bead, team, bead_to_wid)
+                        if nitem is None:
+                            continue
                         native_items[nitem.id] = nitem
                     cache_items = W.load(team)
                     stale = []
@@ -2083,6 +2176,7 @@ class Tier4ParallelWorkStore(BeadsWorkStore):
                 "beads_native": result.get("beads_native", False),
                 "cache_fresh": result.get("cache_fresh", True),
                 "stale_items": result.get("stale_items", []),
+                "unprojected_count": result.get("unprojected_count", 0),
             }
             _store.write_json(verify_file, state)
             # The live file is overwritten on every run, so a count quoted in a
@@ -2388,9 +2482,11 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
         # proposed field.
         # W-58: also carry brief_panel_members so a native read can reconstruct
         # the brief panel at creation.
-        fields = sorted(k for k in ("title", "brief", "deps", "review_by", "brief_panel_members") if event.get(k) is not None)
+        fields = sorted(k for k in ("title", "brief", "deps", "review_by", "brief_panel_members", "priority") if event.get(k) is not None)
         parts = ["UPDATE: fields={} title={} by={} at={}".format(
             _nlist(fields) or "-", _nf(event, "title") or "-", by, at)]
+        if event.get("priority") is not None:
+            parts.append("priority={}".format(event["priority"]))
         if event.get("proposed_brief") is not None:
             # proposed_brief is a dict; serialize compactly for the comment.
             import json
@@ -2406,6 +2502,20 @@ def _native_comment(event: Dict[str, Any], actor: str) -> Optional[str]:
             import json
             parts.append("brief_panel_dispositions={}".format(json.dumps(event["brief_panel_dispositions"], separators=(",", ":"))))
         return " ".join(parts)
+    if op == W.OP_REF:
+        # A cross-team reference is herdr-local metadata with provenance; the
+        # bead comment is what carries it across a native rebuild (W-144).
+        ref = event.get("ref") if isinstance(event.get("ref"), dict) else {}
+        return "REF: action={} team={} id={} role={} by={} at={}".format(
+            event.get("action") or "add", _nf(ref, "team") or "-", _nf(ref, "id") or "-",
+            _nf(ref, "role") or "-", by, at)
+    if op == W.OP_NOTE:
+        # An annotation, not movement: the comment carries the text so a native
+        # read and a rebuild can both reconstruct it. Escaped like a summary so
+        # free text cannot impersonate a structured token.
+        line = "NOTE: {}: {}".format(by, _nescape(_nf(event, "text") or ""))
+        refs = _nlist(event.get("refs"))
+        return line + ("\nrefs: {}".format(refs) if refs else "")
     if op == W.OP_SETTLE:
         # ATTEMPT #<n> must use the attempt number (event["n"]), not the member
         # generation (event["gen"]). The parser keys attempts by this n; using
@@ -2612,6 +2722,14 @@ def _bead_native_status(team, bead: Dict[str, Any], inline_comments: bool = Fals
     return parse_native_comments(comments).get("status")
 
 
+def _priority_of_bead(bead: Dict[str, Any]) -> int:
+    """The bead's rank on the 0-4 scale, or the default when absent or unreadable."""
+    value = bead.get("priority") if isinstance(bead, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return W.DEFAULT_PRIORITY
+    return min(max(value, W.PRIORITIES[0]), W.PRIORITIES[-1])
+
+
 def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Optional[str]:
     """CC-01: bead mutation + structured comment as one logical event.
 
@@ -2635,7 +2753,8 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             epic=event.get("epic"), run=event.get("run"),
             brief={k: str(v) for k, v in (event.get("brief") or {}).items()
                    if k in W.BRIEF_FIELDS and v},
-            brief_panel_members=list(event.get("brief_panel_members") or []))
+            brief_panel_members=list(event.get("brief_panel_members") or []),
+            task_type=event.get("task_type"), fill=dict(event.get("fill") or {}))
         bead_id = BeadsWorkStore().add_mirror(team, item) or ""
         for reviewer in (event.get("review_by") or []):
             _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
@@ -2757,6 +2876,12 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             rc, out, err = _run_bd(["update", bead_id, "--title", str(event["title"])], db_path=db)
             if rc != 0:
                 raise NativeWriteError("update title failed for {}: {}".format(wid, (err or out)[:200]))
+        if event.get("priority") is not None:
+            # The rank is a property of the bead too, so a native read must see
+            # the same value the cache was just given.
+            rc, out, err = _run_bd(["update", bead_id, "--priority", str(event["priority"])], db_path=db)
+            if rc != 0:
+                raise NativeWriteError("update priority failed for {}: {}".format(wid, (err or out)[:200]))
         brief = event.get("brief")
         if isinstance(brief, dict) and brief:
             # A brief edit is a MERGE (work._apply: keys in the event win, the
@@ -2815,6 +2940,23 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
         #
         # Guarded on the KEY being present: an owner-only update omits review_by
         # and must never be read as "no reviewers left".
+        if "rank" in event:
+            # The order of operations survives the bead: a synapse-rank: label
+            # is replaced (not appended) exactly like the reviewer labels, so a
+            # native rebuild reads the same rank back. No bead status change.
+            wanted_rank = event.get("rank")
+            current_labels = _native_bead_labels(team, bead_id)
+            have_rank = {lab.split(":", 1)[1] for lab in current_labels
+                         if isinstance(lab, str) and lab.startswith("synapse-rank:")}
+            if isinstance(wanted_rank, int) and not isinstance(wanted_rank, bool):
+                if have_rank != {str(wanted_rank)}:
+                    for old in sorted(have_rank - {str(wanted_rank)}):
+                        _run_bd(["label", "remove", bead_id, "synapse-rank:{}".format(old)], db_path=db)
+                    if str(wanted_rank) not in have_rank:
+                        _run_bd(["label", "add", bead_id, "synapse-rank:{}".format(wanted_rank)], db_path=db)
+            else:
+                for old in sorted(have_rank):
+                    _run_bd(["label", "remove", bead_id, "synapse-rank:{}".format(old)], db_path=db)
         if "review_by" in event:
             wanted = {str(r) for r in (event.get("review_by") or []) if r}
             current_labels = _native_bead_labels(team, bead_id)
@@ -3017,17 +3159,36 @@ def _colon_value(text: str, key: str) -> Optional[str]:
 def _split_list_value(text: str, key: str) -> Optional[str]:
     """Read a semicolon-separated list token (delimiters are part of the value).
 
-    Uses a lookahead to find the LAST occurrence (the real structured token at
-    end of line), not an impersonated token in the free-text summary field.
+    Two patterns, tried in order, because an escaped token and a legacy
+    unescaped one need different rules:
+
+    1. The structured shape. The real token ends at the next ``word=`` or end
+       of line, so a free-text field that merely *mentions* this token name is
+       not mistaken for it. The writer percent-escapes whitespace, ``;`` and
+       ``%`` (``_nlist``), so an escaped value is one non-space run and this
+       pattern always terminates on it.
+    2. The legacy shape. Old comments carry the value raw, so its prose runs
+       past the next word and pattern 1 finds no boundary at all -- which used
+       to make the reader return nothing for a field it can still partly read.
+       The token is then its first non-space run, the documented legacy limit
+       (see ``LegacyDataLimitTests``): the first word survives instead of the
+       whole field silently vanishing.
+
+    A literal ``;`` stays inside the run under both patterns; only
+    ``_split_items`` treats ``;`` as a separator, which is the rest of that
+    documented limit.
     """
-    # Pattern matches key=value up to the next key= or end of line.
-    # This mirrors _split_tail's lookahead but for list-valued tokens.
-    pattern = r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)"
-    m = re.search(pattern, text or "")
-    if not m:
-        return None
-    value = m.group(1).strip()
-    return None if value in ("", "-") else value
+    for pattern in (
+        # Structured: up to the next ``word=`` or end of line.
+        r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)",
+        # Legacy fallback: the first non-space run, so prose still yields a word.
+        r"(?:^|[\s;])" + re.escape(key) + r"=([^\s]*)",
+    ):
+        m = re.search(pattern, text or "")
+        if m:
+            value = m.group(1).strip()
+            return None if value in ("", "-") else value
+    return None
 
 
 def _split_items(value: Optional[str]) -> List[str]:
@@ -3059,15 +3220,19 @@ _LIFECYCLE_PREFIXES = (
     "REVIEW REQUESTED:", "REVIEW APPROVED:", "REVIEW CHANGES:",
     "RULING:", "BLOCKED:", "UNBLOCKED:",
     "CLOSED:", "REOPENED:", "CANCELLED:",
+    # A note is activity: it bumps the row clock in replay (updated_at) and must
+    # do the same in reconstruction, or the quiet lane reads two different ages
+    # depending on the backend.
+    "NOTE:",
 )
 
 
 def parse_native_comments(comments: Any) -> Dict[str, Any]:
     """Parse §4.2 structured comments into reconstruction fields (R2 §5)."""
     out: Dict[str, Any] = {
-        "attempts": [], "reviews": [], "rulings": [], "history": [],
+        "attempts": [], "reviews": [], "rulings": [], "history": [], "notes": [], "refs": [],
         "review_by": [], "block_reason": None, "blocked_from": None,
-        "submissions": 0, "closed": False, "status": None,
+        "submissions": 0, "closed": False, "status": None, "priority": None,
     }
     rows = comments if isinstance(comments, list) else []
     for row in sorted(rows, key=lambda c: str(c.get("created_at") or "") if isinstance(c, dict) else ""):
@@ -3102,6 +3267,12 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                         out["rev"] = int(rv)
                     except Exception:
                         out["rev"] = 0
+                pv = _split_value(line, "priority")
+                if pv:
+                    try:
+                        out["priority"] = int(pv)
+                    except Exception:
+                        out["priority"] = None
                 # W-58: parse brief_panel_members and brief_panel_dispositions from
                 # UPDATE comments so a native read reconstructs the panel state.
                 bpm_match = re.search(r"(?:^|[\s;])brief_panel_members=(\[.*?\])(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)", line)
@@ -3251,6 +3422,34 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                     if _val:
                         hist[_field] = _nunescape(_val)
                 out["history"].append(hist)
+            elif line.startswith("REF: "):
+                # A cross-team reference (W-144): keep (team, id, role) with
+                # its provenance; a remove drops exactly that pair.
+                action = _split_value(line, "action") or "add"
+                ref_team = _split_value(line, "team")
+                ref_id = _split_value(line, "id")
+                if ref_team and ref_id and ref_team != "-" and ref_id != "-":
+                    if action == "remove":
+                        out["refs"] = [r for r in out["refs"]
+                                       if not (r.get("team") == ref_team and r.get("id") == ref_id)]
+                    elif not any(r.get("team") == ref_team and r.get("id") == ref_id for r in out["refs"]):
+                        role = _split_value(line, "role")
+                        out["refs"].append({"team": ref_team, "id": ref_id,
+                                            "role": role if role and role != "-" else "informs",
+                                            "added_by": by, "added_at": at})
+            elif line.startswith("NOTE: "):
+                # An annotation: author and text from the line itself (the row
+                # author is the mirror's actor, not the note's), refs from the
+                # second line. Positional numbering happens at the end.
+                body = line[len("NOTE: "):]
+                note_author, sep, note_text = body.partition(": ")
+                if sep and note_text:
+                    refs: List[str] = []
+                    for extra in text.splitlines()[1:]:
+                        if extra.startswith("refs: "):
+                            refs = [r.strip() for r in extra[len("refs: "):].split(",") if r.strip()]
+                    out["notes"].append({"at": at, "by": _nunescape(note_author),
+                                         "text": _nunescape(note_text), "refs": refs})
         except (ValueError, TypeError):
             continue  # malformed line: skip, never fail the read
     # Derive a status when no explicit status comment exists. This is the
@@ -3294,6 +3493,11 @@ def parse_native_comments(comments: Any) -> Dict[str, Any]:
                 # closed bead with no state and no verdict is genuinely done.
             elif out["attempts"]:
                 out["status"] = W.STATUS_IN_PROGRESS
+    # Number notes positionally over the sorted comment order: the number is a
+    # display handle, never identity, and the rebuild numbers the same list the
+    # same way.
+    for index, note in enumerate(out["notes"], 1):
+        note["n"] = index
     return out
 
 
@@ -3311,6 +3515,9 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     if not isinstance(bead, dict):
         return None
     base = BeadsWorkStore()._bead_to_item(bead, team, bead_to_w or {})
+    if base is None:
+        # the projection refused it: a bead with no work id, not a work item
+        return None
     bead_id = str(bead.get("id") or "")
     db = get_db_path(team)
 
@@ -3389,6 +3596,14 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
             except Exception:
                 comments = []
     parsed = parse_native_comments(comments)
+    # Notes travel with the reconstruction so a native read (which never
+    # replays work.jsonl) still sees them. Numbered positionally by the parser.
+    base.notes = [dict(note) for note in (parsed.get("notes") or [])]
+    if parsed.get("priority") is not None:
+        # The bead row carries the rank natively; the comment is the fallback
+        # when a row was read without it.
+        base.priority = W.priority_of({"priority": parsed["priority"]})
+    base.refs = [dict(ref) for ref in (parsed.get("refs") or [])]
     # A `bd comments add` does not bump the bead's `updated_at` (probed
     # 2026-12-05), so an item whose only recent movement is a lifecycle comment
     # read as hours quiet and the daemon nudged it on a loop (W-425 "quiet for
@@ -3460,6 +3675,20 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     base.reviews = parsed["reviews"]
     base.rulings = parsed["rulings"]
     base.history = parsed["history"]
+    # item_type (W-228 read side): the labels written by mirror_add are the
+    # authoritative copy in native mode - reconstruct the fields from them.
+    labels = [str(l) for l in (bead.get("labels") or [])]
+    base.task_type = next((l.split(":", 1)[1] for l in labels if l.startswith("task_type:") and l.split(":", 1)[1]), None)
+    roles = sorted({l.split(":", 1)[1] for l in labels if l.startswith("fill_role:") and l.split(":", 1)[1]})
+    team_scope = next((l.split(":", 1)[1] for l in labels if l.startswith("fill_team:") and l.split(":", 1)[1]), None)
+    fill: Dict[str, Any] = {}
+    if roles:
+        fill = {"by": "role", "roles": roles}
+    elif team_scope:
+        fill = {"by": "open"}
+    if team_scope:
+        fill["team"] = team_scope
+    base.fill = fill
     return base
 
 
@@ -3527,6 +3756,17 @@ def _replay_events(item) -> List[Dict[str, Any]]:
         elif h.get("op") == "unblocked":
             history.append({"op": W.OP_UNBLOCK, "id": item.id,
                             "at": h.get("at"), "by": h.get("by")})
+    # The rank is not in the bead's structured history, but a rebuilt cache must
+    # keep it or the queue silently reverts to the default.
+    if getattr(item, "priority", W.DEFAULT_PRIORITY) != W.DEFAULT_PRIORITY:
+        history.append({"op": W.OP_UPDATE, "id": item.id, "priority": item.priority,
+                        "by": "beads-rebuild", "at": item.updated_at or ""})
+    # Notes are history too: a rebuild that drops them leaves the ledger without
+    # the annotations the bead still carries.
+    for note in getattr(item, "notes", None) or []:
+        history.append({"op": W.OP_NOTE, "id": item.id,
+                        "text": note.get("text"), "refs": note.get("refs") or [],
+                        "by": note.get("by"), "at": note.get("at")})
     # Stable sort: equal timestamps keep the emission order above, so a claim
     # and its own settle at the same instant still replay in that order. An
     # event with no timestamp sorts first, which is what an un-dated claim
@@ -3750,7 +3990,7 @@ def rebuild_cache(team) -> Dict[str, Any]:
         carry_from = 0
     db = get_db_path(team)
     label = _team_label(team)
-    rc, out, err = _run_bd(["list", "--label", label, "--all", "--json", "-n", "0"], db_path=db)
+    rc, out, err = _run_bd(["list", "--label", label, "--all", "--json", "--include-comments", "-n", "0"], db_path=db)
     if rc != 0 or not out:
         raise NativeWriteError("beads list failed: {}".format(err))
     try:
@@ -3896,6 +4136,8 @@ def load_beads_for_nudges(team):
     items: Dict[str, W.Item] = {}
     for bead in beads:
         item = store._bead_to_item(bead, team, bead_to_w)
+        if item is None:
+            continue
         items[item.id] = item
     if not items:
         return None

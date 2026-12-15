@@ -29,8 +29,9 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from herdr_team import links as _links
 from herdr_team import roster as _roster
 from herdr_team import store
 from herdr_team import work as W
@@ -285,18 +286,85 @@ def _members(doc: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {str(m.get("name")): m for m in agent_members(doc, include_left=True)}
 
 
-def _can_manage(author: Author, item: Optional[W.Item], doc: Dict[str, Any]) -> bool:
+def _can_manage(author: Author, item: Optional[W.Item], doc: Dict[str, Any], members_ok: bool = False) -> bool:
     if author.trusted_human or getattr(author, "operator", False):
         return True
     if not author.is_member or not author.verified:
         return False
+    if members_ok:
+        # Operator policy (2026-12-10): every verified member may dispatch work,
+        # not only the requester or a manager. Opt-in per surface, so the verbs
+        # that decide or close stay narrow.
+        return True
     if item is not None and author.name == item.requester:
         return True
     return author.name in _managers(doc)
 
 
-def _require_manage(layout: Any, team_name: str, author: Author, item: Optional[W.Item], doc: Dict[str, Any], action: str) -> None:
-    if _can_manage(author, item, doc):
+#: work verbs that may cross a team boundary, and their vocabulary feature (WC-4).
+CROSS_TEAM_FEATURES = {
+    "add": "work-add", "assign": "work-assign", "rule": "work-rule",
+    "update": "work-update", "update --priority": "work-priority",
+    "reopen": "work-reopen", "close": "work-close", "cancel": "work-cancel",
+    "review": "work-review", "ref": "ref-add",
+}
+
+#: Verbs that end or judge another seat's work: a cross-team actor may not be a
+#: constructor of the item (the extended self-review rule, C-2).
+JUDGING_ACTIONS = ("review", "rule", "close", "cancel")
+
+
+def _cross_team_gate(layout: Any, team_name: str, author: Author, action: str, item: Optional[W.Item] = None) -> Optional[str]:
+    """Allow a cross-team manager within the target's denylist; None when in-team.
+
+    Returns the basis when the action proceeds cross-team (audited), raises
+    ``CrossTeamError`` when denied, and refuses a judging verb by a constructor.
+    """
+    feature = CROSS_TEAM_FEATURES.get(action)
+    if feature is None:
+        return None
+    from herdr_team import cross_team as _cross
+
+    home = str((getattr(author, "origin", {}) or {}).get("team") or team_name)
+    try:
+        basis = _cross.cross_team_authorize(author, layout.team(team_name), feature)
+    except _cross.CrossTeamError:
+        # A denied cross-team action is recorded too (WC-8 counts it).
+        audit(layout, home, "cross_team_denied", author, {"feature": feature, "target_team": team_name})
+        raise
+    if not basis:
+        return None
+    if action in JUDGING_ACTIONS and item is not None:
+        constructors = {item.owner, item.requester}
+        constructors |= {h.get("by") for h in (item.history or [])
+                         if isinstance(h, dict) and h.get("op") in ("create", "assign", "claim", "rule")}
+        if author.name in constructors:
+            raise HerdrTeamError(
+                "work_self_review",
+                "{} cannot {} an item it constructed ({})".format(author.name, action, ", ".join(sorted(c for c in constructors if c))),
+                EXIT_REFUSED, {"id": item.id, "action": action, "constructors": sorted(c for c in constructors if c)})
+    # WC-6: the audit row belongs to the ACTING team (the caller's home), naming
+    # the target and the feature; a board note on the target names the actor.
+    audit(layout, home, "cross_team_action", author,
+          {"action": "work " + action, "feature": feature, "target_team": team_name, "basis": basis})
+    try:
+        from herdr_team.cmd_board import load_doc as _load_doc
+
+        target_paths = layout.team(team_name)
+        target_doc = _load_doc(target_paths)
+        recipients = _managers(target_doc) + ([item.owner] if item is not None and item.owner else [])
+        _post(layout, target_paths, target_doc, author, recipients, "note",
+              "cross-team {} by {} ({})".format(feature, author.name, home),
+              {"op": "cross_team", "feature": feature})
+    except HerdrTeamError:
+        pass  # the action's own board record still lands; the note is a courtesy
+    return basis
+
+
+def _require_manage(layout: Any, team_name: str, author: Author, item: Optional[W.Item], doc: Dict[str, Any], action: str, members_ok: bool = False) -> None:
+    if _cross_team_gate(layout, team_name, author, action, item):
+        return
+    if _can_manage(author, item, doc, members_ok):
         if getattr(author, "operator", False) and not author.trusted_human:
             audit(layout, team_name, "operator_action", author, {"action": "work " + action, "id": item.id if item else None})
         return
@@ -331,14 +399,21 @@ def _require_operator(layout: Any, team_name: str, author: Author, item: Optiona
 
 
 def _require_ruling(layout: Any, team_name: str, author: Author, item: Optional[W.Item], doc: Dict[str, Any], action: str) -> None:
-    """Who may rule on a work item: the operator (or a delegate), or the manager.
+    if _cross_team_gate(layout, team_name, author, action, item):
+        return
+    """Who may rule on a work item: the operator (or a delegate), the manager, or the requester.
 
     A ruling decides an item that has no attempt, so it is a judgement about
     work rather than a settlement of work. The operator's word is the
     natural authority -- every brief in this team says "the operator rules"
-    -- and the team manager judges its own queue. The requester is not
-    enough: the requester wants the work done, and letting them rule it
-    done would route around the review the item names.
+    -- and the team manager judges its own queue.
+
+    2026-12-10, operator decision: the requester may now rule as well. The
+    earlier rationale refused them ("the requester wants the work done, and
+    letting them rule it done would route around the review the item names"),
+    which still describes the risk -- a requester who rules their own item
+    done skips its review. The operator accepted that trade to stop requesters
+    being stuck on a queue only a manager or the operator could clear.
 
     An operator acting through a grant is audited, as every other delegated
     operator act is.
@@ -349,6 +424,8 @@ def _require_ruling(layout: Any, team_name: str, author: Author, item: Optional[
         audit(layout, team_name, "operator_action", author, {"action": "work " + action, "id": item.id if item else None})
         return
     if author.is_member and author.verified and author.name in _managers(doc):
+        return
+    if item is not None and author.is_member and author.verified and author.name == item.requester:
         return
     audit(layout, team_name, "author_mismatch", author, {"action": "work " + action, "id": item.id if item else None})
     raise HerdrTeamError(
@@ -369,6 +446,8 @@ def _require_lead(layout: Any, team_name: str, author: Author, item: Optional[W.
     It is NOT a widening of who may act on their own work: a plain member is
     still refused, and the caller keeps whatever further refusal it applies.
     """
+    if _cross_team_gate(layout, team_name, author, action, item):
+        return "cross_team_manager"
     if author.trusted_human:
         return "operator"
     if getattr(author, "operator", False) and author.is_member and author.verified:
@@ -393,12 +472,45 @@ def _require_verified_member(author: Author, action: str) -> None:
         raise HerdrTeamError("author_unverified", "work {} needs a verified member pane ({})".format(action, author.reason or "identity unverified"), EXIT_REFUSED, {"author": author.name, "via": author.via})
 
 
-def _is_item_reviewer(author: Author, item: Optional[W.Item], doc: Dict[str, Any]) -> bool:
+def _is_remote_reviewer(author: Author, reviewers: Sequence[str], session: Any = None,
+                        team_name: str = "") -> bool:
+    """The author is a reviewer named as ``team:<team>/<member>`` for its own team (T-13).
+
+    A review from another team is matched on the pair the entry records -- the
+    author's own team and name -- so a same-named seat on a different team can
+    never take the verdict. The two teams must also be ACTIVEly linked: the
+    authority is scoped to this item through the link, never team membership
+    (lead ruling 2026-12-13).
+    """
+    team = str(getattr(author, "team", "") or "")
+    if not team or team == team_name:
+        return False
+    for entry in reviewers:
+        if not isinstance(entry, str) or not entry.startswith("team:"):
+            continue
+        want_team, _sep, want_name = entry[len("team:"):].partition("/")
+        if want_team != team or want_name != author.name:
+            continue
+        if session is None:
+            return False
+        try:
+            found = _links.find(session, team_name, team)
+        except Exception:  # noqa: BLE001 - an unreadable link registry is not a link
+            found = None
+        return bool(found is not None and found.active)
+    return False
+
+
+def _is_item_reviewer(author: Author, item: Optional[W.Item], doc: Dict[str, Any],
+                      session: Any = None, team_name: str = "") -> bool:
     """Is this author one of the item's reviewers - named in ``review_by``, a
-    holder of a role it names - or already on its review record?"""
+    holder of a role it names, a linked reviewer from another team - or already
+    on its review record?"""
     if item is None or not author.is_member or not author.verified:
         return False
     if author.name in _expand_reviewers(doc, item.review_by):
+        return True
+    if _is_remote_reviewer(author, item.review_by, session, team_name):
         return True
     return any(r.get("by") == author.name for r in item.reviews)
 
@@ -439,7 +551,7 @@ def _require_reopen(layout: Any, team_name: str, author: Author, item: W.Item, d
         if getattr(author, "operator", False) and not author.trusted_human:
             audit(layout, team_name, "operator_action", author, {"action": "work reopen", "id": item.id})
         return
-    if _is_item_reviewer(author, item, doc):
+    if _is_item_reviewer(author, item, doc, layout.session, team_name):
         approved = _approved_the_attempt(item, author.name)
         if approved is None:
             return
@@ -521,7 +633,8 @@ def _resolve_adversarial_panel(doc: Dict[str, Any], spec: str) -> List[str]:
         return holders
 
 
-def _validate_reviewers(doc: Dict[str, Any], team_name: str, review_by: Sequence[str]) -> List[str]:
+def _validate_reviewers(doc: Dict[str, Any], team_name: str, review_by: Sequence[str],
+                        session: Any = None) -> List[str]:
     out: List[str] = []
     for raw in review_by:
         # Handle adversarial: specs as a single entry (don't split by comma)
@@ -550,6 +663,28 @@ def _validate_reviewers(doc: Dict[str, Any], team_name: str, review_by: Sequence
                     out.append(AUTHOR_HUMAN)
             elif entry.startswith("adversarial:"):
                 # Accept adversarial: prefix; panel resolved at review time
+                if entry not in out:
+                    out.append(entry)
+            elif entry.startswith("team:"):
+                # A reviewer from another team (T-13): team:<team>/<member>.
+                # The other roster is read once, read-only; a name that is not
+                # there is refused rather than stored as a reviewer nobody holds.
+                team_part, _sep, member_part = entry[len("team:"):].partition("/")
+                if not team_part or not member_part or session is None:
+                    raise HerdrTeamError(
+                        "recipient_unknown",
+                        "a cross-team reviewer is written team:<team>/<member>: {!r}".format(entry),
+                        EXIT_REFUSED, {"entry": entry})
+                try:
+                    other_doc = store.read_json(session.team(team_part).team_json, default=None)
+                except Exception:  # noqa: BLE001 - an unreadable team has nobody to vouch for
+                    other_doc = None
+                names = [str(m.get("name")) for m in (other_doc or {}).get("members", []) if isinstance(m, dict)]
+                if member_part not in names:
+                    raise HerdrTeamError(
+                        "recipient_unknown",
+                        "{} is not on team {}'s roster".format(member_part, team_part),
+                        EXIT_REFUSED, {"entry": entry, "roster": names})
                 if entry not in out:
                     out.append(entry)
             else:
@@ -710,6 +845,13 @@ def _native_append(team, author, doc, event, before=None):
                 before[work_id] = authoritative
         if not event.get("id"):
             event["id"] = W.next_id(before)
+        if event.get("op") == W.OP_CLAIM:
+            # Same decision point as `n` below: the CLAIM comment is built from
+            # this event before W.append replays it, and the fit gate's
+            # by_role/by_team must say what the roster says now. W.append
+            # recomputes both under team_lock; without this the bead comment
+            # and the cache event could carry different identities (D-4).
+            W.claim_actor_identity(team, event)
         if event.get("op") == W.OP_CLAIM and not isinstance(event.get("n"), int):
             # The lifecycle comment is written before W.append replays the event,
             # so the attempt number has to be decided here -- from the
@@ -830,24 +972,48 @@ def _brief_from_args(args: argparse.Namespace) -> Dict[str, str]:
     return {k: _clean(v, W.MAX_FIELD_CHARS, k) for k, v in brief.items() if v and v.strip()}
 
 
-def _row(item: W.Item, items: Dict[str, W.Item], doc: Dict[str, Any]) -> Dict[str, Any]:
+def _cross_ref_resolver(layout: Any) -> Callable[[str, str], Optional[W.Item]]:
+    """Resolve a cross-team ref live and read-only: one read per team (W-147).
+
+    A reference stores where the other item lives, never its status (ADR-X-03),
+    so every display resolves it against that team's store. An unreadable team
+    answers nothing -- and waiting_on_refs counts that as waiting, not done.
+    """
+    cache: Dict[str, Dict[str, W.Item]] = {}
+
+    def resolve(team_name: str, item_id: str) -> Optional[W.Item]:
+        if team_name not in cache:
+            try:
+                cache[team_name] = W.load(layout.team(team_name))
+            except Exception:  # noqa: BLE001 - a missing or unreadable team is not a satisfied ref
+                cache[team_name] = {}
+        return cache[team_name].get(item_id)
+    return resolve
+
+
+def _row(item: W.Item, items: Dict[str, W.Item], doc: Dict[str, Any],
+         resolve: Optional[Callable[[str, str], Optional[W.Item]]] = None) -> Dict[str, Any]:
     row = item.to_json()
-    row["ready"] = W.is_ready(item, items)
-    row["waiting_on"] = W.waiting_on(item, items)
+    row["ready"] = W.is_ready(item, items, resolve)
+    row["waiting_on"] = W.waiting_on(item, items, resolve)
     row["hints"] = W.hints(item, items, _members(doc), _managers(doc))
     row["attention"] = [h["attention"] for h in row["hints"] if h["for"] != "nobody"]
     row["next"] = next((h["argv"] for h in row["hints"] if h["for"] != "nobody"), None)
     return row
 
 
-def _line(item: W.Item, items: Dict[str, W.Item]) -> str:
+def _line(item: W.Item, items: Dict[str, W.Item],
+          resolve: Optional[Callable[[str, str], Optional[W.Item]]] = None) -> str:
     extra = []
+    rank = W.priority_of(item)
+    if rank != W.DEFAULT_PRIORITY:
+        extra.append("rank {}".format(rank))
     if item.attempt is not None and item.status in W.ACTIVE:
         extra.append("attempt {}".format(item.attempt.n))
-    waiting = W.waiting_on(item, items)
+    waiting = W.waiting_on(item, items, resolve)
     if waiting and item.status in (W.STATUS_OPEN, W.STATUS_ASSIGNED):
         extra.append("waits on " + ", ".join(waiting))
-    elif W.is_ready(item, items):
+    elif W.is_ready(item, items, resolve):
         extra.append("ready")
     if item.status == W.STATUS_BLOCKED and item.block_reason:
         extra.append(W.clip(item.block_reason, 40))
@@ -860,6 +1026,8 @@ def _line(item: W.Item, items: Dict[str, W.Item]) -> str:
 
 def _add(args: argparse.Namespace) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    # WC-4: the cross-team gate runs for every author; in-team it is a no-op.
+    _cross_team_gate(layout, team_name, author, "add")
     if author.name == "system":
         raise HerdrTeamError("author_mismatch", "hooks and startup processes cannot add work", EXIT_REFUSED)
     if author.is_member and not author.verified:
@@ -872,6 +1040,24 @@ def _add(args: argparse.Namespace) -> int:
     if not title:
         raise UsageError("work needs a title")
     brief = _brief_from_args(args)
+    # item_type: the type and who may claim it (routing data, validated here).
+    from herdr_team import task_types as _tt
+    task_type = str(args.type) if getattr(args, "type", None) else None
+    fill: Dict[str, Any] = {}
+    if task_type:
+        _tt.validate_type(team, task_type)
+    if getattr(args, "fill_open", False):
+        fill = {"by": "open"}
+    elif getattr(args, "fill_role", None):
+        if not task_type:
+            raise UsageError("--fill-role needs --type")
+        fill = {"by": "role", "roles": _tt.validate_fill(_tt.validate_type(team, task_type), args.fill_role)}
+    if getattr(args, "fill_team", None):
+        if str(args.fill_team) not in layout.session.list_teams():
+            raise HerdrTeamError("work_team_unknown", "{} is not a team in this session".format(args.fill_team),
+                                 EXIT_REFUSED, {"team": args.fill_team, "teams": layout.session.list_teams()})
+        fill.setdefault("by", "open")
+        fill["team"] = str(args.fill_team)
     missing = W.missing_brief(brief)
     policy = _acceptance_policy(doc)
     if not args.quick and "acceptance" in missing:
@@ -891,7 +1077,7 @@ def _add(args: argparse.Namespace) -> int:
     if getattr(args, "brief_panel", False):
         all_review_specs.append("adversarial:brief-panel")
     # Validate all reviewers together (including adversarial specs)
-    reviewers = _validate_reviewers(doc, team_name, all_review_specs)
+    reviewers = _validate_reviewers(doc, team_name, all_review_specs, layout.session)
     # P1-5: an explicitly requested reviewer panel that resolves to nobody
     # silently removes the review gate (settle then goes straight to done).
     if (args.review_by or []) and not reviewers:
@@ -922,7 +1108,7 @@ def _add(args: argparse.Namespace) -> int:
         deps = W.check_deps(W.load(team), None, raw_deps)
     epic = W.parse_id(args.epic) if getattr(args, "epic", None) else None
     run = getattr(args, "run", None) or config.get("default_run_label")
-    _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run))
+    _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run, priority=getattr(args, "priority", W.DEFAULT_PRIORITY), task_type=task_type, fill=fill or None))
     item = after[event["id"]]
     # Tier 1: mirror to beads
     from herdr_team import work_store as WS
@@ -1067,6 +1253,10 @@ def _list(args: argparse.Namespace) -> int:
     # state, not the derived JSON cache that lags status changes.
     items = WS.load_for_display(team)
     rows = W.sorted_items(items)
+    if getattr(args, "sort", "priority") == "id":
+        rows.sort(key=lambda i: W.id_number(i.id))
+    # Cross-team refs resolve live and read-only; one read per referenced team.
+    resolve_ref = _cross_ref_resolver(layout)
     if getattr(args, "ready", False):
         # Tier 4d: an open async gate keeps an item out of `ready`, matching
         # the daemon's nudge filter.
@@ -1084,7 +1274,7 @@ def _list(args: argparse.Namespace) -> int:
         rows = [i for i in rows if i.epic == epic_id]
         show_all = True  # an epic view is the whole tree, finished children included
     if args.ready:
-        rows = [i for i in rows if W.is_ready(i, items)]
+        rows = [i for i in rows if W.is_ready(i, items, resolve_ref)]
     if args.status:
         wanted = set(s for raw in args.status for s in raw.split(","))
         rows = [i for i in rows if i.status in wanted]
@@ -1093,7 +1283,21 @@ def _list(args: argparse.Namespace) -> int:
     if args.owner:
         owner = author.name if args.owner == "me" else args.owner
         rows = [i for i in rows if i.owner == owner]
-    payload = {"team": team_name, "work": [_row(i, items, doc) for i in rows], "counts": W.counts(items)}
+    # item_type: filter by task type, or by what fits the caller (managers see all).
+    if getattr(args, "type", None):
+        rows = [i for i in rows if i.task_type == args.type]
+    if getattr(args, "for_me", False):
+        member_doc = next((m for m in doc.get("members") or [] if m.get("name") == author.name), {})
+        my_role = str(member_doc.get("role") or "")
+        is_manager = bool(member_doc.get("manager")) or getattr(author, "operator", False) or getattr(author, "superuser", False)
+        if not is_manager:
+            def fits(i):
+                fill = i.fill if isinstance(i.fill, dict) else {}
+                if str(fill.get("by") or "open") != "role":
+                    return True
+                return my_role in [str(r) for r in (fill.get("roles") or [])]
+            rows = [i for i in rows if fits(i)]
+    payload = {"team": team_name, "work": [_row(i, items, doc, resolve_ref) for i in rows], "counts": W.counts(items)}
     if epic_id:
         payload["epic"] = _epic_payload(W.epic_progress(items, epic_id))
 
@@ -1103,7 +1307,7 @@ def _list(args: argparse.Namespace) -> int:
         if not rows:
             return "no work items{}; add one with: {} work add \"<title>\" --to <member> --acceptance \"<evidence>\"".format(
                 "" if show_all or not items else " open (--all shows finished ones)", CLI)
-        return "\n".join(_line(i, items) for i in rows)
+        return "\n".join(_line(i, items, resolve_ref) for i in rows)
 
     return emit(args, payload, human)
 
@@ -1141,6 +1345,10 @@ def _show(args: argparse.Namespace) -> int:
     row = _row(item, items, doc)
     row["history"] = list(item.history)
     row["posts"] = posts[-50:]
+    # Notes are not in to_json (every queue row would carry them); show adds them
+    # explicitly, bounded like the posts section.
+    row["notes_total"] = len(item.notes)
+    row["notes"] = [dict(n) for n in item.notes[-50:]]
 
     def human() -> str:
         lines = ["{} [{}] {}".format(item.id, item.status, item.title),
@@ -1172,6 +1380,15 @@ def _show(args: argparse.Namespace) -> int:
                 lines.append("  ruling: {}".format(ruling["summary"]))
             for e in ruling.get("evidence") or []:
                 lines.append("  evidence: {}".format(e))
+        if item.notes:
+            lines.append("notes ({} total{}):".format(
+                len(item.notes), ", newest 50 shown" if len(item.notes) > 50 else ""))
+            for note in item.notes[-50:]:
+                lines.append("  #{} {} {}: {}{}".format(
+                    note.get("n"), note.get("at"), note.get("by"), note.get("text"),
+                    " [{}]".format(", ".join(note.get("refs") or [])) if note.get("refs") else ""))
+            if len(item.notes) > 50:
+                lines.append("  +{} older".format(len(item.notes) - 50))
         for hint in row["hints"]:
             if hint["for"] != "nobody":
                 lines.append("next ({}{}): {}  # {}".format(hint["for"], " " + hint["name"] if hint.get("name") else "", " ".join(hint["argv"]), hint["why"]))
@@ -1183,6 +1400,106 @@ def _show(args: argparse.Namespace) -> int:
         payload.update({"source": "beads", "beads_native": True,
                         "cache_fresh": not bool(WS.native_fault(team))})
     return emit(args, payload, human)
+
+
+def _validate_cited_packet(spec: str, team_name: str, doc: Dict[str, Any], item: Any) -> None:
+    """Validate an Unblock Packet before it is recorded or cited (W-125).
+
+    ``spec`` is inline JSON or a path. A packet that cannot be read or does not
+    pass the validator is refused with its own code - it never reaches the
+    ledger as a packet.
+    """
+    from herdr_team import operator_unblock as OU
+
+    text = spec
+    if os.path.isfile(spec):
+        with open(spec, encoding="utf-8") as handle:
+            text = handle.read()
+    packet = OU.parse_packet(text)
+    if packet is None:
+        raise HerdrTeamError("packet_unparseable",
+                             "the cited packet is not a v2 Unblock Packet (a JSON object with v=2)",
+                             EXIT_REFUSED, {"id": item.id})
+    try:
+        OU.validate_packet(packet, team=team_name, members=doc.get("members") or [],
+                           owner=str(item.owner or ""))
+    except OU.PacketError as err:
+        raise HerdrTeamError(err.code, err.detail or err.code, EXIT_REFUSED, {"id": item.id})
+
+
+def _note(args: argparse.Namespace) -> int:
+    """Attach an annotation to an item, or list notes across items.
+
+    A note is not a state change: any seat with ``work add`` authority writes one
+    on any item without claiming it, and native mode mirrors it as a bead
+    comment so it survives a rebuild. The todo scratchpad stays the private step
+    list; this is the shared, item-attached record.
+    """
+    adding = getattr(args, "note_action", "list") == "add"
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=adding)
+    from herdr_team import work_store as WS
+
+    if adding:
+        if not args.id:
+            raise UsageError("work note add needs a work id")
+        items, item = _load_item(team, args.id)
+        if author.is_member and not author.verified:
+            raise HerdrTeamError(
+                "author_unverified",
+                "work note needs a verified member pane ({})".format(author.reason or "identity unverified"),
+                EXIT_REFUSED)
+        _require_manage(layout, team_name, author, item, doc, "note", members_ok=True)
+        text = _clean(args.text, W.MAX_NOTE_CHARS, "note")
+        if not text:
+            raise UsageError("work note add needs text")
+        if getattr(args, "kind", "note") == "packet":
+            _validate_cited_packet(text, team_name, doc, item)
+        if len(item.notes) >= W.MAX_NOTES:
+            raise HerdrTeamError(
+                "work_notes_full",
+                "{} already holds {} notes; read them with: {} work show {}".format(
+                    item.id, len(item.notes), CLI, item.id),
+                EXIT_REFUSED, {"id": item.id, "notes": len(item.notes)})
+        _before, after, _ev = _native_append(
+            team, author, doc,
+            _event(author, doc, W.OP_NOTE, item.id, text=text, refs=list(args.ref or []) or None),
+            before=items)
+        item = after[item.id]
+        note = item.notes[-1] if item.notes else {}
+        audit(layout, team_name, "work_note", author, {"id": item.id, "n": note.get("n")})
+        return emit(args, {"team": team_name, "work": item.id, "note": note},
+                    "{} #{} noted by {}: {}".format(item.id, note.get("n"), author.name, text[:80]))
+
+    # list: read what `work list` reads -- authoritative, and native-overlaid when
+    # the backend is beads, so the notes are the ones a member would see.
+    items = WS.load_for_display(team)
+    owner = author.name if args.owner == "me" else args.owner
+    item_filter = args.item or args.id
+    wanted_id = W.parse_id(item_filter) if item_filter else None
+    wanted_epic = W.parse_id(args.epic) if args.epic else None
+    since = str(args.since or "")
+    rows: List[Dict[str, Any]] = []
+    for item in W.sorted_items(items):
+        if wanted_id and item.id != wanted_id:
+            continue
+        if wanted_epic and item.epic != wanted_epic:
+            continue
+        for note in item.notes:
+            if owner and note.get("by") != owner:
+                continue
+            if since and str(note.get("at") or "") < since:
+                continue
+            rows.append({"work": item.id, "title": item.title, "status": item.status,
+                         "epic": item.epic, "note": dict(note)})
+    rows.sort(key=lambda r: (str(r["note"].get("at") or ""), r["work"]), reverse=True)
+    rows = rows[:max(0, int(args.limit if args.limit is not None else 50))]
+    lines = []
+    for row in rows:
+        note = row["note"]
+        lines.append("{} [{}] #{} {} {}: {}".format(
+            row["work"], row["status"], note.get("n"), note.get("at"), note.get("by"),
+            (note.get("text") or "")[:100]))
+    return emit(args, {"team": team_name, "notes": rows}, "\n".join(lines) or "no notes")
 
 
 def _claim(args: argparse.Namespace) -> int:
@@ -1202,7 +1519,13 @@ def _claim(args: argparse.Namespace) -> int:
             warn(args, "claiming {} with pending brief panel dispositions from: {}".format(item.id, ", ".join(pending)))
 
     gen = member_generation(doc, author)
-    _before, after, _event_stored = _native_append(team, author, doc, _event(author, doc, W.OP_CLAIM, item.id, gen=gen, force=bool(args.force)), before=items)
+    # by_role/by_team are NOT stamped here: a roster read taken before the
+    # append's lock is exactly the stale-read window the fit gate must not
+    # trust (D-4, synapse_upgrade 08 section 5a). _native_append stamps them
+    # at its decision point and W.append recomputes them under team_lock.
+    _before, after, _event_stored = _native_append(team, author, doc, _event(
+        author, doc, W.OP_CLAIM, item.id, gen=gen, force=bool(args.force),
+        wip_limit=getattr(args, "wip_limit", None)), before=items)
     item = after[item.id]
     # Tier 1: mirror to beads
     from herdr_team import work_store as WS
@@ -1221,7 +1544,7 @@ def _claim(args: argparse.Namespace) -> int:
 def _assign(args: argparse.Namespace) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
     items, item = _load_item(team, args.id)
-    _require_manage(layout, team_name, author, item, doc, "assign")
+    _require_manage(layout, team_name, author, item, doc, "assign", members_ok=True)
     owner = _owner_name(doc, team_name, author, args.member)
     previous = item.owner
     _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_ASSIGN, item.id, owner=owner), before=items)
@@ -1353,7 +1676,7 @@ def _done(args: argparse.Namespace) -> int:
 
 
 def _review(args: argparse.Namespace) -> int:
-    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True, cross_team_review=True)
     items, item = _load_item(team, args.id)
     
     # Check for adversarial review
@@ -1383,7 +1706,9 @@ def _review(args: argparse.Namespace) -> int:
         # item -- a dead review path is a dead board (W-74, 2026-12-08).
         reviewers = _expand_reviewers(doc, item.review_by)
     
-    named = (author.is_member and author.verified and author.name in reviewers) or (author.trusted_human and AUTHOR_HUMAN in reviewers)
+    named = (author.is_member and author.verified and
+             (author.name in reviewers or _is_remote_reviewer(author, reviewers, layout.session, team_name))) or (
+             author.trusted_human and AUTHOR_HUMAN in reviewers)
     in_place = False
     if not named:
         # Review is the point of naming a reviewer: the requester or a bystander standing in
@@ -1418,7 +1743,7 @@ def _review(args: argparse.Namespace) -> int:
               {"id": item.id, "overruled_by": author.name, "open_challenges": [c["id"] for c in W.open_challenges(item)]})
         note = overrule_note
     
-    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note), before=items)
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note, from_team=author.team), before=items)
     item = after[item.id]
     audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict, "overruled": getattr(args, "overrule", False)})
     if in_place:
@@ -1505,7 +1830,7 @@ def _start_adversarial_review(args: argparse.Namespace, layout: Any, team_name: 
           {"id": item.id, "panel": panel_members, "chair": chair})
     
     # Append review event with "started" verdict to transition item to in_review status
-    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict="started"), before=items)
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict="started", from_team=author.team), before=items)
     item = after[item.id]
     
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "adversarial": True, "started": True},
@@ -1600,7 +1925,7 @@ def _run_adversarial_review(args: argparse.Namespace, layout: Any, team_name: st
     verdict, note = _synthesize_adversarial_verdict(review_context, args.approve, args.changes if hasattr(args, 'changes') else None, args.note if hasattr(args, 'note') else None)
     
     # Record the review
-    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note))
+    before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_REVIEW, item.id, verdict=verdict, note=note, from_team=author.team))
     item = after[item.id]
     audit(layout, team_name, "work_review", author, {"id": item.id, "verdict": verdict, "adversarial": True, "panel": panel_members, "chair": chair})
     
@@ -1815,6 +2140,57 @@ def _decide(args: argparse.Namespace, op: str) -> int:
     return emit(args, {"team": team_name, "work": _row(item, after, doc), "board_seq": seq, "ready": ready}, "{} {}".format(item.id, item.status))
 
 
+def _handoff(args: argparse.Namespace) -> int:
+    """Hand off an item in two acts (T-12): B opens its own item; A ends with a pointer.
+
+    Not a dependency: B is an ordinary item owned by the target, carrying a
+    ``handoff`` reference to A's closure. A is ruled ``handed_off``/cancelled
+    with B's id, so one item has one owner at every moment and no item is left
+    without an owner. Both acts are audited.
+    """
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    _require_manage(layout, team_name, author, item, doc, "handoff", members_ok=True)
+    target = _owner_name(doc, team_name, author, args.to)
+    if target == item.owner:
+        raise HerdrTeamError("handoff_self", "{} is already {}'s".format(item.id, target), EXIT_REFUSED, {"id": item.id})
+    title = _clean(args.title or "Handoff from {}: {}".format(item.id, item.title), W.MAX_TITLE_CHARS, "title")
+    brief: Dict[str, str] = {
+        "target": "continues {} ({})".format(item.id, item.title),
+        "ownership": "{} owns this; {} ends by handoff".format(target, item.id),
+    }
+    acceptance = args.acceptance or item.brief.get("acceptance")
+    if acceptance:
+        brief["acceptance"] = _clean(acceptance, W.MAX_FIELD_CHARS, "acceptance")
+    # Act B: the successor, owned by the target.
+    _b0, after_b, ev = _native_append(team, author, doc, _event(
+        author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=target,
+        epic=item.epic, run=item.run), before=items)
+    new_item = after_b[ev["id"]]
+    from herdr_team import work_store as WS
+    bead_id = WS.mirror_add(team, new_item)
+    if bead_id:
+        _b1, after_b, _e1 = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, new_item.id, bead_id=bead_id), before=after_b)
+        new_item = after_b[new_item.id]
+    _b2, after_b, _e2 = _native_append(team, author, doc, _event(author, doc, W.OP_REF, new_item.id,
+        action="add", ref={"team": team_name, "id": item.id, "role": "handoff"}), before=after_b)
+    new_item = after_b[new_item.id]
+    # Act A: A ends with a pointer to B (this closes any open attempt).
+    summary = "handed off to {} as {}; the work continues there".format(target, new_item.id)
+    _b3, after_a, _e3 = _native_append(team, author, doc, _event(author, doc, W.OP_RULE, item.id,
+        outcome="handed_off", status="cancelled", summary=summary), before=after_b)
+    item = after_a[item.id]
+    WS.mirror_rule(team, item, "handed_off", "cancelled", summary, [], owner=author.name)
+    audit(layout, team_name, "work_handoff_b", author, {"id": new_item.id, "from": item.id, "to": target})
+    audit(layout, team_name, "work_handoff_a", author, {"id": item.id, "to": new_item.id})
+    seq = _post(layout, team, doc, author, [target, item.requester] + _managers(doc), "handoff",
+                "{} handed off by {}: take {} (it continues it). Brief: {} work show {}".format(
+                    item.id, author.name, new_item.id, CLI, new_item.id),
+                {"id": new_item.id, "op": "handoff", "from": item.id})
+    return emit(args, {"team": team_name, "from": _row(item, after_a, doc), "to": _row(new_item, after_b, doc), "board_seq": seq},
+                "{} handed off to {} as {}".format(item.id, target, new_item.id))
+
+
 def _rule(args: argparse.Namespace) -> int:
     """Record the operator's ruling on a work item that has no attempt.
 
@@ -1842,6 +2218,18 @@ def _rule(args: argparse.Namespace) -> int:
     if not summary:
         raise UsageError("--summary is required: what the ruling decides, and on what evidence")
     evidence = [_clean(e, 500, "evidence entries") for e in W.clean_list(args.evidence, "evidence entries")]
+    ceiling = W.ceiling_verdict(item, evidence)
+    if ceiling == "refuse":
+        raise HerdrTeamError(
+            W.CEILING_REASON,
+            "{} already carries {} block ruling(s) since its packet and this one adds no new evidence; "
+            "bring new evidence, or cancel/reopen the item".format(
+                item.id, len(W.block_rulings_since_packet(item))),
+            EXIT_REFUSED, {"id": item.id})
+    if ceiling == "warn":
+        warn(args, "{}: another block ruling after its packet; a second one without new evidence is refused".format(item.id))
+    if getattr(args, "packet", None):
+        _validate_cited_packet(args.packet, team_name, doc, item)
     before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_RULE, item.id, outcome=outcome, status=status, summary=summary, evidence=evidence), before=items)
     item = after[item.id]
     from herdr_team import work_store as WS
@@ -1864,10 +2252,15 @@ def _rule(args: argparse.Namespace) -> int:
 def _update(args: argparse.Namespace) -> int:
     layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
     items, item = _load_item(team, args.id)
-    _require_manage(layout, team_name, author, item, doc, "update")
+    _require_manage(layout, team_name, author, item, doc, "update", members_ok=True)
     fields: Dict[str, Any] = {}
     if args.title:
         fields["title"] = _clean(args.title, W.MAX_TITLE_CHARS, "title")
+    if args.priority is not None:
+        # A rank reorders everyone's queue, so it is the lead's or manager's to
+        # set -- not every member's, unlike the brief and deps.
+        _require_lead(layout, team_name, author, item, doc, "update --priority")
+        fields["priority"] = args.priority
     brief = _brief_from_args(args)
     if brief:
         fields["brief"] = brief
@@ -1880,9 +2273,34 @@ def _update(args: argparse.Namespace) -> int:
         # is saturated or gone is a row nobody can settle -- and that is a standing need, not
         # an operator errand. The self-review guard below is untouched either way.
         _require_lead(layout, team_name, author, item, doc, "update --review-by")
-        fields["review_by"] = _validate_reviewers(doc, team_name, [r for r in args.review_by if r.strip()])
+        fields["review_by"] = _validate_reviewers(doc, team_name, [r for r in args.review_by if r.strip()], layout.session)
+    # item_type: the type and the fill are routing data (no status/owner move).
+    from herdr_team import task_types as _tt
+    new_type = item.task_type
+    if getattr(args, "type", None) is not None:
+        new_type = _tt.validate_type(team, args.type) and str(args.type)
+        fields["task_type"] = new_type
+    fill_roles = list(getattr(args, "fill_role", None) or [])
+    if getattr(args, "fill_open", False):
+        fields["fill"] = {"by": "open"}
+    elif fill_roles:
+        if not new_type:
+            raise UsageError("--fill-role needs a task type: pass --type first")
+        roles = _tt.validate_fill(_tt.validate_type(team, new_type), fill_roles)
+        team_scope = item.fill.get("team") if isinstance(item.fill, dict) else None
+        fields["fill"] = {"by": "role", "roles": roles, "team": team_scope}
+    if getattr(args, "fill_team", None) is not None:
+        from herdr_team.paths import validate_team_name
+        scope = str(args.fill_team)
+        if scope not in (layout.session.list_teams()):
+            raise HerdrTeamError("work_team_unknown",
+                                 "{} is not a team in this session".format(scope),
+                                 EXIT_REFUSED, {"team": scope, "teams": layout.session.list_teams()})
+        base = dict(fields.get("fill") or item.fill or {"by": "open"})
+        base["team"] = validate_team_name(scope)
+        fields["fill"] = base
     if not fields:
-        raise UsageError("nothing to change: give --title, a brief field, --deps or --review-by")
+        raise UsageError("nothing to change: give --title, a brief field, --deps, --review-by, --type or a fill option")
     _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, **fields), before=items)
     item = after[item.id]
     if "deps" in fields:
@@ -2120,11 +2538,11 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("ready", "items nobody has started whose dependencies are done"),
         ("show", "one item: brief, attempts, reviews, history, posts and what to do next"),
         ("claim", "take an item and start an attempt (the owner, from its own pane)"),
-        ("assign", "give an item to a member (requester, manager or operator)"),
+        ("assign", "give an item to a member (any verified member, the requester, the manager or the operator)"),
         ("block", "say what blocks your item; the requester and the manager are told"),
         ("unblock", "your item can move again"),
         ("done", "settle your attempt: outcome, a short summary, deliverables and evidence"),
-        ("rule", "record the operator's ruling on an item that has no attempt (outcome, status, summary)"),
+        ("rule", "record a ruling on an item that has no attempt (the operator, a manager, or the requester; outcome, status, summary)"),
         ("review", "approve an item waiting for your review, or send it back with --changes"),
         ("reopen", "reopen a settled or cancelled item with the defect that reopens it (requester, manager, operator, or a reviewer who did not approve it)"),
         ("close", "accept a failed, partial or in-review item as done (requester, manager or operator)"),
@@ -2146,6 +2564,10 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("join", "join an item as a participant (self-join for a member of the item's team; add another seat with --member)"),
         ("leave", "release a participant from an item (yourself, or --member X as the settler)"),
         ("contribute", "record your contribution to the current attempt: it never settles, and a later correction is a new contribution"),
+        ("note", "attach a note to an item, or list notes across items (any verified member; no claim needed)"),
+        ("ref", "cross-team references: add/remove/list a pointer to another team's item (owner, manager or operator); stores (team, id, role), never the other item's state"),
+        ("handoff", "hand off an item in two acts: the successor opens as its own item and the original ends with a pointer (one owner at a time; both audited)"),
+        ("revise", "reorder the team's work into one order of operations: propose, approve (a second seat), apply, undo, list, show"),
     ]
     parsers: Dict[str, argparse.ArgumentParser] = {}
     for name, help_text in specs:
@@ -2155,6 +2577,10 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p = parsers["add"]
     p.add_argument("title", nargs="?", help="the title; omit when using --template")
     p.add_argument("--to", metavar="MEMBER", help="the owner (a member name, or me); omit to leave it open")
+    p.add_argument("--type", metavar="T", help="the task type (from the team registry)")
+    p.add_argument("--fill-role", dest="fill_role", metavar="R", action="append", help="who may claim: these roles (needs --type)")
+    p.add_argument("--fill-open", dest="fill_open", action="store_true", help="who may claim: anyone (the explicit choice)")
+    p.add_argument("--fill-team", dest="fill_team", metavar="TEAM", help="who may claim: only this team's seats")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="items that must be done first")
     p.add_argument("--epic", metavar="W-N", help="the epic this item is a child of (Tier 4b)")
     p.add_argument("--run", metavar="SLUG", help="run label, mirrored to beads as run:<SLUG>")
@@ -2164,18 +2590,26 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="who must approve before it counts as done (repeatable)")
     p.add_argument("--brief-panel", action="store_true", help="seat an adversarial panel on the brief at creation using config.work.adversarial_panels.brief-panel; dispositions required before claimable")
     p.add_argument("--quick", action="store_true", help="a small item: no brief fields expected")
+    p.add_argument("--priority", type=int, choices=W.PRIORITIES, default=W.DEFAULT_PRIORITY,
+                   metavar="0-4", help="rank (0 most urgent .. 4 least; default 2): orders every actionable list")
     _brief_arguments(p)
     p = parsers["list"]
     p.add_argument("--status", action="append", metavar="STATUS[,STATUS]", help="only these statuses: " + ", ".join(W.STATUSES))
     p.add_argument("--owner", metavar="MEMBER|me")
+    p.add_argument("--type", metavar="T", help="only this task type")
+    p.add_argument("--for-me", dest="for_me", action="store_true", help="only items whose fill you match (managers see all)")
     p.add_argument("--epic", metavar="W-N", help="only the children of this epic, as a tree (Tier 4b)")
     p.add_argument("--all-repos", action="store_true", help="include work from federated repos (Tier 4e)")
     p.add_argument("--all", action="store_true", help="include done and cancelled items")
+    p.add_argument("--sort", choices=("priority", "id"), default="priority",
+                   help="queue order: aged rank (default) or creation order")
     p.add_argument("--ready", action="store_true", help=argparse.SUPPRESS)
     parsers["ready"].set_defaults(ready=True, status=None, owner=None, all=False)
     for name in ("show", "claim", "assign", "block", "unblock", "done", "rule", "review", "reopen", "close", "cancel", "update"):
         parsers[name].add_argument("id", metavar="W-N")
     parsers["claim"].add_argument("--force", action="store_true", help="claim even though a dependency is unfinished")
+    parsers["claim"].add_argument("--wip-limit", dest="wip_limit", type=int, default=None, metavar="N",
+                                  help="override the per-seat in-progress cap for this claim (an operator decision, recorded)")
     parsers["assign"].add_argument("member", help="the new owner, or me")
     parsers["block"].add_argument("reason")
     p = parsers["done"]
@@ -2190,6 +2624,7 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--status", required=True, choices=W.RULING_STATUSES, help="where the item stands after the ruling")
     p.add_argument("--summary", required=True, help="what the ruling decides, and on what evidence")
     p.add_argument("--evidence", action="append", metavar="TEXT|URL", help="what the ruling rests on (repeatable)")
+    p.add_argument("--packet", metavar="PATH|JSON", help="the Unblock Packet this ruling cites; it is validated first and a malformed one refuses the ruling")
     p = parsers["review"]
     verdict = p.add_mutually_exclusive_group(required=False)
     verdict.add_argument("--approve", action="store_true")
@@ -2216,10 +2651,49 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--evidence", action="append", metavar="TEXT|URL", help="what proves it (repeatable)")
     p.add_argument("--path", action="append", metavar="PATH", help="a file you touched; overlapping paths between two contributions are refused until acknowledged (repeatable)")
     p.add_argument("--member", metavar="MEMBER", help=argparse.SUPPRESS)
+    p = parsers["note"]
+    p.add_argument("note_action", nargs="?", default="list", choices=("add", "list"),
+                   help="add: annotate an item; list: find notes across items (default)")
+    p.add_argument("id", nargs="?", metavar="W-N", help="add: the item to note; list: only this item")
+    p.add_argument("text", nargs="?", help="the note text (add)")
+    p.add_argument("--kind", choices=("note", "packet"), default="note",
+                   help="packet: the text is an Unblock Packet, validated before it is recorded")
+    p.add_argument("--ref", action="append", metavar="PATH|URL", help="what the note refers to (repeatable)")
+    p.add_argument("--item", metavar="W-N", help="list: only this item")
+    p.add_argument("--owner", metavar="MEMBER|me", help="list: only notes by this member")
+    p.add_argument("--epic", metavar="W-N", help="list: only notes on children of this epic")
+    p.add_argument("--since", metavar="ISO", help="list: only notes at or after this timestamp")
+    p.add_argument("--limit", type=int, default=50, help="list: at most this many (default 50)")
+    p = parsers["handoff"]
+    p.add_argument("id", metavar="W-N", help="the item being handed off (A)")
+    p.add_argument("--to", required=True, metavar="MEMBER", help="who takes it (B's owner)")
+    p.add_argument("--title", help="B's title (default: Handoff from A: <A's title>)")
+    p.add_argument("--acceptance", help="B's acceptance (default: carried from A)")
+    p = parsers["ref"]
+    p.add_argument("id", metavar="W-N", help="the dependent work item")
+    p.add_argument("ref_action", nargs="?", default="list", choices=("add", "remove", "list"),
+                   help="add: record a reference; remove: drop it; list: show them (default)")
+    p.add_argument("target", nargs="?", metavar="TEAM/W-N", help="the owning team and item, e.g. beta/W-2 (add/remove)")
+    p.add_argument("--role", choices=W.REF_ROLES, default=None,
+                   help="blocks (hard dependency), informs (context), review (approval gate), handoff (ownership move); default informs")
+    p = parsers["revise"]
+    p.add_argument("rev_action", nargs="?", default="list", metavar="<action>",
+                   choices=("list", "show", "propose", "approve", "apply", "undo"),
+                   help="list (default), show, propose, approve, apply, undo")
+    p.add_argument("revision", nargs="?", help="the revision id (show/approve/apply/undo)")
+    p.add_argument("--order", action="append", metavar="W-N[,W-N]",
+                   help="the order of operations, comma separated (repeatable); default: id order")
+    p.add_argument("--rationale", metavar="TEXT", help="why the order changes, for the record")
     p = parsers["update"]
     p.add_argument("--title")
+    p.add_argument("--priority", type=int, choices=W.PRIORITIES, metavar="0-4",
+                   help="rank (0 most urgent .. 4 least): orders every actionable list (manager, lead or operator)")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="replace the dependencies")
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="replace the reviewers")
+    p.add_argument("--type", metavar="T", help="set the task type (from the team registry)")
+    p.add_argument("--fill-role", dest="fill_role", metavar="R", action="append", help="who may claim: these roles (needs a task type)")
+    p.add_argument("--fill-open", dest="fill_open", action="store_true", help="who may claim: anyone")
+    p.add_argument("--fill-team", dest="fill_team", metavar="TEAM", help="who may claim: only this team's seats")
     _brief_arguments(p)
     p = parsers["brief"]
     p.add_argument("id", metavar="W-N", help="the work item")
@@ -2941,13 +3415,23 @@ def _verify(args: argparse.Namespace) -> int:
         if errors:
             fresh_note += " ({})".format("; ".join(str(e) for e in errors[:2]))
 
+    # W-647: same rule as `residue_note` -- print it whenever it is non-zero,
+    # not only under --verbose, or the reader who most needs it (the manager
+    # reading the text line) never sees it.
+    unproj_note = ""
+    if result.get("unprojected_count"):
+        unproj = result.get("unprojected") or []
+        unproj_note = "\n  not projected: {} bead(s) with no work id{}".format(
+            result.get("unprojected_count", 0),
+            (" -- " + ", ".join(str(b.get("bead_id")) for b in unproj[:10])) if unproj else "")
+
     text = (
         "Verification for {}: total={}, divergent={}, critical={}, warning={}".format(
             team_name, result["total"], result["divergent"], result["critical"], result["warning"]) +
         details if result["divergences"] else
         "Verification for {}: total={}, divergent={}, critical={}, warning={} — clean!".format(
             team_name, result["total"], result["divergent"], result["critical"], result["warning"])
-    ) + residue_note + fresh_note
+    ) + residue_note + fresh_note + unproj_note
 
     return emit(args, {
         "team": team_name,
@@ -2965,6 +3449,10 @@ def _verify(args: argparse.Namespace) -> int:
         "beads_native": result.get("beads_native", False),
         "cache_fresh": result.get("cache_fresh", True),
         "stale_items": result.get("stale_items", []),
+        # W-647: `total` counts a bead the projection skipped. Report it, or
+        # the phantom row is invisible to a --json consumer too.
+        "unprojected": result.get("unprojected", []),
+        "unprojected_count": result.get("unprojected_count", 0),
         # Spec §6.3 / CC-01: surface the native fault text in work verify output
         # (leader LEADER-1, 2026-11-25). Without this the CLI showed errors=[]
         # even when a fault was recorded.
@@ -3618,11 +4106,139 @@ def _contribute(args: argparse.Namespace) -> int:
     return emit(args, payload, text)
 
 
+def _ref(args: argparse.Namespace) -> int:
+    """Cross-team references on an item (W-144): add, remove or list.
+
+    The reference stores (team, id, role) with provenance in THIS team's item
+    only -- it never reads or writes the other team's store here; resolution is
+    the waiting-on resolver's read-only job (W-147).
+    """
+    action = getattr(args, "ref_action", "list") or "list"
+    layout, _api, author, team_name, team, doc = _open_team(
+        args, require_server=False, write=action in ("add", "remove"))
+    items, item = _load_item(team, args.id)
+    if action == "list":
+        text = "\n".join("{} -> {}/{} ({})".format(item.id, r.get("team"), r.get("id"), r.get("role"))
+                         for r in item.refs) or "{} has no cross-team references".format(item.id)
+        return emit(args, {"team": team_name, "work": item.id, "refs": item.refs}, text)
+    owner_ok = bool(item.owner) and author.name == item.owner and author.is_member and author.verified
+    if not owner_ok:
+        # Rule 4 (W-144): the item's owner, its manager or the operator.
+        _require_manage(layout, team_name, author, item, doc, "ref")
+    from herdr_team.paths import validate_team_name
+
+    team_part, _, ref_raw = str(args.target or "").partition("/")
+    if not team_part or not ref_raw:
+        raise UsageError("a reference target looks like TEAM/W-N")
+    try:
+        ref_team = validate_team_name(team_part)
+    except HerdrTeamError:
+        raise UsageError("the reference team name is not valid: {}".format(team_part))
+    ref_id = W.parse_id(ref_raw)
+    exists = any(r.get("team") == ref_team and r.get("id") == ref_id for r in item.refs)
+    if action == "add" and exists:
+        raise HerdrTeamError("ref_exists", "{} already references {}/{}".format(item.id, ref_team, ref_id),
+                             EXIT_REFUSED, {"id": item.id, "ref": "{}/{}".format(ref_team, ref_id)})
+    if action == "remove" and not exists:
+        raise HerdrTeamError("ref_absent", "{} does not reference {}/{}".format(item.id, ref_team, ref_id),
+                             EXIT_REFUSED, {"id": item.id, "ref": "{}/{}".format(ref_team, ref_id)})
+    ref: Dict[str, Any] = {"team": ref_team, "id": ref_id}
+    if action == "add":
+        ref["role"] = args.role or "informs"
+    _before, after, _ev = _native_append(
+        team, author, doc, _event(author, doc, W.OP_REF, item.id, action=action, ref=ref), before=items)
+    item = after[item.id]
+    # T-17: a cross-team reference is a cross-team action; it leaves one row in
+    # the ACTING team's audit, like a link post and a handoff already do.
+    audit(layout, team_name, "work_ref", author,
+          {"id": item.id, "action": action, "ref": "{}/{}".format(ref_team, ref_id), "role": ref.get("role")})
+    return emit(args, {"team": team_name, "work": item.id, "action": action, "ref": ref, "refs": item.refs},
+                "{} {} reference {}/{}".format(item.id, "added" if action == "add" else "removed", ref_team, ref_id))
+
+
+def _revise(args: argparse.Namespace) -> int:
+    """Reorder the team's work into one order of operations (W-133).
+
+    propose writes a record and changes nothing; a second, party-distinct
+    manager or lead approves that exact revision; apply writes the ranks once;
+    undo restores them from the record alone. The revision file is the order of
+    record: rank on the item is a convenience mirror (in beads-native mode it is
+    not round-tripped through the bead).
+    """
+    from herdr_team import work_revise as R
+    from herdr_team.cmd_roster import _team_ops
+
+    action = getattr(args, "rev_action", "list") or "list"
+    layout, _api, author, team_name, team, doc = _open_team(
+        args, require_server=False, write=action in ("propose", "approve", "apply", "undo"))
+    revisions = R.RevisionStore(team)
+    if action == "list":
+        rows = sorted(revisions.all().values(), key=lambda r: r.at, reverse=True)
+        payload = {"team": team_name, "revisions": [r.to_json() for r in rows]}
+
+        def listing() -> str:
+            if not rows:
+                return "no revisions in {}".format(team_name)
+            return "\n".join("{} {} by {} ({} items, {} band(s))".format(
+                r.id, r.status, r.by, len(r.after), len(r.bands)) for r in rows)
+        return emit(args, payload, listing())
+    if action == "show":
+        revision = revisions.get(str(args.revision or ""))
+        if revision is None:
+            raise HerdrTeamError("revision_unknown", "no revision {}".format(args.revision), EXIT_REFUSED)
+        text = "{} {} by {}\norder: {}\nbands: {}".format(
+            revision.id, revision.status, revision.by, " -> ".join(revision.order()),
+            " | ".join(", ".join(band) for band in revision.bands))
+        return emit(args, {"team": team_name, "revision": revision.to_json()}, text)
+
+    _team_ops(layout, team_name, author, "work revise " + action)
+
+    def record(action_name: str, revision: Any) -> None:
+        audit(layout, team_name, "work_revise_" + action_name, author,
+              {"revision": revision.id, "status": revision.status, "items": len(revision.after)})
+
+    if action == "propose":
+        items = W.load(team)
+        order: List[str] = []
+        for raw in args.order or []:
+            order.extend(part.strip() for part in raw.split(",") if part.strip())
+        revision = R.propose(team, items, by=author.name, order=order or None,
+                             rationale=str(args.rationale or ""))
+        record("propose", revision)
+        return emit(args, {"team": team_name, "revision": revision.to_json()},
+                    "{} proposed: {} item(s), {} band(s); nothing changed. Approve: {} work revise approve {}".format(
+                        revision.id, len(revision.after), len(revision.bands), CLI, revision.id))
+
+    def write_rank(item_id: str, rank: Any) -> None:
+        _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item_id, rank=rank))
+
+    if action == "approve":
+        revision = R.approve(revisions, str(args.revision or ""), by=author.name)
+        record("approve", revision)
+        return emit(args, {"team": team_name, "revision": revision.to_json()},
+                    "{} approved by {}; apply with: {} work revise apply {}".format(revision.id, author.name, CLI, revision.id))
+    if action == "apply":
+        revision = R.apply(revisions, str(args.revision or ""), by=author.name, write_rank=write_rank)
+        record("apply", revision)
+        return emit(args, {"team": team_name, "revision": revision.to_json()},
+                    "{} is {} ({} item(s) ranked)".format(revision.id, revision.status, len(revision.after)))
+    if action == "undo":
+        revision = R.undo(revisions, str(args.revision or ""), by=author.name, write_rank=write_rank)
+        record("undo", revision)
+        return emit(args, {"team": team_name, "revision": revision.to_json()},
+                    "{} undone; the prior order is restored from the record".format(revision.id))
+    raise UsageError("unknown revise action {}".format(action))
+
+
 _ACTIONS = {
     "add": _add, "list": _list, "ready": _list, "show": _show, "claim": _claim, "assign": _assign,
     "block": _block, "unblock": _unblock, "done": _done, "review": _review, "rule": _rule,
     "reopen": lambda a: _decide(a, W.OP_REOPEN), "close": lambda a: _decide(a, W.OP_CLOSE), "cancel": lambda a: _decide(a, W.OP_CANCEL),
     "update": _update, "brief": _brief, "deliberate": _deliberate, "brief-panel-disposition": _brief_panel_disposition, "next": _next, "wake": _wake, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
+    "note": _note,
+    "ref": _ref,
+    "handoff": _handoff,
+    "revise": _revise,
     "epic": _epic, "swarm": _swarm, "gate": _work_gate, "adopt-bead": _adopt_bead,
     "join": _join, "leave": _leave, "contribute": _contribute,
 }
