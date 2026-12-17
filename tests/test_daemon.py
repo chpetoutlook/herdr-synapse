@@ -1417,7 +1417,7 @@ class DeliveryTests(unittest.TestCase):
         text = prompts[0]["text"]
         self.assertTrue(text.startswith("[herdr-team nudge] 1 new board post for alpha-reviewer (seq {}). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n".format(seq)), text)
         self.assertIn("2) herdr-synapse ack (clears unread) 3) Non-progression is the problem", text)
-        self.assertTrue(text.endswith("claim what fits your role: herdr-synapse work list --ready --for-me"), text)
+        self.assertTrue(text.endswith(D.nudge.DUTY_HINT), text)
         self.assertLessEqual(len(text), D.nudge.MAX_NUDGE_CHARS)
         counts = self.d.teams["alpha"].ledger.counts()
         self.assertEqual((counts["intents"], counts["landed_working"], counts["wrong_target"]), (1, 1, 0))
