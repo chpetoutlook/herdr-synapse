@@ -321,6 +321,8 @@ def _run_pane(args: argparse.Namespace) -> int:
 def _add_asks_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ack", metavar="SEQ", type=int, help="acknowledge it: closes the ask and unblocks a waiting agent")
     parser.add_argument("--dismiss", metavar="SEQ", type=int, help="stop the popup reopening for this ask, without answering")
+    parser.add_argument("--peer", action="store_true",
+                        help="list the peer asks still pending between members (who asked whom), newest first")
 
 
 def _run_asks(args: argparse.Namespace) -> int:
@@ -333,6 +335,33 @@ def _run_asks(args: argparse.Namespace) -> int:
     if not team_name:
         raise HerdrTeamError("team_required", "no team; pass --team <name>", EXIT_REFUSED)
     team_paths = layout.team(team_name)
+    if getattr(args, "peer", False):
+        # The peer half of "what is waiting": member-to-member asking posts
+        # that no addressed seat has answered. The daemon nudges them
+        # (peer_ask / peer_ask_unread / peer_ask_escalate); this is the stable
+        # queue a member can look at instead of relying on the nudge alone.
+        from herdr_team import peer_asks as _peer_asks
+
+        peers = _peer_asks.pending(team_paths)
+        payload = {"team": team_name, "peer_pending": [
+            {"seq": r.get("seq"), "from": r.get("from"), "to": _peer_asks.targets(r),
+             "to_role": r.get("to_role"), "kind": r.get("kind"), "ts": r.get("ts"),
+             "text": " ".join(str(r.get("text") or "").split())[:200]} for r in peers]}
+
+        def peers_human() -> str:
+            if not peers:
+                return "no peer asks are pending in {}".format(team_name)
+            lines = ["{} peer ask(s) pending in {}:".format(len(peers), team_name)]
+            for r in peers:
+                who = ", ".join(_peer_asks.targets(r)) or (
+                    "role:" + str(r.get("to_role")) if r.get("to_role") else "the team")
+                lines.append("  #{} {} asked {} ({}, waiting {}): {}".format(
+                    r.get("seq"), r.get("from"), who, r.get("kind"), age_label(r),
+                    " ".join(str(r.get("text") or "").split())[:80]))
+            lines.append("answer one: herdr-synapse post --to <asker> --reply-to <seq> \"<text>\"")
+            return "\n".join(lines)
+
+        return emit(args, payload, peers_human())
     if args.ack is not None:
         record = next((r for r in _asks.pending(team_paths) if r.get("seq") == int(args.ack)), None)
         if record is None:

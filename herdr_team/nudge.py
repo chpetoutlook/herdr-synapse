@@ -5,8 +5,8 @@ refuses any text starting with ``[herdr-team`` or containing ``[n<digits>]``
 (``is_echo`` is that rule).
 
 Nudge, exact: ``[herdr-team nudge] 2 new board posts for reviewer (seq
-41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)`` (singular for
-one post, ``<= 140`` chars). A nudge is an instruction to act, not a message
+41-42). Do not reply. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread)`` (singular for
+one post, ``<= 620`` chars). A nudge is an instruction to act, not a message
 to answer: every typed nudge says so explicitly, because replying is
 echo-rejected and advances nothing. Briefing: one line ``<= 400`` chars, no newlines, the
 teammate list collapsing to ``<n> teammates, run herdr-synapse who`` when the
@@ -33,20 +33,31 @@ MARKER_BRIEFING = "[herdr-team briefing]"
 MARKER_PROBE = "[herdr-team probe"
 MARKER_INTERRUPT = "[herdr-team interrupt]"
 MARKER_PREFIX = "[herdr-team"
-MAX_NUDGE_CHARS = 165
+MAX_NUDGE_CHARS = 1560
 MAX_INTERRUPT_CHARS = 215  # room for the explicit ack command while keeping names + seq span
 #: Typed nudges are not conversation. An agent that replies to one gets an
 #: echo_rejected error and no state changes; it must run the named CLI command.
 #: Keep this phrase in every nudge and interrupt template so the instruction
 #: survives the seq-span and short-template fallbacks.
-ACTION_HINT = "Do not reply; run: "
+ACTION_HINT = "Do not reply. Run: "
+#: The nudge's own hint: it is a daemon message, not a teammate speaking, and it
+#: carries the standing duties a member owes the queue (2026-12-11).
+NUDGE_HINT = "This is a system message -- do not reply to this as if it's an agent. Run: "
+#: What a nudge asks for after the read and the ack: the queue is the work, not
+#: just the mail. Kept in one line -- a newline in typed text submits a prompt.
+DUTY_HINT = (
+    ' 3) Non-progression is the problem: anything not moving an item to done -- stall, wait, block, gate, condition, acceptance criterion, precondition, conflict, request, response, message -- is framed as a /resolve target and looped until done.'
+    ' 4) Loop (protocol: /synapse-drive or herdr-synapse orient): each intake gets a solution path and advances each round; post the delta and direct-message its stakeholders; revise and align statuses; end at done-with-evidence or ONE named escalation.'
+    ' Mgr/lead: every ruling, decision and message has an owner, knows the response to produce, and is in flight; assign unassigned, claim unclaimed; arbiters and arbitration processes progress their decision states every round.'
+    ' # Operator policy (no item exempt): pre-authorized when the recommended path is taken and verified safe by stakeholders + one other manager/lead (2 for an override); never lifts an engine safety gate.'
+    ' 5) Close: unblock under the policy; todo done/drop/clear --closed; status post to human + manager.'
+)
 #: Reading a board post without acking leaves the member's unread count intact,
-#: so every nudge must name both steps. The CLI prefix is implied by the first
-#: command; appending the full `herdr-synapse ack` would exceed the 140-char cap.
-ACK_HINT = "; then herdr-synapse ack (clears unread)"
-#: Long names force the short template; keep the ack there too, but drop the
-#: parenthetical so the 140-char cap still holds.
-ACK_HINT_SHORT = "; then herdr-synapse ack"
+#: so every nudge numbers both steps. The CLI prefix is implied by step 1.
+ACK_HINT = " 2) herdr-synapse ack (clears unread)"
+#: Long names force the short template; keep the ack there too, without the
+#: parenthetical, so the cap still holds.
+ACK_HINT_SHORT = " 2) herdr-synapse ack"
 MAX_BRIEFING_CHARS = 400
 MAX_BRIEF_LINE_CHARS = 300
 MAX_CHARTER_HEADLINE_CHARS = 120
@@ -125,8 +136,9 @@ def _cut(text: str, limit: int, ellipsis: str = "…") -> str:
     return text[: limit - len(ellipsis)].rstrip() + ellipsis
 
 
-def nudge_text(name: str, seqs: Sequence[int], nonce: int) -> str:
-    """``[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)``."""
+def nudge_text(name: str, seqs: Sequence[int], nonce: int,
+               spans: Optional[Sequence[Sequence[int]]] = None) -> str:
+    """``[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread) 3) Implement items ...``."""
     safe_name = validate_name(name)
     values = sorted({_validate_int(s, "seq") for s in seqs})
     if not values:
@@ -134,15 +146,27 @@ def nudge_text(name: str, seqs: Sequence[int], nonce: int) -> str:
     safe_nonce = _validate_int(nonce, "nonce")
     count = len(values)
     noun = "post" if count == 1 else "posts"
-    span = str(values[0]) if count == 1 else "{}-{}".format(values[0], values[-1])
-    text = "{marker} {n} new board {noun} for {name} (seq {span}). {hint}{cli} board --new [n{nonce}]{ack}".format(
-        marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, span=span, hint=ACTION_HINT,
-        cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT,
+    if spans:
+        # Thread-grouped spans: unread posts often sit in a few threads, and one
+        # span across all of them would claim a range holding hundreds of posts
+        # the member was not sent.
+        shown = []
+        for pair in list(spans)[:3]:
+            start, end = (_validate_int(pair[0], "seq"), _validate_int(pair[1], "seq"))
+            shown.append(str(start) if start == end else "{}-{}".format(start, end))
+        if len(spans) > 3:
+            shown.append("…")
+        span = ", ".join(shown)
+    else:
+        span = str(values[0]) if count == 1 else "{}-{}".format(values[0], values[-1])
+    text = "{marker} {n} new board {noun} for {name} (seq {span}). {hint}1) {cli} board --new [n{nonce}]{ack}{duty}".format(
+        marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, span=span, hint=NUDGE_HINT,
+        cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT, duty=DUTY_HINT,
     )
     if len(text) > MAX_NUDGE_CHARS:
-        text = "{marker} {n} new board {noun} for {name}. {hint}{cli} board --new [n{nonce}]{ack}".format(
-            marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, hint=ACTION_HINT,
-            cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT_SHORT,
+        text = "{marker} {n} new board {noun} for {name}. {hint}1) {cli} board --new [n{nonce}]{ack}{duty}".format(
+            marker=MARKER_NUDGE, n=count, noun=noun, name=safe_name, hint=NUDGE_HINT,
+            cli=DEFAULT_CLI, nonce=safe_nonce, ack=ACK_HINT_SHORT, duty=DUTY_HINT,
         )
     if len(text) > MAX_NUDGE_CHARS:
         raise NudgeTextError("nudge text exceeds {} chars".format(MAX_NUDGE_CHARS))
@@ -155,7 +179,7 @@ def build(name: str, seqs: Sequence[int], ledger_id: int) -> str:
 
 
 def interrupt_text(name: str, seqs: Sequence[int], nonce: int, sender: str) -> str:
-    """``[herdr-team interrupt] reviewer could not wait: 1 urgent board post for worker (seq 41). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)``.
+    """``[herdr-team interrupt] reviewer could not wait: 1 urgent board post for worker (seq 41). Do not reply. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread)``.
 
     The line the daemon types into a member's running turn for a teammate's
     ``post --interrupt``. Same shape as a nudge, so the recipient's skill
@@ -173,9 +197,9 @@ def interrupt_text(name: str, seqs: Sequence[int], nonce: int, sender: str) -> s
     noun = "post" if count == 1 else "posts"
     span = str(values[0]) if count == 1 else "{}-{}".format(values[0], values[-1])
     templates = (
-        "{marker} {sender} could not wait: {n} urgent board {noun} for {name} (seq {span}). {hint}{cli} board --new [n{nonce}]{ack}",
-        "{marker} {sender} could not wait: {n} urgent board {noun} for {name}. {hint}{cli} board --new [n{nonce}]{ack}",
-        "{marker} from {sender}. {hint}{cli} board --new [n{nonce}]{ack}",
+        "{marker} {sender} could not wait: {n} urgent board {noun} for {name} (seq {span}). {hint}1) {cli} board --new [n{nonce}]{ack}",
+        "{marker} {sender} could not wait: {n} urgent board {noun} for {name}. {hint}1) {cli} board --new [n{nonce}]{ack}",
+        "{marker} from {sender}. {hint}1) {cli} board --new [n{nonce}]{ack}",
     )
     for template in templates:
         for ack in (ACK_HINT, ACK_HINT_SHORT):
@@ -255,6 +279,10 @@ def briefing_lines(name: str, role: str, team: str, charter_headline: Optional[s
     if len(line) > MAX_BRIEFING_CHARS:
         raise NudgeTextError("briefing line exceeds {} chars".format(MAX_BRIEFING_CHARS))
     lines = [line]
+    # The daemon waits for an acknowledgement (a cursor write past this briefing) and
+    # re-delivers once without one. A separate line, because the main line has no room
+    # left in its 400-char budget and the command is the one thing that must be exact.
+    lines.append(ack_line())
     brief_text = _one_line(brief or "")
     if brief_text:
         body = _cut(brief_text, MAX_BRIEF_LINE_CHARS).rstrip(".")
@@ -262,6 +290,30 @@ def briefing_lines(name: str, role: str, team: str, charter_headline: Optional[s
     if canvas:
         lines.append(CANVAS_BRIEFING.format(marker=MARKER_BRIEFING, cli=DEFAULT_CLI))
     return lines
+
+
+def ack_line() -> str:
+    """The line that makes a briefing's acknowledgement explicit, with the exact command."""
+    return "{} ACK REQUIRED: run {} ack once you have read this; the team records it as your acknowledgement".format(
+        MARKER_BRIEFING, DEFAULT_CLI)
+
+
+def compact_reminder(name: str, team: str, cli_path: Optional[str] = None) -> List[str]:
+    """The short re-brief after a compaction: identity and where the full record is, nothing else.
+
+    A compaction summarizes the previous briefing away, so something must go back
+    (the daemon re-briefs on every detected compaction). The full briefing is not
+    that something: a long-running member compacts every few minutes and was being
+    re-injected with the whole charter headline, teammate roster and brief each
+    time. This keeps the identity and the ack requirement, which are what the
+    delivery machinery needs, at a fraction of the text.
+    """
+    cli = cli_path or DEFAULT_CLI
+    return [
+        '{} You are "{}" in team "{}". Your context was compacted -- this is the short reminder, not the full briefing. '
+        "Run {} me for the full record, then continue.".format(MARKER_BRIEFING, validate_name(name), team, cli),
+        ack_line(),
+    ]
 
 
 def probe_text(nonce: str) -> str:
@@ -291,3 +343,26 @@ def is_echo(text: Optional[str]) -> bool:
         if marker in text:
             return True
     return False
+
+#: The manager formalize instruction (manager_formalize_nudge, W-245): fixed
+#: and verbatim. The daemon adds counts and commands; it never decides.
+MANAGER_FORMALIZE_INSTRUCTION = (
+    "- Look at the board, talk to all team members, make sure all remaining steps\n"
+    "  and issues are formalized into beads and work items and assigned and claimed\n"
+    "  so they can be driven."
+)
+
+
+def manager_formalize_text(team: str, interval_s: float, open_n: int, unassigned: int,
+                           unclaimed: int, cli: str = "herdr-synapse") -> str:
+    """The one manager nudge: the fixed instruction, live counts, exact commands."""
+    return (
+        "Team Manager Nudge ({minutes} minutes):\n{instruction}\n"
+        "Board: {cli} --team {t} board --new --last 30\n"
+        "Queue: {cli} --team {t} work list\n"
+        "Open/unassigned/unclaimed: {o} / {u} / {c}\n"
+        "Formalize: work add | work assign | work claim   (beads via /beads-central)\n"
+        "Driver: {cli} --team {t} work show <W-ID>"
+    ).format(minutes=max(1, int(round(float(interval_s) / 60.0))),
+             instruction=MANAGER_FORMALIZE_INSTRUCTION, cli=cli, t=team,
+             o=int(open_n), u=int(unassigned), c=int(unclaimed))

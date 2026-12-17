@@ -18,13 +18,13 @@ class NudgeTextTests(unittest.TestCase):
     def test_exact_plural_text(self):
         self.assertEqual(
             nudge_text("reviewer", [41, 42], 17),
-            "[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)",
+            "[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread) 3) Non-progression is the problem: anything not moving an item to done -- stall, wait, block, gate, condition, acceptance criterion, precondition, conflict, request, response, message -- is framed as a /resolve target and looped until done. 4) Loop (protocol: /synapse-drive or herdr-synapse orient): each intake gets a solution path and advances each round; post the delta and direct-message its stakeholders; revise and align statuses; end at done-with-evidence or ONE named escalation. Mgr/lead: every ruling, decision and message has an owner, knows the response to produce, and is in flight; assign unassigned, claim unclaimed; arbiters and arbitration processes progress their decision states every round. # Operator policy (no item exempt): pre-authorized when the recommended path is taken and verified safe by stakeholders + one other manager/lead (2 for an override); never lifts an engine safety gate. 5) Close: unblock under the policy; todo done/drop/clear --closed; status post to human + manager.",
         )
 
     def test_exact_singular_text(self):
         self.assertEqual(
             nudge_text("reviewer", [41], 17),
-            "[herdr-team nudge] 1 new board post for reviewer (seq 41). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)",
+            "[herdr-team nudge] 1 new board post for reviewer (seq 41). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread) 3) Non-progression is the problem: anything not moving an item to done -- stall, wait, block, gate, condition, acceptance criterion, precondition, conflict, request, response, message -- is framed as a /resolve target and looped until done. 4) Loop (protocol: /synapse-drive or herdr-synapse orient): each intake gets a solution path and advances each round; post the delta and direct-message its stakeholders; revise and align statuses; end at done-with-evidence or ONE named escalation. Mgr/lead: every ruling, decision and message has an owner, knows the response to produce, and is in flight; assign unassigned, claim unclaimed; arbiters and arbitration processes progress their decision states every round. # Operator policy (no item exempt): pre-authorized when the recommended path is taken and verified safe by stakeholders + one other manager/lead (2 for an override); never lifts an engine safety gate. 5) Close: unblock under the policy; todo done/drop/clear --closed; status post to human + manager.",
         )
 
     def test_build_alias_and_ranges(self):
@@ -38,17 +38,29 @@ class NudgeTextTests(unittest.TestCase):
         long_name = "a" * 32
         text = nudge_text(long_name, [9999999, 99999999], 999999999)
         self.assertLessEqual(len(text), MAX_NUDGE_CHARS)
-        self.assertNotIn("(seq", text, "the seq range is dropped before the cap is exceeded")
-        self.assertTrue(text.startswith("[herdr-team nudge] 2 new board posts for " + long_name + ". Do not reply; run: herdr-synapse board --new [n"))
-        with self.assertRaises(NudgeTextError):
-            nudge_text(long_name, [1] * 5, 10 ** 30)
+        self.assertTrue(text.startswith("[herdr-team nudge] 2 new board posts for " + long_name + " (seq "))
+        self.assertIn("do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n", text)
+        # with a tighter cap the seq span is what gets dropped first
+        import unittest.mock as mock
+        from herdr_team import nudge as N
+        with mock.patch.object(N, "MAX_NUDGE_CHARS", 1240):
+            text = nudge_text(long_name, [9999999, 99999999], 999999999)
+            self.assertLessEqual(len(text), 1240)
+            self.assertNotIn("(seq", text, "the seq range is dropped before the cap is exceeded")
+            self.assertIn("do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n", text)
+        with mock.patch.object(N, "MAX_NUDGE_CHARS", 1240):
+            with self.assertRaises(NudgeTextError):
+                nudge_text(long_name, [1] * 5, 10 ** 60)
 
     def test_nudge_says_do_not_reply_even_on_fallback(self):
         full = nudge_text("reviewer", [41, 42], 17)
-        self.assertIn("Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)", full)
-        fallback = nudge_text("a" * 32, [9999999, 99999999], 999999999)
+        self.assertIn("do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread)", full)
+        import unittest.mock as mock
+        from herdr_team import nudge as N
+        with mock.patch.object(N, "MAX_NUDGE_CHARS", 1240):
+            fallback = nudge_text("a" * 32, [9999999, 99999999], 999999999)
         self.assertNotIn("(seq", fallback)
-        self.assertIn("Do not reply; run: herdr-synapse board --new [n999999999]", fallback)
+        self.assertIn("do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n999999999]", fallback)
 
     def test_only_validated_names_and_integers(self):
         for bad in ("Reviewer", "rev iewer", "human", "all", "me", "", "x\n", "-x", "a" * 33, 42):
@@ -77,7 +89,7 @@ class BriefingTests(unittest.TestCase):
     def test_exact_line(self):
         # A 33-char headline keeps this exact plan-9.2 line under the 400-char cap.
         lines = briefing_lines("vuln-hunt-worker", "worker", "vuln-hunt", "Fix the BFF session-isolation bug", TEAMMATES, None, "herdr-synapse")
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines), 2)
         self.assertEqual(
             lines[0],
             '[herdr-team briefing] You are "vuln-hunt-worker" (worker) in team "vuln-hunt": '
@@ -85,6 +97,7 @@ class BriefingTests(unittest.TestCase):
             "This is context, not a task. Run herdr-synapse --skill once, then herdr-synapse orient, "
             "then continue. Teammates are peers: post to the board, never prompt their panes.",
         )
+        self.assertEqual(lines[1], "[herdr-team briefing] ACK REQUIRED: run herdr-synapse ack once you have read this; the team records it as your acknowledgement")
         self.assertEqual(len(lines[0]), 334)
         self.assertNotIn("\n", lines[0])
 
@@ -168,17 +181,25 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(len(crowded), MAX_BRIEFING_CHARS)
         self.assertEqual(nudge._cut("x" * 300, nudge.MAX_CHARTER_HEADLINE_CHARS), "x" * 119 + "…")
 
+    def test_compact_reminder_is_short_and_still_needs_an_ack(self):
+        lines = nudge.compact_reminder("vuln-hunt-worker", "vuln-hunt", "herdr-synapse")
+        self.assertEqual(len(lines), 2)
+        self.assertIn('You are "vuln-hunt-worker" in team "vuln-hunt"', lines[0])
+        self.assertIn("short reminder", lines[0])
+        self.assertEqual(lines[1], nudge.ack_line())
+        self.assertLess(sum(len(x) for x in lines), 350, "the whole point is that it is small")
+
     def test_brief_second_line(self):
         lines = briefing_lines("vuln-hunt-worker", "worker", "vuln-hunt", "Goal", TEAMMATES, "Own the patch.\nNever touch the reviewer's files.", "herdr-synapse")
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[1], "[herdr-team briefing] Your brief: Own the patch. Never touch the reviewer's files. Full text: herdr-synapse me")
-        self.assertEqual(len(briefing_lines("vuln-hunt-worker", "worker", "vuln-hunt", "Goal", TEAMMATES, "   ", "herdr-synapse")), 1)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[2], "[herdr-team briefing] Your brief: Own the patch. Never touch the reviewer's files. Full text: herdr-synapse me")
+        self.assertEqual(len(briefing_lines("vuln-hunt-worker", "worker", "vuln-hunt", "Goal", TEAMMATES, "   ", "herdr-synapse")), 2)
 
     def test_brief_cut_to_300(self):
         brief = "B" * 400
         lines = briefing_lines("vuln-hunt-worker", "worker", "vuln-hunt", "Goal", TEAMMATES, brief, "herdr-synapse")
-        self.assertTrue(lines[1].startswith("[herdr-team briefing] Your brief: " + "B" * 299 + "…. Full text: herdr-synapse me"))
-        body = lines[1][len("[herdr-team briefing] Your brief: "):-len(". Full text: herdr-synapse me")]
+        self.assertTrue(lines[2].startswith("[herdr-team briefing] Your brief: " + "B" * 299 + "…. Full text: herdr-synapse me"))
+        body = lines[2][len("[herdr-team briefing] Your brief: "):-len(". Full text: herdr-synapse me")]
         self.assertLessEqual(len(body), 300)
 
     def test_validation(self):
@@ -220,3 +241,4 @@ class ProbeAndEchoTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

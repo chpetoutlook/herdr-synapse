@@ -2779,7 +2779,9 @@ class Daemon:
         unassigned: List[Any] = []
         for item in _work.sorted_items(items):
             if item.status == _work.STATUS_OPEN:
-                if _work.is_ready(item, items):
+                # An anchor is ownerless BY DESIGN (an epic anchor): nudging an
+                # assignment for it every cycle is the noise this skips.
+                if _work.is_ready(item, items) and not getattr(item, "anchor", False):
                     unassigned.append(item)
             elif item.status == _work.STATUS_ASSIGNED and item.attempt is None:
                 # Assigned but never claimed: its owner is the only one who can start it.
@@ -2903,6 +2905,14 @@ class Daemon:
                 if item.status == _work.STATUS_IN_PROGRESS and item.attempt is not None:
                     claimed = _work.store_parse_iso(item.attempt.claimed_at)
                     last = _work.store_parse_iso(item.updated_at) or claimed
+                    # A status line the owner posted after the claim is activity, not
+                    # a stall (git-deep #162850 after its claim): the owner's newest
+                    # post counts as the item's last sign of life when it is newer.
+                    owner_rt = team.rt(str(item.owner or "")) if item.owner else None
+                    post = getattr(owner_rt, "last_post", None)
+                    post_at = _parse_iso(post.get("ts")) if isinstance(post, dict) else None
+                    if post_at is not None and (last is None or post_at > last):
+                        last = post_at
                     if last is not None and now - last > _work.QUIET_AFTER_S:
                         if item.owner:
                             to_quiet.setdefault(str(item.owner), []).append(item)
@@ -5046,6 +5056,7 @@ class Daemon:
         self._phase("asks", lambda: self.raise_asks(now))
         self._phase("lead_escalate", lambda: self._escalate_unanswered_lead_questions(now))
         self._phase("operator_unblock", lambda: self.operator_unblock_tick(self.wall_clock()))
+        self._phase("mcd_refresh", lambda: self.mcd_refresh_tick(now))
         self._phase("dispositions", lambda: self._expire_dispositions(self.wall_clock()))
         self._phase("sweep_unread", lambda: self.sweep_all_unread(now))
         self._phase("link_receipts", lambda: self.poll_link_receipts(now))
@@ -5174,6 +5185,36 @@ class Daemon:
                 self.counters["phase_errors"] += 1
                 self.log("{}: operator_unblock pass failed: {}: {}".format(
                     team.name, type(err).__name__, err))
+
+    def mcd_refresh_tick(self, now_ms: float) -> None:
+        """Keep each enabled team's macro graph current on its interval (MCD L4/L5).
+
+        On-demand `mcd register` remains the manual path; this is the automatic
+        one, throttled per team. It is a no-op for a team that has not enabled
+        it, and one team's failure never stops the rest.
+        """
+        from herdr_team.mcd import refresh as _refresh
+
+        now = now_ms / 1000.0
+        last = getattr(self, "_mcd_last_s", None)
+        if last is None:
+            last = self._mcd_last_s = {}
+        for team in list(self.teams.values()):
+            try:
+                if not _refresh.enabled(team):
+                    continue
+                interval = _refresh.interval_s(team)
+                if team.name not in last:
+                    last[team.name] = now - interval  # the first tick refreshes
+                if now - last[team.name] < interval:
+                    continue
+                last[team.name] = now
+                report = _refresh.refresh_team(team.paths, beads_dir=_refresh.config_of(team).get("beads_dir"))
+                if report.get("ops"):
+                    self.log("{}: mcd refreshed {} operations".format(team.name, report["ops"]))
+            except Exception as err:  # noqa: BLE001 - one team must not stop the rest
+                self.counters["phase_errors"] += 1
+                self.log("{}: mcd refresh failed: {}: {}".format(team.name, type(err).__name__, err))
 
     def queue_tick(self) -> None:
         """Drain each team's prompt queue: expiry, delivery, ack, retention, webhook.

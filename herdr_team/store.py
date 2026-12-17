@@ -380,12 +380,22 @@ SYSTEM_EVENTS = (
     "permissions_changed", "model_changed", "model_applied", "restart_failed", "agent_swapped", "swap_control_cancelled",
     "link_established", "link_broken", "link_read",
     "board_cleared",
+    # The 15-minute manager formalize beat and its one unresolved line (W-245).
+    "manager_formalize_nudge", "manager_formalize_unresolved",
+    # A park on an operator-held gate, composed as one structured decision request
+    # (item, gate, measurement, decision, evidence, safe default). See operator_unblock.
+    "operator_ask",
     # 0.19: work items, facts, schedules
     "work_ready", "work_orphan", "work_cancelled",
     # 0.23: the daemon's own work nudge. ``work_review`` wakes the named reviewer of a
     # settled item; ``manager_nudge`` wakes the manager whose queue needs judgement.
     # Both report, neither assigns: the manager still decides who gets what.
     "work_review", "manager_nudge",
+    # A settled item is waiting on a named reviewer's verdict, reminded until it acts.
+    "work_review_waiting",
+    # The de-stall sweep: a member waits on the operator, and the manager is told
+    # (with the policy) or the wait is closed. ``de_stall_closed`` carries the digest.
+    "de_stall", "de_stall_closed",
     # 0.23: the pending digest for the team's lead -- every item that cannot move on
     # its own, with the command that moves it. Reports and wakes; the lead decides.
     "leader_pending",
@@ -439,6 +449,31 @@ SYSTEM_EVENTS = (
     # was refused ("system record needs a known event") and the delivery audit
     # trail was lost (opencode-1-7vi).
     "direct_prompt",
+    # 0.24.2: the peer-ask reminders. ``asks.py`` covers questions to the
+    # operator; these cover a member's question to a teammate that was read and
+    # not answered (``peer_ask``), the sender's escalation lane when it stays
+    # open (``peer_ask_escalate``), and the earlier notice that it is still
+    # unread (``peer_ask_unread``) so the lossy mail ladder is not the only
+    # thing standing between the two seats.
+    "peer_ask", "peer_ask_escalate", "peer_ask_unread",
+    # A seat the pane sees working while the tracker has no item for it: either
+    # work the tracker is missing or a side errand the team should hear about.
+    # One line back from the seat is the whole ask.
+    "work_offbook",
+    # 0.25 operator-unblock circuit: a blocked item with no ask or packet
+    # (``operator_ask_missing``), an ask that never reached the operator
+    # (``ask_undelivered``), a lead that never answered (``lead_unresponsive``),
+    # and a disposition whose revocation window passed unexecuted
+    # (``disposition_expired``). Like every entry above, these are here because
+    # the caller posts them: an unregistered event is refused by the store.
+    "operator_ask_missing", "ask_undelivered", "lead_unresponsive", "disposition_expired",
+    "disposition_unanswered",
+    # W-127: the held job's own records - the window was extended once because
+    # the operator had not read the disposition, and a revocation cancelled it.
+    "disposition_window_extended", "disposition_revoked",
+    # A member's role was changed by `herdr-synapse role` (it routes work and
+    # keys the party used by verification, so the change is announced).
+    "role_changed",
 )
 #: Every key of a stored record in file order (docs/cli.md section 10).
 RECORD_KEYS = (

@@ -918,7 +918,7 @@ def _tier_popup(env: Dict[str, str], layout: Layout, api: Any, team: Optional[st
     return author
 
 
-def _tier_pane(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str], as_human: bool, require_server: bool, team_explicit: bool = True) -> Author:
+def _tier_pane(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str], as_human: bool, require_server: bool, team_explicit: bool = True, cross_team_review: bool = False, cross_team_charter: bool = False, cross_team_coordination: bool = False) -> Author:
     pane_env = str(env.get("HERDR_PANE_ID"))
     env_team = _env_team(env, team)
     # W-16: a DESIGNATED superuser pane/session carries operator authority
@@ -963,7 +963,8 @@ def _tier_pane(env: Dict[str, str], layout: Layout, api: Any, team: Optional[str
 
     if pane.get("agent"):
         return _agent_pane_author(env, layout, api, pane, current_pane, origin, env_team, as_human, team_explicit,
-                                  designated=_designated_pane_author_for(designated, current_pane))
+                                  designated=_designated_pane_author_for(designated, current_pane),
+                                  cross_team_review=cross_team_review, cross_team_charter=cross_team_charter, cross_team_coordination=cross_team_coordination)
     return _shell_pane_author(env, layout, api, pane, current_pane, origin, env_team)
 
 
@@ -988,9 +989,81 @@ def _offline_pane_author(env: Dict[str, str], layout: Layout, env_team: Optional
     return author
 
 
-def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict[str, Any], current_pane: str, origin: Dict[str, Any], env_team: Optional[str], as_human: bool, team_explicit: bool = True, designated: Optional[Author] = None) -> Author:
+#: Teams whose verified members the operator authorized (2026-12-14) to rewrite ANY
+#: team's charter. This widens no membership: the caller stays a member of its own
+#: team and the charter gate records the cross-team act.
+CROSS_TEAM_CHARTER_TEAMS = frozenset({"synapse", "directors"})
+
+
+def _cross_team_charter_member(layout: Layout, terminal_id: Any,
+                               target_team: str) -> Optional[Tuple[str, Any]]:
+    """Resolve the caller in its own team for a cross-team charter write.
+
+    Returns ``(own_team, member)`` only when the caller's own team is one the
+    operator named (``CROSS_TEAM_CHARTER_TEAMS``). No link is required and no
+    membership is widened; ``charter.require_human`` is what decides authority.
+    """
+    try:
+        own_team, member = resolve_membership_auto(layout, terminal_id)
+    except HerdrTeamError:
+        return None
+    if own_team == target_team or own_team not in CROSS_TEAM_CHARTER_TEAMS:
+        return None
+    return own_team, member
+
+
+def _cross_team_coordination_member(layout: Layout, terminal_id: Any,
+                                    target_team: str) -> Optional[Tuple[str, Any]]:
+    """Resolve the caller in its own team for cross-team coordination (WC-3).
+
+    The caller must be a manager or a lead-tier member of its OWN team; the
+    target team's denylist decides later, per feature, whether the action is
+    allowed (``cross_team.cross_team_authorize``). No membership is widened:
+    the caller stays a member of its own team and acts as itself.
+    """
+    from herdr_team import cross_team as _cross
+
+    try:
+        own_team, member = resolve_membership_auto(layout, terminal_id)
+    except HerdrTeamError:
+        return None
+    if own_team == target_team:
+        return None
+    if not _cross.is_manager_or_lead({"manager": member.manager, "role": member.role}):
+        return None
+    return own_team, member
+
+
+def _cross_team_review_member(layout: Layout, terminal_id: Any,
+                              target_team: str) -> Optional[Tuple[str, Any]]:
+    """Resolve the caller in its own team for a cross-team review (T-13).
+
+    Only when an ACTIVE link joins the caller's team and ``target_team``.
+    Returns ``(own_team, member)`` or None. This widens no membership: the
+    caller remains a member of its own team, and the review command's
+    ``review_by`` check is what grants authority over the target item.
+    """
+    try:
+        own_team, member = resolve_membership_auto(layout, terminal_id)
+    except HerdrTeamError:
+        return None
+    if own_team == target_team:
+        return None
+    from herdr_team import links as _links
+
+    try:
+        link = _links.find(layout.session, target_team, own_team)
+    except Exception:  # noqa: BLE001 - an unreadable link registry is not a link
+        link = None
+    if link is None or not link.active:
+        return None
+    return own_team, member
+
+
+def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict[str, Any], current_pane: str, origin: Dict[str, Any], env_team: Optional[str], as_human: bool, team_explicit: bool = True, designated: Optional[Author] = None, cross_team_review: bool = False, cross_team_charter: bool = False, cross_team_coordination: bool = False) -> Author:
     kind = pane.get("agent")
     terminal_id = pane.get("terminal_id")
+    cross_home: Optional[str] = None
     live_name, _agent = _agent_name(api, current_pane)
     origin["agent"] = kind
     origin["live_name"] = live_name
@@ -1027,9 +1100,24 @@ def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict
         except HerdrTeamError as err:
             if err.code in ("principal_ambiguous",):
                 raise
-            # not_a_member: principal not in target team - reject, don't widen
-            # Other errors: fall through to legacy behavior
+            # not_a_member: principal not in target team - reject, don't widen.
+            # The one exception is the review verb's narrow cross-team case
+            # (T-13, lead ruling): resolve the caller in its own team only when
+            # an ACTIVE link joins the two. Authority still comes from the
+            # item's review_by, never from this resolution.
             found = None
+            if cross_team_review and err.code == "not_a_member":
+                found = _cross_team_review_member(layout, terminal_id, env_team)
+            if cross_team_charter and err.code == "not_a_member":
+                found = _cross_team_charter_member(layout, terminal_id, env_team)
+            if cross_team_coordination and err.code == "not_a_member":
+                home = _cross_team_coordination_member(layout, terminal_id, env_team)
+                if home is not None:
+                    found = home
+                    # Only a resolution THROUGH this helper is a cross-team act.
+                    # A plain member found by widening is not (2026-12-15: that
+                    # bug made a team's own board read subject to its denylist).
+                    cross_home = home[0]
 
     elif env_team is not None and not team_explicit:
         # Default team hint (session's default_team): legacy behavior
@@ -1063,6 +1151,22 @@ def _agent_pane_author(env: Dict[str, str], layout: Layout, api: Any, pane: Dict
         origin["generation"] = member.generation
         origin["role"] = member.role
         origin["manager"] = member.manager
+        if cross_team_review and env_team is not None and team_name != env_team:
+            # T-13: the seat resolved in its own team to review on another one.
+            # The record names both: the seat's team here, the item's team by
+            # the command that wrote the verdict.
+            origin["team"] = team_name
+            origin["cross_team_review"] = True
+        if cross_team_charter and env_team is not None and team_name != env_team:
+            # Operator directive 2026-12-14: a member of an authorized team writes
+            # another team's charter. Same shape as T-13, no membership widening.
+            origin["team"] = team_name
+            origin["cross_team_charter"] = True
+        if cross_home is not None:
+            # WC-3: a manager/lead of its own team coordinates another team as
+            # itself. The denylist is consulted by the verb's gate, per feature.
+            origin["team"] = cross_home
+            origin["cross_team_coordination"] = True
         author.origin = origin
         if live_name and live_name != member.name and not member.retired_name_active(live_name):
             author.reason = "live agent name {!r} differs from roster name {!r}".format(live_name, member.name)
@@ -1329,13 +1433,14 @@ def _designated_pane_confirmed(
     return None, reason
 
 
-def _seat_name_for_pane(layout: Layout, pane_id: str, env: Dict[str, str]) -> Optional[str]:
-    """The roster name of the agent seat on ``pane_id``, for a record's from line.
+def _seat_for_pane(layout: Layout, pane_id: str, env: Dict[str, str]) -> Optional[Tuple[str, str]]:
+    """The roster seat on ``pane_id`` as ``(name, team)``, for a record's from line and origin.
 
     A designated superuser resolves as the operator for AUTHORITY, but a board
-    record it writes must name the seat it came from (W-102). The name is
-    never taken from the environment alone: it must match a live member bound
-    to this same pane in a team of this session.
+    record it writes must name the seat it came from and the team that seat
+    belongs to (W-102, W-136). The name is never taken from the environment
+    alone: it must match a live member bound to this same pane in a team of
+    this session.
     """
     from herdr_team import roster as _roster
 
@@ -1348,7 +1453,7 @@ def _seat_name_for_pane(layout: Layout, pane_id: str, env: Dict[str, str]) -> Op
     if wanted_team in team_names:
         team_names.remove(wanted_team)
         team_names.insert(0, wanted_team)
-    found: Optional[str] = None
+    found: Optional[Tuple[str, str]] = None
     for team_name in team_names:
         try:
             doc = _roster.load_team(layout.team(team_name))
@@ -1358,9 +1463,9 @@ def _seat_name_for_pane(layout: Layout, pane_id: str, env: Dict[str, str]) -> Op
             if member.is_human or member.status == "left" or member.pane_id != pane_id:
                 continue
             if wanted_name and member.name == wanted_name:
-                return member.name
+                return member.name, team_name
             if found is None:
-                found = member.name
+                found = (member.name, team_name)
     return found
 
 
@@ -1424,10 +1529,14 @@ def _designated_superuser_author(
         origin_extra["session_id"] = session_env
     author.origin = origin_extra
     # W-102: authority stays the operator's (name ``human``); the record's
-    # from line names the seat behind the designation.
-    seat = _seat_name_for_pane(layout, confirmed_pane, env)
+    # from line names the seat behind the designation. W-136: the origin also
+    # carries that seat's TEAM and says the authority came from a designation,
+    # so a reader of the other team's board can attribute it without guessing.
+    seat = _seat_for_pane(layout, confirmed_pane, env)
     if seat:
-        author.attribution = seat
+        author.attribution = seat[0]
+        author.origin["team"] = seat[1]
+        author.origin["designated_superuser"] = True
     author.reason = "designated superuser pane/session"
     audit(layout, resolved_team, "superuser_action", author,
           {"action": "designated_superuser_pane_session", "pane_id": confirmed_pane,
@@ -1785,12 +1894,21 @@ def resolve_author(
     label: Optional[str] = None,
     require_server: bool = True,
     team_explicit: bool = True,
+    cross_team_review: bool = False,
+    cross_team_charter: bool = False,
+    cross_team_coordination: bool = False,
 ) -> Author:
     """Apply the tiers; raise ``not_a_member`` (3), ``author_mismatch`` (1), ``team_required`` (3).
 
     ``team_explicit`` says whether ``team`` came from ``--team`` / ``HERDR_TEAM`` /
     ``HERDR_TEAM_DIR`` (True) or only from the session's ``default_team`` (False);
     a member pane in another team is still resolved in the latter case.
+
+    ``cross_team_review`` is the one narrow exception (lead ruling 2026-12-13,
+    T-13): the review verb may resolve a verified member of a linked team as
+    itself, so it can give a verdict on an item whose ``review_by`` names it.
+    No other verb passes it, and it grants no membership on the target team --
+    the review's own ``review_by`` check remains the authority.
     """
     env = dict(env)
     entrypoint = env.get("HERDR_PLUGIN_ENTRYPOINT_ID")
@@ -1801,7 +1919,7 @@ def resolve_author(
     elif entrypoint:
         author = _tier_popup(env, layout, api, team)
     elif env.get("HERDR_PANE_ID"):
-        author = _tier_pane(env, layout, api, team, as_human, require_server, team_explicit)
+        author = _tier_pane(env, layout, api, team, as_human, require_server, team_explicit, cross_team_review, cross_team_charter, cross_team_coordination)
     else:
         author = _tier_outside(env, layout, api, team, as_human)
     if as_human and not author.is_human:

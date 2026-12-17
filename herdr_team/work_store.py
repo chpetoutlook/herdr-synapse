@@ -321,6 +321,19 @@ def item_type_labels(item: W.Item) -> List[str]:
     return out
 
 
+def gate_labels(item: W.Item) -> List[str]:
+    """``gate:<slug>`` for each named hold (W-310) - the bead's round-trip form."""
+    gates = getattr(item, "gates", None)
+    if not isinstance(gates, list):
+        return []
+    out: List[str] = []
+    for gate in gates:
+        slug = gate.get("slug") if isinstance(gate, dict) else gate
+        if isinstance(slug, str) and slug:
+            out.append("gate:{}".format(slug))
+    return out
+
+
 def item_type_label_divergence(item: W.Item, labels: Iterable[str]) -> List[str]:
     """The disagreements between an item and its bead labels (empty = clean).
 
@@ -506,6 +519,10 @@ class BeadsWorkStore(WorkStore):
                 deps.append(other_w)
 
         rank: Optional[int] = None
+        anchor = any(str(lab) == "synapse-anchor" for lab in (bead.get("labels") or []))
+        requester_override = next(
+            (str(lab).split(":", 1)[1].strip() for lab in (bead.get("labels") or [])
+             if isinstance(lab, str) and lab.startswith("synapse-requester:")), None)
         for label in bead.get("labels") or []:
             if isinstance(label, str) and label.startswith("synapse-rank:"):
                 try:
@@ -534,12 +551,13 @@ class BeadsWorkStore(WorkStore):
         item = W.Item(
             id=w_id,
             title=title,
-            requester=bead.get("created_by", "human"),
+            requester=requester_override or bead.get("created_by", "human"),
             created_at=created_at,
             brief=brief,
             owner=owner,
             priority=_priority_of_bead(bead),
             rank=rank,
+            anchor=anchor,
             deps=deps,
             review_by=[label.split(":", 1)[1].strip()
                        for label in (bead.get("labels") or [])
@@ -808,7 +826,7 @@ class BeadsWorkStore(WorkStore):
         desc = _make_description(item)
         args = ["create", item.title, "--description", desc, "--label", label,
                 "--label", "synapse-work-id:{}".format(item.id)]
-        for extra in item_type_labels(item):
+        for extra in item_type_labels(item) + gate_labels(item):
             args += ["--label", extra]
         if W.priority_of(item) != W.DEFAULT_PRIORITY:
             args += ["--priority", str(W.priority_of(item))]
@@ -2754,10 +2772,14 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             brief={k: str(v) for k, v in (event.get("brief") or {}).items()
                    if k in W.BRIEF_FIELDS and v},
             brief_panel_members=list(event.get("brief_panel_members") or []),
-            task_type=event.get("task_type"), fill=dict(event.get("fill") or {}))
+            task_type=event.get("task_type"), fill=dict(event.get("fill") or {}),
+            gates=event.get("gates") if isinstance(event.get("gates"), list) else [])
         bead_id = BeadsWorkStore().add_mirror(team, item) or ""
         for reviewer in (event.get("review_by") or []):
             _run_bd(["label", "add", bead_id, "synapse-review-by:{}".format(reviewer)], db_path=db)
+        if event.get("anchor"):
+            # Ownerless by design: the label is what a native rebuild reads.
+            _run_bd(["label", "add", bead_id, "synapse-anchor"], db_path=db)
     else:
         bead_id = _native_bead_id(team, wid)
     if not bead_id:
@@ -2957,6 +2979,27 @@ def native_write(team, event: Dict[str, Any], actor: Optional[str] = None) -> Op
             else:
                 for old in sorted(have_rank):
                     _run_bd(["label", "remove", bead_id, "synapse-rank:{}".format(old)], db_path=db)
+        if "anchor" in event:
+            # Anchor survives the bead as one presence label, replaced like
+            # the reviewer labels so a native rebuild reads the same state.
+            current_labels = _native_bead_labels(team, bead_id)
+            has = any(lab == "synapse-anchor" for lab in current_labels)
+            want = bool(event.get("anchor"))
+            if want and not has:
+                _run_bd(["label", "add", bead_id, "synapse-anchor"], db_path=db)
+            elif has and not want:
+                _run_bd(["label", "remove", bead_id, "synapse-anchor"], db_path=db)
+        if isinstance(event.get("requester"), str) and event["requester"]:
+            # A corrected requester is mirrored as one label, so a native
+            # rebuild reads the correction instead of the bead's created_by.
+            current_labels = _native_bead_labels(team, bead_id)
+            have = {lab.split(":", 1)[1] for lab in current_labels
+                    if isinstance(lab, str) and lab.startswith("synapse-requester:")}
+            if have != {event["requester"]}:
+                for old in sorted(have - {event["requester"]}):
+                    _run_bd(["label", "remove", bead_id, "synapse-requester:{}".format(old)], db_path=db)
+                if event["requester"] not in have:
+                    _run_bd(["label", "add", bead_id, "synapse-requester:{}".format(event["requester"])], db_path=db)
         if "review_by" in event:
             wanted = {str(r) for r in (event.get("review_by") or []) if r}
             current_labels = _native_bead_labels(team, bead_id)
@@ -3689,6 +3732,9 @@ def bead_to_item(team, bead: Dict[str, Any], bead_to_w: Optional[Dict[str, str]]
     if team_scope:
         fill["team"] = team_scope
     base.fill = fill
+    # W-310: the named gates round-trip as gate:<slug> labels.
+    base.gates = [{"slug": str(l).split(":", 1)[1], "by": None, "at": None}
+                  for l in labels if l.startswith("gate:") and l.split(":", 1)[1]]
     return base
 
 

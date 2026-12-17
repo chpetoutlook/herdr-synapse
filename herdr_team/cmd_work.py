@@ -328,9 +328,14 @@ def _cross_team_gate(layout: Any, team_name: str, author: Author, action: str, i
     home = str((getattr(author, "origin", {}) or {}).get("team") or team_name)
     try:
         basis = _cross.cross_team_authorize(author, layout.team(team_name), feature)
-    except _cross.CrossTeamError:
-        # A denied cross-team action is recorded too (WC-8 counts it).
-        audit(layout, home, "cross_team_denied", author, {"feature": feature, "target_team": team_name})
+    except _cross.CrossTeamError as err:
+        # A denied cross-team action is recorded too (WC-8 counts it), and the
+        # row names WHY: the refused feature and its basis (denylisted, or the
+        # error code for a hard denial). W-311.
+        details = err.details if isinstance(err.details, dict) else {}
+        audit(layout, home, "cross_team_denied", author,
+              {"feature": feature, "target_team": team_name,
+               "basis": details.get("basis") or err.code})
         raise
     if not basis:
         return None
@@ -1108,7 +1113,7 @@ def _add(args: argparse.Namespace) -> int:
         deps = W.check_deps(W.load(team), None, raw_deps)
     epic = W.parse_id(args.epic) if getattr(args, "epic", None) else None
     run = getattr(args, "run", None) or config.get("default_run_label")
-    _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run, priority=getattr(args, "priority", W.DEFAULT_PRIORITY), task_type=task_type, fill=fill or None))
+    _before, after, event = _native_append(team, author, doc, _event(author, doc, W.OP_CREATE, None, title=title, brief=brief, owner=owner, deps=deps, review_by=reviewers, epic=epic, run=run, priority=getattr(args, "priority", W.DEFAULT_PRIORITY), task_type=task_type, fill=fill or None, **({"anchor": True} if getattr(args, "anchor", False) else {})))
     item = after[event["id"]]
     # Tier 1: mirror to beads
     from herdr_team import work_store as WS
@@ -2274,6 +2279,21 @@ def _update(args: argparse.Namespace) -> int:
         # an operator errand. The self-review guard below is untouched either way.
         _require_lead(layout, team_name, author, item, doc, "update --review-by")
         fields["review_by"] = _validate_reviewers(doc, team_name, [r for r in args.review_by if r.strip()], layout.session)
+    if getattr(args, "anchor", None) is not None:
+        # Ownerless by design (or ordinary again): the nudge selector reads
+        # this; no owner or status moves.
+        _require_lead(layout, team_name, author, item, doc, "update --anchor")
+        fields["anchor"] = bool(args.anchor)
+    if getattr(args, "requester", None) is not None:
+        # Who asked for the item is an authority clause (the requester's checks
+        # in cmd_work/cmd_roster). Correcting it is a management act: the
+        # team's lead, a manager, or the operator - never a plain member, and
+        # never a silent one (the update is on the record).
+        _require_lead(layout, team_name, author, item, doc, "update --requester")
+        corrected = str(args.requester or "").strip()
+        if not corrected:
+            raise UsageError("--requester needs a name")
+        fields["requester"] = corrected
     # item_type: the type and the fill are routing data (no status/owner move).
     from herdr_team import task_types as _tt
     new_type = item.task_type
@@ -2566,6 +2586,7 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
         ("contribute", "record your contribution to the current attempt: it never settles, and a later correction is a new contribution"),
         ("note", "attach a note to an item, or list notes across items (any verified member; no claim needed)"),
         ("ref", "cross-team references: add/remove/list a pointer to another team's item (owner, manager or operator); stores (team, id, role), never the other item's state"),
+        ("hold", "named holds on an item: add/remove/list (a held item is not ready and earns no claim nudge)"),
         ("handoff", "hand off an item in two acts: the successor opens as its own item and the original ends with a pointer (one owner at a time; both audited)"),
         ("revise", "reorder the team's work into one order of operations: propose, approve (a second seat), apply, undo, list, show"),
     ]
@@ -2590,6 +2611,8 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="who must approve before it counts as done (repeatable)")
     p.add_argument("--brief-panel", action="store_true", help="seat an adversarial panel on the brief at creation using config.work.adversarial_panels.brief-panel; dispositions required before claimable")
     p.add_argument("--quick", action="store_true", help="a small item: no brief fields expected")
+    p.add_argument("--anchor", action="store_true",
+                   help="an ownerless anchor (epic anchor) by design: the assign nudge skips it")
     p.add_argument("--priority", type=int, choices=W.PRIORITIES, default=W.DEFAULT_PRIORITY,
                    metavar="0-4", help="rank (0 most urgent .. 4 least; default 2): orders every actionable list")
     _brief_arguments(p)
@@ -2669,6 +2692,11 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--to", required=True, metavar="MEMBER", help="who takes it (B's owner)")
     p.add_argument("--title", help="B's title (default: Handoff from A: <A's title>)")
     p.add_argument("--acceptance", help="B's acceptance (default: carried from A)")
+    p = parsers["hold"]
+    p.add_argument("id", metavar="W-N")
+    p.add_argument("gate_action", nargs="?", default="list", choices=("add", "remove", "list"),
+                   help="add: hold the item; remove: clear the hold; list: show them (default)")
+    p.add_argument("slug", nargs="?", help="the hold's slug (add/remove), e.g. license")
     p = parsers["ref"]
     p.add_argument("id", metavar="W-N", help="the dependent work item")
     p.add_argument("ref_action", nargs="?", default="list", choices=("add", "remove", "list"),
@@ -2686,10 +2714,17 @@ def _add_work_arguments(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--rationale", metavar="TEXT", help="why the order changes, for the record")
     p = parsers["update"]
     p.add_argument("--title")
+    p.add_argument("--requester", metavar="MEMBER|human",
+                   help="correct who requested the item (manager, lead or operator)")
     p.add_argument("--priority", type=int, choices=W.PRIORITIES, metavar="0-4",
                    help="rank (0 most urgent .. 4 least): orders every actionable list (manager, lead or operator)")
     p.add_argument("--deps", metavar="W-N[,W-N]", action="append", help="replace the dependencies")
     p.add_argument("--review-by", dest="review_by", metavar="NAME|role:R|human", action="append", help="replace the reviewers")
+    anchor = p.add_mutually_exclusive_group()
+    anchor.add_argument("--anchor", dest="anchor", action="store_true", default=None,
+                        help="make it an ownerless anchor: the assign nudge skips it")
+    anchor.add_argument("--no-anchor", dest="anchor", action="store_false",
+                        help="it is ordinary work again: it may be assigned and nudged")
     p.add_argument("--type", metavar="T", help="set the task type (from the team registry)")
     p.add_argument("--fill-role", dest="fill_role", metavar="R", action="append", help="who may claim: these roles (needs a task type)")
     p.add_argument("--fill-open", dest="fill_open", action="store_true", help="who may claim: anyone")
@@ -4106,6 +4141,47 @@ def _contribute(args: argparse.Namespace) -> int:
     return emit(args, payload, text)
 
 
+def _hold(args: argparse.Namespace) -> int:
+    """Named holds on an item (W-310): add, remove, list.
+
+    A gated item is not ready and earns no claim nudge (``work.is_ready``). The
+    owner, the manager or the operator holds or clears one; the record says who
+    added it.
+    """
+    layout, _api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    items, item = _load_item(team, args.id)
+    action = getattr(args, "gate_action", "list") or "list"
+    if action == "list":
+        gates = item.gates if isinstance(item.gates, list) else []
+        text = "\n".join("- {} (added by {}, {})".format(g.get("slug"), g.get("by") or "?", g.get("at") or "?")
+                         for g in gates)
+        return emit(args, {"team": team_name, "work": item.id, "gated": W.gates_held(item), "gates": item.gates},
+                    text or "no gates")
+    owner_ok = item.owner == author.name and author.is_member and author.verified
+    if not owner_ok:
+        # The owner, the manager or the operator - not any member (a peer's hold
+        # is not a gate).
+        _require_manage(layout, team_name, author, item, doc, "gate")
+    slug = str(getattr(args, "slug", None) or "").strip()
+    if not W.GATE_SLUG_RE.match(slug):
+        raise UsageError("a gate slug is lower-case words (license, security-review), max 32")
+    gates = [dict(g) for g in (item.gates if isinstance(item.gates, list) else [])]
+    if action == "add":
+        if any(g.get("slug") == slug for g in gates):
+            raise HerdrTeamError("gate_exists", "{} already carries the {} gate".format(item.id, slug),
+                                 EXIT_REFUSED, {"id": item.id, "gate": slug})
+        gates.append({"slug": slug, "by": author.name, "at": store.now_iso()})
+    elif action == "remove":
+        if not any(g.get("slug") == slug for g in gates):
+            raise HerdrTeamError("gate_absent", "{} carries no {} gate".format(item.id, slug),
+                                 EXIT_REFUSED, {"id": item.id, "gate": slug})
+        gates = [g for g in gates if g.get("slug") != slug]
+    _before, after, _ev = _native_append(team, author, doc, _event(author, doc, W.OP_UPDATE, item.id, gates=gates), before=items)
+    item = after[item.id]
+    return emit(args, {"team": team_name, "work": item.id, "gates": item.gates, "gated": W.gates_held(item)},
+                "{} {} gate {} ({} gate(s) hold it)".format(item.id, "added" if action == "add" else "removed", slug, len(item.gates)))
+
+
 def _ref(args: argparse.Namespace) -> int:
     """Cross-team references on an item (W-144): add, remove or list.
 
@@ -4237,6 +4313,7 @@ _ACTIONS = {
     "update": _update, "brief": _brief, "deliberate": _deliberate, "brief-panel-disposition": _brief_panel_disposition, "next": _next, "wake": _wake, "backend": _backend, "verify": _verify, "merge-slot": _merge_slot, "sync": _sync,
     "note": _note,
     "ref": _ref,
+    "hold": _hold,
     "handoff": _handoff,
     "revise": _revise,
     "epic": _epic, "swarm": _swarm, "gate": _work_gate, "adopt-bead": _adopt_bead,

@@ -35,7 +35,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from herdr_team import store
 from herdr_team.errors import EXIT_REFUSED, HerdrTeamError, UsageError
@@ -159,6 +159,22 @@ DEFAULT_DELIVERABLE_POLICY = "record"
 
 #: An attempt this long without a word from its owner is worth a look.
 QUIET_AFTER_S = 5 * 60
+#: The rank scale, matching Beads: 0 is the most urgent, 4 the least.
+PRIORITIES = (0, 1, 2, 3, 4)
+DEFAULT_PRIORITY = 2
+#: Aging: one rank of promotion per AGING_AFTER_DAYS waited, capped at
+#: AGING_MAX_STEPS, so a low-ranked item cannot starve under fresh urgent work.
+#: Ordering only -- it never touches delivery, review or blocking.
+AGING_AFTER_DAYS = 7
+AGING_MAX_STEPS = 2
+#: A note is a sentence or a paragraph, never a document.
+MAX_NOTE_CHARS = 4000
+#: Notes are append-only history, but a runaway loop must not grow an item
+#: without bound: at the cap a new note is refused and the old ones stay.
+MAX_NOTES = 500
+#: How many items one seat may hold in progress at once (item_type, PRF Q3):
+#: a hoarder starves the team. A manager may raise it per event (wip_limit).
+WIP_LIMIT = 3
 
 OP_CREATE = "create"
 OP_ASSIGN = "assign"
@@ -188,7 +204,16 @@ OP_BRIEF_PANEL = "brief_panel"
 OP_JOIN = "join"
 OP_LEAVE = "leave"
 OP_CONTRIBUTE = "contribute"
-OPS = (OP_CREATE, OP_ASSIGN, OP_CLAIM, OP_BLOCK, OP_UNBLOCK, OP_SETTLE, OP_REVIEW, OP_REOPEN, OP_CLOSE, OP_CANCEL, OP_UPDATE, OP_RULE, OP_DELIBERATE, OP_BRIEF_PANEL, OP_JOIN, OP_LEAVE, OP_CONTRIBUTE)
+OP_REF = "ref"
+#: An annotation on the item that changes nothing: no owner, no attempt, no
+#: verdict. Any seat with ``work add`` authority may write one, and it is
+#: mirrored as a bead comment so it survives a rebuild.
+OP_NOTE = "note"
+OPS = (OP_CREATE, OP_ASSIGN, OP_CLAIM, OP_BLOCK, OP_UNBLOCK, OP_SETTLE, OP_REVIEW, OP_REOPEN, OP_CLOSE, OP_CANCEL, OP_UPDATE, OP_RULE, OP_DELIBERATE, OP_BRIEF_PANEL, OP_JOIN, OP_LEAVE, OP_CONTRIBUTE, OP_NOTE, OP_REF)
+
+#: What a cross-team reference can mean (W-144): a hard dependency, context,
+#: a review gate, or an ownership handoff.
+REF_ROLES = ("blocks", "informs", "review", "handoff")
 
 
 def work_jsonl(team: TeamPaths) -> Any:
@@ -264,6 +289,16 @@ class Item:
     #: When set, the manager may accept it into item.brief via `work brief --apply`.
     proposed_brief: Optional[Dict[str, str]] = None
     owner: Optional[str] = None
+    #: Rank on the Beads 0-4 scale (0 is the most urgent); 2 when unset. It
+    #: orders every actionable list and never gates delivery or review.
+    priority: int = DEFAULT_PRIORITY
+    #: Fine-grained order of operations (W-133): an integer with gaps of
+    #: ``work_revise.RANK_STEP`` written only by an approved revision. None
+    #: means unranked. It changes no status, owner or attempt.
+    rank: Optional[int] = None
+    #: An ANCHOR is ownerless BY DESIGN (an epic anchor): the daemon never
+    #: nudges an assignment for it. Set with `work add --anchor`.
+    anchor: bool = False
     deps: List[str] = field(default_factory=list)
     review_by: List[str] = field(default_factory=list)
     #: Brief panel members for adversarial:brief-panel review spec.
@@ -299,12 +334,29 @@ class Item:
     #: W-56 the single principal who may settle the current attempt. None means
     #: the owner settles (the pre-W-56 behaviour). Named at join --settler.
     settler: Optional[str] = None
+    #: Annotations attached without changing state. Each entry:
+    #: {"n": int, "at": iso, "by": author, "text": str, "refs": [str]}. ``n`` is
+    #: positional (derived at apply), so replay and rebuild agree by construction.
+    notes: List[Dict[str, Any]] = field(default_factory=list)
     #: Open challenges that block approval. Each entry: {"id": int, "at": iso_ts, "by": author, "text": str, "status": "open|conceded|disposed", "disposition": Optional[str]}
     challenges: List[Dict[str, Any]] = field(default_factory=list)
     history: List[Dict[str, Any]] = field(default_factory=list)
     #: The operator's rulings on this item, newest last. A ruling is not an
     #: attempt: it decides an item that has none.
     rulings: List[Dict[str, Any]] = field(default_factory=list)
+    #: Cross-team references (W-144): each {"team", "id", "role", "added_by",
+    #: "added_at"}. A reference stores WHERE the other item lives and what the
+    #: relationship is -- never a copy of its status (ADR-X-03); resolution is
+    #: live and read-only (the waiting-on resolver, W-147).
+    refs: List[Dict[str, Any]] = field(default_factory=list)
+    #: Task type from the team registry (item_type): a routing key, not an owner.
+    task_type: Optional[str] = None
+    #: Who may claim it: {"by": "open"|"role", "roles": [str], "team": str|None}.
+    #: An empty dict is "open" (the pre-item_type behaviour).
+    fill: Dict[str, Any] = field(default_factory=dict)
+    #: Named holds (a license, a security review): each {"slug", "by", "at"}.
+    #: A gated item is not ready and earns no claim nudge until they are cleared.
+    gates: List[Dict[str, Any]] = field(default_factory=list)
     #: Beads ID for Tier 1+ mirror. Optional, missing = not synced.
     bead_id: Optional[str] = None
     epic: Optional[str] = None  # Tier 4b: the parent work item this one belongs to
@@ -312,10 +364,14 @@ class Item:
 
     @property
     def attempt(self) -> Optional[Attempt]:
-        """The live attempt, if one is open."""
-        if self.attempts and not self.attempts[-1].closed:
-            return self.attempts[-1]
-        return None
+        """The live attempt: the open one with the highest number.
+
+        Not simply the last in the list: a claim event can replay after a newer
+        one (the native reconcile appends out of order), and the list order is
+        not the attempt order -- n is.
+        """
+        open_attempts = [a for a in self.attempts if not a.closed]
+        return max(open_attempts, key=lambda a: a.n) if open_attempts else None
 
     @property
     def summary(self) -> Optional[str]:
@@ -332,12 +388,14 @@ class Item:
         current = self.attempt
         return {
             "id": self.id, "title": self.title, "status": self.status, "owner": self.owner,
+            "priority": self.priority, "rank": self.rank, "anchor": bool(self.anchor),
             "requester": self.requester, "deps": list(self.deps), "review_by": list(self.review_by),
             "brief": dict(self.brief), "rev": self.rev, "revisions": [dict(r) for r in self.revisions],
             "proposed_brief": dict(self.proposed_brief) if self.proposed_brief else None,
             "created_at": self.created_at, "updated_at": self.updated_at,
             "updated_by": self.updated_by, "block_reason": self.block_reason,
             "epic": self.epic, "run": self.run,
+            "refs": [dict(r) for r in self.refs],
             "attempt": current.to_json() if current is not None else None,
             "attempts": [a.to_json() for a in self.attempts], "reviews": list(self.reviews),
             "deliberations": [dict(d) for d in self.deliberations],
@@ -352,6 +410,9 @@ class Item:
             "summary": self.summary,
             "brief_panel_members": list(self.brief_panel_members),
             "brief_panel_dispositions": dict(self.brief_panel_dispositions),
+            "task_type": self.task_type,
+            "fill": dict(self.fill),
+            "gates": [dict(g) for g in self.gates] if isinstance(self.gates, list) else self.gates,
         }
 
 
@@ -360,6 +421,59 @@ def _int(value: Any, default: int) -> int:
         return int(value) if value is not None and not isinstance(value, bool) else default
     except (TypeError, ValueError):
         return default
+
+
+# --------------------------------------------------------------------------
+# the re-affirmation ceiling (operator-unblock)
+
+#: Refusal code when a block ruling adds nothing to a packet's thread.
+CEILING_REASON = "operator_unblock_ceiling"
+
+
+def packet_at(item: "Item") -> Optional[str]:
+    """The timestamp of the item's newest Unblock Packet note, or None.
+
+    A packet note is any note whose text parses as a v2 packet; the validator
+    is the write boundary, this is only the ceiling's reading.
+    """
+    from herdr_team import operator_unblock as OU
+
+    newest: Optional[str] = None
+    for note in item.notes or []:
+        if OU.parse_packet(note.get("text") or "") is None:
+            continue
+        at = str(note.get("at") or "")
+        if newest is None or at > newest:
+            newest = at
+    return newest
+
+
+def block_rulings_since_packet(item: "Item") -> List[Dict[str, Any]]:
+    """The block rulings recorded after the item's newest packet.
+
+    These are the re-affirmations: each says the same thing the packet already
+    says, without moving the item.
+    """
+    anchor = packet_at(item)
+    if anchor is None:
+        return []
+    return [r for r in item.rulings or []
+            if str(r.get("status")) == STATUS_BLOCKED and str(r.get("at") or "") > anchor]
+
+
+def ceiling_verdict(item: "Item", evidence: Optional[Iterable[Any]] = None) -> Optional[str]:
+    """``None`` to pass, ``"warn"`` on the first re-affirmation, ``"refuse"`` after.
+
+    A ruling that brings evidence nobody has brought before is new information,
+    not a re-affirmation, so it passes whatever the count.
+    """
+    prior = block_rulings_since_packet(item)
+    if not prior:
+        return None
+    known = {str(e) for r in prior for e in (r.get("evidence") or [])}
+    if {str(e) for e in (evidence or [])} - known:
+        return None
+    return "warn" if len(prior) == 1 else "refuse"
 
 
 def _dict(value: Any) -> Dict[str, Any]:
@@ -386,13 +500,18 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             rev=0,
             revisions=[{"rev": 0, "at": at, "by": by, "brief": dict(initial_brief), "proposed_by": None, "accepted_by": None}] if initial_brief else [],
             owner=event.get("owner") if isinstance(event.get("owner"), str) else None,
+            priority=priority_of(event),
             deps=_strs(event.get("deps")),
             review_by=_strs(event.get("review_by")),
             status=STATUS_ASSIGNED if isinstance(event.get("owner"), str) else STATUS_OPEN,
             updated_at=at, updated_by=by,
             epic=event.get("epic") if isinstance(event.get("epic"), str) else None,
             run=event.get("run") if isinstance(event.get("run"), str) else None,
+            anchor=bool(event.get("anchor")),
             bead_id=str(event["bead_id"]) if event.get("bead_id") else None,
+            task_type=str(event["task_type"]) if isinstance(event.get("task_type"), str) and event["task_type"] else None,
+            fill=dict(event["fill"]) if isinstance(event.get("fill"), dict) else {},
+            gates=_normalize_gates(event.get("gates")),
         )
         items[work_id] = item
         item.history.append({"op": op, "at": at, "by": by})
@@ -457,6 +576,12 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         item.blocked_from = None
         item.block_reason = None
     elif op == OP_SETTLE:
+        # One settlement closes the thread: a lagging older attempt that was
+        # never closed (out-of-order replay, W-149) is superseded here, or it
+        # would resurface as the live attempt once this one settles.
+        for other in item.attempts:
+            if other is not current and not other.closed:
+                other.closed = True
         if current is not None:
             current.settled_at = at
             current.outcome = str(event.get("outcome") or "")
@@ -506,7 +631,13 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         entry.update({"attempt": current.n if current else None, "outcome": outcome})
     elif op == OP_REVIEW:
         verdict = event.get("verdict")
-        item.reviews.append({"at": at, "by": by, "verdict": verdict, "note": event.get("note")})
+        review = {"at": at, "by": by, "verdict": verdict, "note": event.get("note")}
+        from_team = event.get("from_team")
+        if isinstance(from_team, str) and from_team:
+            # T-13: a reviewer from another team is attributed to its team in
+            # the record itself, so the verdict's provenance is not inferred.
+            review["team"] = from_team
+        item.reviews.append(review)
         if verdict == "approved":
             item.status = STATUS_DONE
         elif verdict == "changes":
@@ -586,6 +717,23 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             item.deps = _strs(event["deps"])
         if isinstance(event.get("review_by"), list):
             item.review_by = _strs(event["review_by"])
+        if event.get("priority") is not None:
+            # A rank is ordering data, not state: it changes no status, owner
+            # or attempt. Clamped on read, so a bad value can never break a list.
+            item.priority = priority_of(event)
+        if "rank" in event:
+            # The order of operations, written only by an approved revision
+            # (work_revise). Ordering data like priority: no state changes.
+            raw_rank = event.get("rank")
+            item.rank = int(raw_rank) if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) else None
+        if "anchor" in event:
+            # An anchor is ownerless by design; flipping it changes only the
+            # nudge selector, never an owner or a status.
+            item.anchor = bool(event.get("anchor"))
+        if isinstance(event.get("requester"), str) and event["requester"]:
+            # A corrected request attribution (who asked for it). Recorded as
+            # an ordinary update: no status, owner or attempt moves.
+            item.requester = event["requester"]
         if isinstance(event.get("brief_panel_members"), list):
             item.brief_panel_members = _strs(event["brief_panel_members"])
             # Initialize dispositions for new panel members
@@ -594,6 +742,16 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
                     item.brief_panel_dispositions[member] = ""
         if event.get("bead_id") is not None:
             item.bead_id = str(event["bead_id"])
+        if "task_type" in event:
+            # item_type: a routing key, no state change. An empty value clears.
+            raw_type = event.get("task_type")
+            item.task_type = str(raw_type) if isinstance(raw_type, str) and raw_type else None
+        if isinstance(event.get("fill"), dict):
+            # Replace the whole requirement: by/roles/team always travel together,
+            # so a partial merge could leave a role fill with no roles.
+            item.fill = dict(event["fill"])
+        if "gates" in event:
+            item.gates = _normalize_gates(event.get("gates"))
         if isinstance(event.get("owner"), str):
             # Owner reconciliation only. A rebuild replays an item's attempt
             # history, and the last attempt can belong to a seat the bead was
@@ -628,6 +786,21 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         if "run" in event:
             item.run = str(event["run"]) if isinstance(event.get("run"), str) and event["run"] else None
         entry["fields"] = sorted(k for k in event if k not in ("v", "op", "id", "at", "by", "by_via", "by_gen"))
+    elif op == OP_REF:
+        # A cross-team reference (W-144): add or remove one (team, id) entry.
+        # Lenient like every replay: a malformed event is ignored, not fatal.
+        ref = _dict(event.get("ref"))
+        ref_team, ref_id = ref.get("team"), ref.get("id")
+        if not isinstance(ref_team, str) or not ref_team or not isinstance(ref_id, str) or not ref_id:
+            return
+        if event.get("action") == "remove":
+            item.refs = [r for r in item.refs
+                         if not (r.get("team") == ref_team and r.get("id") == ref_id)]
+        elif not any(r.get("team") == ref_team and r.get("id") == ref_id for r in item.refs):
+            role = str(ref.get("role") or "informs")
+            item.refs.append({"team": ref_team, "id": ref_id,
+                              "role": role if role in REF_ROLES else "informs",
+                              "added_by": by, "added_at": at})
     elif op == OP_DELIBERATE:
         # Deliberation move: challenge, evidence, counter, concede, disposition
         move = str(event.get("move") or "")
@@ -764,6 +937,13 @@ def _apply(items: Dict[str, Item], event: Dict[str, Any]) -> None:
         })
         entry.update({"participant": str(event.get("participant") or by),
                       "attempt": current_attempt.n if current_attempt is not None else None})
+    elif op == OP_NOTE:
+        # An annotation, not a state change: no attempt, no verdict. ``n`` is
+        # positional so a replay and a rebuild number the same list the same way.
+        text = str(event.get("text") or "")
+        if text:
+            item.notes.append({"n": len(item.notes) + 1, "at": at, "by": by,
+                               "text": text, "refs": _strs(event.get("refs"))})
     elif op == OP_BRIEF_PANEL:
         # Brief panel disposition: panel member submits their disposition on the brief
         # Event fields: panel_member (str), disposition (str: "approved"|"changes"|"concern"), note (optional str)
@@ -807,8 +987,47 @@ def load(team: TeamPaths) -> Dict[str, Item]:
     return items
 
 
-def sorted_items(items: Dict[str, Item]) -> List[Item]:
-    return sorted(items.values(), key=lambda i: id_number(i.id))
+def sorted_items(items: Dict[str, Item], now: Optional[float] = None) -> List[Item]:
+    """Actionable order: a revision rank first, then effective rank, then id.
+
+    The rank is the team's order of operations, written only by an approved
+    revision (work_revise): ranked items come before unranked ones, lowest
+    rank first, and within a rank the aged priority decides (FIFO). The rank
+    is aged (see :func:`effective_priority`), so an old low-ranked item rises
+    above a fresh higher-ranked one after enough waiting. Every list -- CLI,
+    daemon, digest -- goes through here, so they cannot disagree.
+    """
+    def key(i: Item):
+        ranked = i.rank is not None
+        return (0 if ranked else 1, i.rank if ranked else 0,
+                effective_priority(i, now), id_number(i.id))
+    return sorted(items.values(), key=key)
+
+
+def priority_of(item: Any) -> int:
+    """An item's rank, clamped to the Beads scale; the default when unset or unreadable."""
+    value = item.get("priority") if isinstance(item, dict) else getattr(item, "priority", None)
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_PRIORITY
+    return min(max(value, PRIORITIES[0]), PRIORITIES[-1])
+
+
+def effective_priority(item: Any, now: Optional[float] = None) -> int:
+    """The rank after aging: one step per AGING_AFTER_DAYS waited, capped.
+
+    Aging is what keeps a low-ranked item from starving under a stream of fresh
+    high-ranked ones. It only affects ordering -- never delivery, review or
+    blocking -- and never raises a rank above the default for a missing stamp.
+    """
+    rank = priority_of(item)
+    stamp = store_parse_iso(getattr(item, "created_at", None)) or store_parse_iso(getattr(item, "updated_at", None))
+    if stamp is None:
+        return rank
+    now = time.time() if now is None else now
+    steps = min(AGING_MAX_STEPS, int(max(0.0, now - stamp) // (AGING_AFTER_DAYS * 86400)))
+    return max(PRIORITIES[0], rank - steps)
 
 
 # --------------------------------------------------------------------------
@@ -819,13 +1038,98 @@ def deps_done(item: Item, items: Dict[str, Item]) -> bool:
     return all(items.get(dep) is not None and items[dep].status == STATUS_DONE for dep in item.deps)
 
 
-def waiting_on(item: Item, items: Dict[str, Item]) -> List[str]:
-    return [dep for dep in item.deps if items.get(dep) is None or items[dep].status != STATUS_DONE]
+#: Ref roles that mean "do not start until the other item is done" (W-147).
+#: ``informs`` is context, ``review``/``handoff`` are tracked elsewhere, so only
+#: an explicit ``blocks`` reference gates readiness.
+BLOCKING_REF_ROLES = ("blocks",)
 
 
-def is_ready(item: Item, items: Dict[str, Item]) -> bool:
-    """Nobody is on it yet and nothing it depends on is unfinished."""
-    return item.status in (STATUS_OPEN, STATUS_ASSIGNED) and deps_done(item, items)
+def waiting_on_refs(item: Item, resolve: Callable[[str, str], Optional[Item]]) -> List[str]:
+    """Cross-team refs that still block this item, named ``team/id``.
+
+    ``resolve(team, id)`` reads the referenced team's store live and read-only;
+    it is injected so this stays a pure function (ADR-X-03: a reference never
+    stores the other item's status). An unreadable reference counts as waiting:
+    an unknown dependency is not a satisfied one.
+    """
+    out: List[str] = []
+    for ref in item.refs or []:
+        if not isinstance(ref, dict) or ref.get("role") not in BLOCKING_REF_ROLES:
+            continue
+        team_name, ref_id = str(ref.get("team") or ""), str(ref.get("id") or "")
+        if not team_name or not ref_id:
+            continue
+        label = "{}/{}".format(team_name, ref_id)
+        try:
+            other = resolve(team_name, ref_id)
+        except Exception:  # noqa: BLE001 - a failed read is not a satisfied dependency
+            other = None
+        if other is None or other.status != STATUS_DONE:
+            out.append(label)
+    return out
+
+
+def waiting_on(item: Item, items: Dict[str, Item],
+               resolve: Optional[Callable[[str, str], Optional[Item]]] = None) -> List[str]:
+    out = [dep for dep in item.deps if items.get(dep) is None or items[dep].status != STATUS_DONE]
+    if resolve is not None:
+        out.extend(waiting_on_refs(item, resolve))
+    return out
+
+
+#: A named gate's slug: lower-case words, max 32.
+GATE_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _normalize_gates(value: Any) -> List[Dict[str, Any]]:
+    """The gates as [{"slug", "by", "at"}]; a bare slug is kept (older records).
+
+    A non-list is returned UNCHANGED on purpose: ``gates_held`` treats an
+    unreadable gate list as gated (fail closed), and flattening it to [] here
+    would silently pass it.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return value
+    out: List[Dict[str, Any]] = []
+    for gate in value:
+        if isinstance(gate, dict) and gate.get("slug"):
+            out.append({"slug": str(gate["slug"]), "by": gate.get("by"), "at": gate.get("at")})
+        elif isinstance(gate, str) and gate:
+            out.append({"slug": gate, "by": None, "at": None})
+        else:
+            out.append({"slug": "", "by": None, "at": None})  # malformed -> held
+    return out
+
+
+def gates_held(item: Item) -> bool:
+    """True when a named gate holds the item.
+
+    A gate is a named hold (`license`, `security-review`, ...) that a person
+    clears; an UNREADABLE gate list is held too - a gate you cannot read is
+    not a gate you may pass (fail closed).
+    """
+    gates = getattr(item, "gates", None)
+    if gates is None or gates == []:
+        return False
+    if not isinstance(gates, list):
+        return True  # unreadable -> gated
+    for gate in gates:
+        slug = gate.get("slug") if isinstance(gate, dict) else gate
+        if not isinstance(slug, str) or not slug:
+            return True  # a malformed entry is unreadable -> gated
+    return bool(gates)
+
+
+def is_ready(item: Item, items: Dict[str, Item],
+             resolve: Optional[Callable[[str, str], Optional[Item]]] = None) -> bool:
+    """Nobody is on it yet, nothing it depends on is unfinished, and no gate holds it."""
+    if not (item.status in (STATUS_OPEN, STATUS_ASSIGNED) and deps_done(item, items)):
+        return False
+    if gates_held(item):
+        return False
+    return not (resolve is not None and waiting_on_refs(item, resolve))
 
 
 def newly_ready(before: Dict[str, Item], after: Dict[str, Item]) -> List[Item]:
@@ -979,6 +1283,21 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     if op == OP_ASSIGN:
         if item.status in FINAL:
             raise _refuse("work_final", "{} is {}; reopen it first".format(item.id, item.status), item)
+        # SU-C3 assign-time WIP: a manager may not hand an item to a seat that
+        # already holds the cap of in-progress items -- the same held set the
+        # claim-time cap counts (other items that seat owns with an open
+        # attempt). Assigning an item back to its current holder is not a new
+        # hold, and clearing the owner (unassign) is never capped.
+        assignee = event.get("owner")
+        if isinstance(assignee, str) and assignee and assignee != item.owner:
+            held = [i for i in items.values()
+                    if i.id != item.id and i.owner == assignee and i.status not in FINAL
+                    and any(a.owner == assignee and not a.closed for a in i.attempts)]
+            wip = _int(event.get("wip_limit"), WIP_LIMIT)
+            if len(held) >= wip:
+                raise _refuse("work_wip_limit",
+                              "{} already holds {} items in progress (limit {}); settle one first".format(assignee, len(held), wip),
+                              item, held=[i.id for i in held], limit=wip)
     elif op == OP_CLAIM:
         if item.status in FINAL or item.status in SETTLED_NEEDS_DECISION or item.status == STATUS_IN_REVIEW:
             raise _refuse("work_not_claimable", "{} is {}".format(item.id, item.status), item)
@@ -988,6 +1307,30 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
             raise _refuse("work_already_claimed", "you already hold attempt {} of {}".format(current.n, item.id), item, attempt=current.n)
         if not event.get("force") and not deps_done(item, items):
             raise _refuse("work_waiting", "{} waits on {}".format(item.id, ", ".join(waiting_on(item, items))), item, waiting_on=waiting_on(item, items))
+        # item_type: the fill requirement. This runs inside W.append's team
+        # lock, so the decision and the ownership write cannot interleave; the
+        # event records the role and team that passed (by_role/by_team).
+        fill = item.fill if isinstance(item.fill, dict) else {}
+        if str(fill.get("by") or "open") == "role" and not item.owner:
+            wanted = [str(r) for r in (fill.get("roles") or [])]
+            got_role = str(event.get("by_role") or "")
+            if wanted and got_role not in wanted:
+                raise _refuse("work_role_mismatch",
+                              "{} is for {}; you are {}".format(item.id, ", ".join(wanted), got_role or "unknown"),
+                              item, fill=wanted, role=got_role)
+        if fill.get("team") and str(event.get("by_team") or "") != str(fill.get("team")):
+            raise _refuse("work_team_mismatch",
+                          "{} is for team {}; you are {}".format(item.id, fill.get("team"), event.get("by_team") or "unknown"),
+                          item, team=fill.get("team"))
+        # WIP cap: a seat hoarding in-progress items starves the rest (PRF Q3).
+        held = [i for i in items.values()
+                if i.id != item.id and i.owner == by and i.status not in FINAL
+                and any(a.owner == by and not a.closed for a in i.attempts)]
+        wip = _int(event.get("wip_limit"), WIP_LIMIT)
+        if len(held) >= wip:
+            raise _refuse("work_wip_limit",
+                          "you already hold {} items in progress (limit {}); settle one first".format(len(held), wip),
+                          item, held=[i.id for i in held], limit=wip)
     elif op == OP_BLOCK:
         if item.status not in (STATUS_IN_PROGRESS, STATUS_ASSIGNED, STATUS_CHANGES):
             raise _refuse("work_not_active", "only work in progress can be blocked; {} is {}".format(item.id, item.status), item)
@@ -1062,6 +1405,12 @@ def validate(items: Dict[str, Item], event: Dict[str, Any]) -> None:
     elif op == OP_UPDATE:
         if item.status in FINAL:
             raise _refuse("work_final", "{} is {}; reopen it first".format(item.id, item.status), item)
+        if event.get("priority") is not None:
+            value = event.get("priority")
+            if isinstance(value, bool) or value not in PRIORITIES:
+                raise _refuse("work_bad_priority",
+                              "{}: a rank is one of {}".format(item.id, ", ".join(str(p) for p in PRIORITIES)),
+                              item)
         # P1-5: clearing reviewers while awaiting a verdict leaves an
         # in_review item with no actor and no nudge. Force is the explicit
         # escape hatch (the board post records why).
@@ -1229,6 +1578,34 @@ def next_id(items: Dict[str, Item]) -> str:
     return "W-{}".format(max([id_number(i) for i in items] + [0]) + 1)
 
 
+def claim_actor_identity(team: TeamPaths, event: Dict[str, Any]) -> None:
+    """Stamp a claim's ``by_role``/``by_team`` from the roster, in place.
+
+    The assignment fit gate (``validate``) decides on these fields, so they are
+    computed from ``team.json`` at the moment of the decision -- under
+    ``team_lock`` in ``append`` -- never trusted from the caller. A role edit
+    that landed between the caller's read and the append wins (D-4,
+    synapse_upgrade 08 section 5a): the gate is locked on computation, not
+    only on consumption. A member with no roster row gets empty fields, which
+    fail a role fill and pass an open one, exactly as a caller-stamped empty
+    string did. Until this ran, ``_claim`` stamped from its pre-lock read
+    (``cmd_work._claim``).
+    """
+    by = event.get("by")
+    role = ""
+    if isinstance(by, str) and by:
+        try:
+            doc = store.RosterStore(team).load()
+        except Exception:  # noqa: BLE001 - an unreadable roster stamps empty, never forged
+            doc = {}
+        for member in doc.get("members") or []:
+            if isinstance(member, dict) and member.get("name") == by:
+                role = str(member.get("role") or "")
+                break
+    event["by_role"] = role
+    event["by_team"] = team.name
+
+
 def append(team: TeamPaths, event: Dict[str, Any], lock_timeout: float = store.TEAM_LOCK_TIMEOUT_S, before: Optional[Dict[str, Item]] = None) -> Tuple[Dict[str, Item], Dict[str, Item], Dict[str, Any]]:
     """Validate ``event`` against the current state and append it, under ``team.lock``.
 
@@ -1246,6 +1623,11 @@ def append(team: TeamPaths, event: Dict[str, Any], lock_timeout: float = store.T
         event = dict(event)
         if event.get("op") == OP_CREATE and not event.get("id"):
             event["id"] = next_id(before)
+        if event.get("op") == OP_CLAIM:
+            # Locked on computation (D-4): the fit gate reads by_role/by_team
+            # from the roster as of this lock, so a role edited after the
+            # caller's read cannot be laundered through a stale stamp.
+            claim_actor_identity(team, event)
         event.setdefault("v", WORK_VERSION)
         event.setdefault("at", store.now_iso())
         validate(before, event)

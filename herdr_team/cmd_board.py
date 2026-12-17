@@ -711,6 +711,7 @@ def build_record(
     truncated: bool = False,
     event: Optional[str] = None,
     from_gen: int = 1,
+    disposition: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     origin = dict(author.origin or {})
     origin.setdefault("via", author.via)
@@ -720,9 +721,9 @@ def build_record(
     origin.setdefault("workspace_id", author.workspace_id)
     origin.setdefault("tab_id", author.tab_id)
     origin.setdefault("socket", socket_path)
-    return {
+    record = {
         "v": 1, "seq": 0, "ts": None,
-        "from": author.attribution or author.name, "from_label": author.from_label, "from_kind": author.kind,
+        "from": getattr(author, "attribution", None) or author.name, "from_label": author.from_label, "from_kind": author.kind,
         "from_pane": author.pane_id, "from_terminal": author.terminal_id, "from_gen": from_gen,
         "origin": origin,
         "to": list(to), "to_role": to_role, "kind": kind, "text": text, "refs": list(refs or []),
@@ -730,6 +731,9 @@ def build_record(
         "urgent": bool(urgent), "ttl_ms": None, "truncated": bool(truncated), "event": event,
         "relayed_for": relayed_for,
     }
+    if disposition:
+        record["disposition"] = disposition
+    return record
 
 
 def system_author(layout: Layout) -> Author:
@@ -816,13 +820,13 @@ def verify_shell_ancestry(api: Any, pane_id: str, own_pgrp: int) -> Tuple[bool, 
     return tuple(_identity.verify_shell_ancestry(api, pane_id, own_pgrp))  # type: ignore[return-value]
 
 
-def resolve_author(args: argparse.Namespace, layout: Layout, api: Any, team: Optional[str] = None, as_human: bool = False, relayed_for: Optional[str] = None, label: Optional[str] = None, require_server: bool = True) -> Author:
+def resolve_author(args: argparse.Namespace, layout: Layout, api: Any, team: Optional[str] = None, as_human: bool = False, relayed_for: Optional[str] = None, label: Optional[str] = None, require_server: bool = True, cross_team_review: bool = False, cross_team_charter: bool = False, cross_team_coordination: bool = False) -> Author:
     """Plan 4.3 tiers through ``identity.resolve_author`` with the local fallback."""
     env = env_of(args)
     # ``team`` is explicit when --team / HERDR_TEAM / HERDR_TEAM_DIR named it; a hint that came only
     # from ``default_team`` must not hide a member pane of another team (plan 4.3, M5 rig finding).
     explicit = team is None or _paths.team_name_from_arg(getattr(args, "team", None), env) is not None
-    author = _identity.resolve_author(env, layout, api, team=team, as_human=as_human, relayed_for=relayed_for, label=label, require_server=require_server, team_explicit=explicit)
+    author = _identity.resolve_author(env, layout, api, team=team, as_human=as_human, relayed_for=relayed_for, label=label, require_server=require_server, team_explicit=explicit, cross_team_review=cross_team_review, cross_team_charter=cross_team_charter, cross_team_coordination=cross_team_coordination)
     if author.reason and not author.verified and author.via != VIA_OUTSIDE:
         reason = author.reason
         if "Herdr unreachable" in reason:
@@ -1015,11 +1019,11 @@ def check_write_session(args: argparse.Namespace, layout: Layout, team_name: str
     _roster.check_session(layout, team)
 
 
-def _open_team(args: argparse.Namespace, require_server: bool, as_human: bool = False, relayed_for: Optional[str] = None, label: Optional[str] = None, write: bool = False) -> Tuple[Layout, Any, Author, str, TeamPaths, Dict[str, Any]]:
+def _open_team(args: argparse.Namespace, require_server: bool, as_human: bool = False, relayed_for: Optional[str] = None, label: Optional[str] = None, write: bool = False, cross_team_review: bool = False) -> Tuple[Layout, Any, Author, str, TeamPaths, Dict[str, Any]]:
     layout = layout_for(args)
     api = api_for(args, layout)
     hinted = resolve_team(args, layout, None, required=False)
-    author = resolve_author(args, layout, api, team=hinted, as_human=as_human, relayed_for=relayed_for, label=label, require_server=require_server)
+    author = resolve_author(args, layout, api, team=hinted, as_human=as_human, relayed_for=relayed_for, label=label, require_server=require_server, cross_team_review=cross_team_review, cross_team_coordination=True)
     team_name = resolve_team(args, layout, author)
     if write:
         check_write_session(args, layout, team_name)
@@ -1065,6 +1069,8 @@ def _add_post_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--as", dest="as_who", choices=("human",), help="human authorship (refused from an agent pane)")
     parser.add_argument("--name", metavar="LABEL", help="human label, honoured only when verified")
     parser.add_argument("--relayed-for", dest="relayed_for", choices=("human",), help="a member relaying the operator")
+    parser.add_argument("--disposition", metavar="PATH|JSON",
+                        help="the signed disposition this post delivers (JSON or a path); it is mirrored to the operator's attention file and its revocation window is tracked")
     parser.add_argument("--to-any", dest="to_any", action="store_true", help="skip roster validation of --to")
     parser.add_argument("--force", action="store_true", help="post even when the text looks like a secret")
 
@@ -1251,9 +1257,58 @@ def check_interrupt(team: TeamPaths, doc: Dict[str, Any], author: Author, to: Li
         )
 
 
+def _load_disposition(spec: str) -> Dict[str, Any]:
+    """A disposition from a path or inline JSON; it must be signed and provable (W-122).
+
+    The record is the operator's evidence that a converged decision exists, so
+    an unsigned or unprovable one is refused rather than posted as if it were.
+    """
+    text = spec
+    if os.path.isfile(spec):
+        with open(spec, encoding="utf-8") as handle:
+            text = handle.read()
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        raise UsageError("--disposition is JSON (or a path to a JSON file)")
+    if not isinstance(doc, dict) or not doc.get("signed_by") or not isinstance(doc.get("provenance"), dict):
+        raise HerdrTeamError(
+            "disposition_invalid",
+            "a disposition needs signed_by and provenance (see the packet schema)",
+            EXIT_REFUSED)
+    return doc
+
+
+def _board_cross_team_gate(layout: Layout, team_name: str, author: Author, feature: str) -> Optional[str]:
+    """WC-5: the board's cross-team gate - a no-op for an in-team author.
+
+    Audits the action with its basis when it proceeds cross-team and raises
+    ``CrossTeamError`` when the target team's denylist refuses the feature.
+    """
+    from herdr_team import cross_team as _cross
+
+    # WC-6: the row belongs to the ACTING team (the caller's home), naming the
+    # target and the feature -- never the target's audit. Same rule as cmd_work.
+    home = str((getattr(author, "origin", {}) or {}).get("team") or team_name)
+    try:
+        basis = _cross.cross_team_authorize(author, layout.team(team_name), feature)
+    except _cross.CrossTeamError as err:
+        # W-311: name the refused feature AND its basis, in the acting team's
+        # audit (WC-6 home rule).
+        details = err.details if isinstance(err.details, dict) else {}
+        audit(layout, home, "cross_team_denied", author,
+              {"feature": feature, "target_team": team_name,
+               "basis": details.get("basis") or err.code})
+        raise
+    if basis:
+        audit(layout, home, "cross_team_action", author, {"action": feature, "feature": feature, "target_team": team_name, "basis": basis})
+    return basis
+
+
 def _run_post(args: argparse.Namespace) -> int:
     as_human = args.as_who == "human"
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, as_human=as_human, relayed_for=args.relayed_for, label=args.name, write=True)
+    _board_cross_team_gate(layout, team_name, author, "board-post")
     if author.name == AUTHOR_SYSTEM:
         raise HerdrTeamError("author_mismatch", "hooks and startup processes cannot post as themselves", EXIT_REFUSED)
     if args.relayed_for and not author.is_member:
@@ -1278,13 +1333,16 @@ def _run_post(args: argparse.Namespace) -> int:
     reply_to: Optional[int] = None
     if args.reply_to is not None:
         reply_to = parse_seq(args.reply_to, "--reply-to")
-        if board_get(team, reply_to) is None:
+        if board_get(team, reply_to) is None and link_target is None:
             raise HerdrTeamError("reply_to_unknown", "no post #{} on this board".format(reply_to), EXIT_REFUSED, {"reply_to": reply_to})
+        # Across a link the seq may name the ask on the OTHER board: the
+        # delivered copy carries it so that the asker's tracker can close it.
     refs = validate_refs(layout, team_name, list(args.ref), doc, env=env_of(args))
     file_refs, file_attach = resolve_files(layout, team_name, list(getattr(args, "file", None) or []), doc, env=env_of(args))
     refs = refs + [r for r in file_refs if r not in refs]
     staged = stage_attachments(team, list(args.attach) + file_attach)
-    record = build_record(author, to, args.kind, text, to_role=to_role, refs=refs, reply_to=reply_to, urgent=urgent, relayed_for=args.relayed_for, socket_path=os.fspath(layout.socket), truncated=truncated, from_gen=member_generation(doc, author))
+    disposition = _load_disposition(args.disposition) if getattr(args, "disposition", None) else None
+    record = build_record(author, to, args.kind, text, to_role=to_role, refs=refs, reply_to=reply_to, urgent=urgent, relayed_for=args.relayed_for, socket_path=os.fspath(layout.socket), truncated=truncated, from_gen=member_generation(doc, author), disposition=disposition)
     if interrupt:
         record["interrupt"] = True
     timeout_s = _wait_seconds(args, doc, to, author)  # before the append: a usage error must leave nothing on the board
@@ -1341,6 +1399,39 @@ def _run_post(args: argparse.Namespace) -> int:
 LINK_THREAD_LOOKBACK = 400
 
 
+#: Receiving-side cap per link (T-19): a flood through one link is refused.
+#: Counted on the RECEIVING team's side - the cap is what that team accepts.
+LINK_RATE_WINDOW_S = 60.0
+LINK_RATE_MAX = 12
+
+
+def _link_rate_check(team_paths: TeamPaths, link_id: str) -> None:
+    """Refuse a cross-team post beyond the per-link rate, on the receiving side.
+
+    The counter lives in the receiving team's notifier dir, so the limit is the
+    receiver's, not the sender's. Sliding window: the last
+    ``LINK_RATE_WINDOW_S`` seconds of this link.
+    """
+    path = team_paths.notifier_dir / "link_rate.json"
+    now = time.time()
+    with store.team_lock(team_paths):
+        doc = store.read_json(path, default={}) or {}
+        stamps = [float(t) for t in (doc.get(link_id) or []) if isinstance(t, (int, float))]
+        stamps = [t for t in stamps if now - t < LINK_RATE_WINDOW_S]
+        if len(stamps) >= LINK_RATE_MAX:
+            retry = max(1, int(LINK_RATE_WINDOW_S - (now - stamps[0])))
+            raise HerdrTeamError(
+                "link_rate_limited",
+                "link {} accepts at most {} messages per {}s; retry in {}s or use another link".format(
+                    link_id, LINK_RATE_MAX, int(LINK_RATE_WINDOW_S), retry),
+                EXIT_REFUSED,
+                {"link": link_id, "limit": LINK_RATE_MAX, "window_s": LINK_RATE_WINDOW_S, "retry_in_s": retry})
+        stamps.append(now)
+        doc[link_id] = stamps
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.write_json(path, doc)
+
+
 def _post_across_link(args: argparse.Namespace, layout: Layout, author: Author, team_name: str, team: TeamPaths, doc: Dict[str, Any],
                       record: Dict[str, Any], link_target: str, reply_to: Optional[int]) -> int:
     """One message, two boards: the delivered copy for the other team's manager, the mirror for this team.
@@ -1354,27 +1445,49 @@ def _post_across_link(args: argparse.Namespace, layout: Layout, author: Author, 
     if other == team_name:
         raise UsageError("that is this team; a link is to another team")
     link, mine, theirs = _links.require_endpoint(layout.session, team_name, other)
-    if not (author.trusted_human or getattr(author, "operator", False) or (author.is_member and author.name in mine)):
+    if not (author.trusted_human or getattr(author, "operator", False) or author.is_member):
+        # Every verified member of a team may message across an active link by
+        # default (operator decision 2026-12-11); the delivered copy still goes
+        # to the other team's managers, who route it. The link gate itself is
+        # unchanged, and an unverified voice is still refused here.
         _identity.audit(layout, team_name, "author_mismatch", author, {"action": "post --to team:", "other": other, "managers": mine})
         raise HerdrTeamError(
             "author_mismatch",
-            "only a manager of {} speaks for it across a link ({}); post here and ask one to relay".format(team_name, ", ".join(mine)),
+            "only a member of {} speaks for it across a link; post from a member seat or ask one to relay".format(team_name),
             EXIT_REFUSED, {"managers": mine, "other": other, "author": author.name},
         )
     other_paths = layout.team(other)
     message = {"id": _links.new_message_id(), "from_team": team_name, "to_team": other, "reply_to_id": None}
     remote_reply: Optional[int] = None
+    mirror_reply = record.get("reply_to")
     if reply_to is not None:
         local = board_get(team, reply_to)
         local_link = (local or {}).get("link") if isinstance(local, dict) else None
         if isinstance(local_link, dict) and isinstance(local_link.get("id"), str):
             message["reply_to_id"] = local_link["id"]
             remote_reply = _seq_of_link_message(other_paths, local_link["id"])
+            if remote_reply is None:
+                # Q-2: one shared thread root, each board owning its own row.
+                # The root is past the bounded read on the other board, so the
+                # thread cannot be reconstructed there: say so instead of
+                # delivering a reply that silently pretends to have no parent.
+                message["thread_lost"] = True
+                warn(args, "thread_lost: the message you answered is outside the bounded read on {}; "
+                           "the reply is delivered without a thread root".format(other))
+        elif local is None:
+            # The ask lives on the OTHER board (a plain local post there,
+            # answered across the link): its seq is meaningful there, so the
+            # delivered copy carries it and the asker's tracker can close it.
+            # The mirror must not carry a seq that is foreign to our board.
+            remote_reply = reply_to
+            mirror_reply = None
     delivered = dict(record)
     delivered.update({"to": list(theirs), "to_role": None, "from_team": team_name, "reply_to": remote_reply, "link": dict(message)})
     mirror = dict(record)
-    mirror.update({"to": [link_target], "to_role": None, "from_team": team_name, "link": dict(message, mirror=True)})
+    mirror.update({"to": [link_target], "to_role": None, "from_team": team_name, "reply_to": mirror_reply, "link": dict(message, mirror=True)})
     _links.flush_outbox(layout.session)
+    # Receiving-side cap: count the message on the link before it is delivered.
+    _link_rate_check(other_paths, link.id)
     # In team-name order, so every writer takes the two locks the same way round.
     order = sorted(((team_name, mirror), (other, delivered)), key=lambda item: item[0])
     seqs, failed, error = _links.send(layout.session, message["id"], order)
@@ -1618,6 +1731,7 @@ def _board_view_records(team: TeamPaths, args: argparse.Namespace, cursor_before
 
 def _run_board(args: argparse.Namespace) -> int:
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, label=args.name)
+    _board_cross_team_gate(layout, team_name, author, "board-read")
     if args.name:
         _refuse_member_label(author)
         note = _identity.ignored_label_note(author)
@@ -1755,13 +1869,19 @@ def _run_board(args: argparse.Namespace) -> int:
 
 
 def require_say_author(layout: Layout, team_name: str, author: Author) -> None:
-    """``say`` is for the verified console only; members, hooks, popups, shells, and unfocused consoles are refused and audited."""
+    """``say`` is for the verified console or a designated superuser; members, hooks, popups, shells, and unfocused consoles are refused and audited."""
     if not author.is_human:
         # Members and hooks get the ordinary authority refusal (a delegate
         # passes it and is refused just below: typing into a pane is not
         # delegable). A human is checked against ``say``'s own, stricter
         # rule first, so an unverified shell hears why *say* refused it.
         _charter.require_human(layout, team_name, author, "say")
+    if getattr(author, "superuser", False):
+        # A designated superuser stands in for the operator across teams, and
+        # typing into a pane is the operator's own power. Allowed here, audited.
+        _identity.audit(layout, team_name, "say_superuser", author,
+                        {"via": author.via, "reason": author.reason})
+        return
     ancestry = (author.origin or {}).get("ancestry")
     if author.verified and author.via in SAY_VIAS and ancestry == "confirmed":
         return
@@ -2048,6 +2168,7 @@ def _own_or_human(record: Dict[str, Any], author: Author, verb: str) -> None:
 
 def _run_retract(args: argparse.Namespace) -> int:
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
+    _board_cross_team_gate(layout, team_name, author, "board-retract")
     seq = parse_seq(args.seq)
     original = board_get(team, seq)
     if original is None:
@@ -2193,6 +2314,8 @@ def _add_todo_arguments(parser: argparse.ArgumentParser) -> None:
                         help="prune: closed entries older than N hours (default 24)")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
                         help="rm/archive/prune: report the move, perform none of it")
+    parser.add_argument("--member", metavar="NAME",
+                        help="list/archive: read another member's pad (same team, read-only)")
 
 
 def _run_todo(args: argparse.Namespace) -> int:
@@ -2206,6 +2329,18 @@ def _run_todo(args: argparse.Namespace) -> int:
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
     require_member(author, "todo")
     action = args.action
+    # Whose pad a READ looks at. A pad is a member's scratchpad, but it is not
+    # secret from the team: any member of the same team may read another's
+    # (operator decision 2026-12-17), and the read is audited. Every write
+    # stays the owner's -- --member cannot change someone else's pad.
+    pad_owner = author.name
+    if getattr(args, "member", None):
+        if action != "list":
+            raise UsageError("--member is for reading a pad (todo list/--archived); only its owner writes it")
+        target = member_or_raise(doc, args.member, team_name)
+        pad_owner = str(target.get("name"))
+        if pad_owner != author.name:
+            _identity.audit(layout, team_name, "todo_read_other", author, {"member": pad_owner})
     if action == "add":
         if not args.value:
             raise UsageError("todo add needs text")
@@ -2279,12 +2414,12 @@ def _run_todo(args: argparse.Namespace) -> int:
         return emit(args, {"team": team_name, "member": author.name, key: removed},
                     label + (_fmt_ids(removed) or "nothing"))
     if args.archived:
-        kept = _todos.archive_entries(team, author.name)
-        return emit(args, {"team": team_name, "member": author.name, "archived": kept},
+        kept = _todos.archive_entries(team, pad_owner)
+        return emit(args, {"team": team_name, "member": pad_owner, "archived": kept},
                     "\n".join(_todo_lines(kept)) or "no archived todos")
-    entries = _todos.load(team, author.name, include_closed=args.show_all)
+    entries = _todos.load(team, pad_owner, include_closed=args.show_all)
     lines = _todo_lines(entries)
-    return emit(args, {"team": team_name, "member": author.name, "todos": entries},
+    return emit(args, {"team": team_name, "member": pad_owner, "todos": entries},
                 "\n".join(lines) or "no todos")
 
 
@@ -2292,7 +2427,11 @@ def _run_ack(args: argparse.Namespace) -> int:
     if env_of(args).get("HERDR_TEAM_HOOK") == "1":
         raise HerdrTeamError("ack_from_hook", "ack must be run by the member itself, not from a hook", EXIT_REFUSED)
     layout, api, author, team_name, team, doc = _open_team(args, require_server=False, write=True)
-    require_member(author, "ack")
+    _board_cross_team_gate(layout, team_name, author, "board-ack")
+    if not author.is_human:
+        # The operator acks its own reader too (``inbox`` reads human@<label>);
+        # the member-pane check is for agents only.
+        require_member(author, "ack")
     member = find_member(doc, author.name, allow_retired=False)
     if member is None:
         raise HerdrTeamError("not_a_member", "{} is not on the roster of {}".format(author.name, team_name), EXIT_UNREACHABLE)
@@ -2301,8 +2440,12 @@ def _run_ack(args: argparse.Namespace) -> int:
     max_seq = board_max_seq(team)
     # touch=True: an ack at an unchanged seq must still be a visible cursor write (see store.Cursors.advance).
     # hold_unread: never past a post the member was not shown; ``board --new`` is what reads.
-    cursor = store.Cursors(team).advance(author.name, max_seq, author.terminal_id, "cli", touch=True, hold_unread=True)
-    unshown = store.Cursors(team).unshown(author.name)
+    # The READER id, not the author name: the operator's cursor is ``human@<label>``
+    # (the same id ``inbox`` reads and the console writes), so a plain ``human`` ack
+    # could never clear the operator's inbox.
+    reader = reader_id(author)
+    cursor = store.Cursors(team).advance(reader, max_seq, author.terminal_id, "cli", touch=True, hold_unread=True)
+    unshown = store.Cursors(team).unshown(reader)
     charter = charter_of(doc)
     charter_seq = int(charter.get("seq", 0)) if charter else None
     # The operator's two other documents are acknowledged here too, on the same
@@ -2465,7 +2608,13 @@ def _wipe_authority(layout: Any, team_name: str, author: Author, doc: Dict[str, 
                         {"action": action, "resolved": author.name, "via": author.via})
         return
     if getattr(author, "superuser", False):
-        _identity.audit(layout, team_name, "superuser_action", author,
+        # A manager/lead resolves as superuser by default (W-143). The audit
+        # still distinguishes that from the operator's own designation: the
+        # trail says which authority actually acted.
+        origin = author.origin if isinstance(getattr(author, "origin", None), dict) else {}
+        event = ("manager_action" if origin.get("designation_source") == "manager_default"
+                 else "superuser_action")
+        _identity.audit(layout, team_name, event, author,
                         {"action": action, "resolved": author.name, "via": author.via})
         return
 
