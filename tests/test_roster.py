@@ -404,6 +404,37 @@ class MemberCrudTests(unittest.TestCase):
             self.assertEqual(rs.leave(api, "alpha-worker"), {"team": "alpha", "left": "alpha-worker"})
             self.assertEqual(rs.load().agents(), [])
 
+    def test_purge_members_drops_only_left_tombstones(self) -> None:
+        with TempState() as ts:
+            api = FakeApi()
+            api.set_response("pane.rename", {"type": "ok"})
+            api.set_response("agent.rename", {"type": "ok"})
+            rs = roster.Roster(ts.layout, "alpha")
+            rs.remove_member(api, "alpha-reviewer")
+            result = rs.purge_members("alpha-reviewer")
+            self.assertEqual(result["purged"], ["alpha-reviewer"])
+            self.assertEqual(result["count"], 1)
+            self.assertIsNone(roster.load_team(ts.team).find("alpha-reviewer"),
+                              "the tombstone is gone, name history included")
+            # A live member is never purged, even when named.
+            with self.assertRaises(HerdrTeamError) as ctx:
+                rs.purge_members("alpha-worker")
+            self.assertEqual(ctx.exception.code, "member_not_found")
+            self.assertIsNotNone(roster.load_team(ts.team).find("alpha-worker"))
+
+    def test_purge_all_left_and_by_terminal_id(self) -> None:
+        with TempState() as ts:
+            api = FakeApi()
+            api.set_response("pane.rename", {"type": "ok"})
+            api.set_response("agent.rename", {"type": "ok"})
+            rs = roster.Roster(ts.layout, "alpha")
+            rs.remove_member(api, "alpha-reviewer")
+            result = rs.purge_members(all_left=True)
+            self.assertEqual(result["count"], 1)
+            self.assertFalse([m for m in roster.load_team(ts.team).members if m.status == "left"])
+            with self.assertRaises(HerdrTeamError):
+                rs.purge_members(all_left=True)  # nothing left to purge
+
     def test_bind_bumps_generation_and_reapplies_projections(self) -> None:
         with TempState() as ts:
             api = FakeApi()
@@ -495,6 +526,26 @@ class MemberCrudTests(unittest.TestCase):
             with self.assertRaises(HerdrTeamError) as ctx:
                 rs.bind(api, "human", claimed)
             self.assertEqual(ctx.exception.code, "member_not_found")
+
+    def test_bind_releases_a_latched_session_guard(self) -> None:
+        """W-96 review note 1: an explicit ``bind`` settles a flapping session (roster.py:2306)."""
+        with TempState() as ts:
+            api = FakeApi()
+            api.set_response("agent.rename", {"type": "ok"})
+            api.set_response("pane.rename", {"type": "ok"})
+            rs = roster.Roster(ts.layout, "alpha")
+            rs.set_status("alpha-worker", "missing")
+            latched = {"value": "s-flap", "hits": 1, "since": "2026-12-11T00:00:00Z", "last": "2026-12-11T00:00:01Z"}
+            rs.update(lambda team: setattr(team.find("alpha-worker"), "session_guard", latched))
+            self.assertEqual(rs.load().find("alpha-worker").session_guard, latched)
+            target = roster.ResolvedTarget("w4:p2", "term_w2", "claude", None, "w4", "w4:t1", "/tmp/new", False, "idle", {})
+            rs.bind(api, "alpha-worker", target)
+            member = rs.load().find("alpha-worker")
+            self.assertIsNone(member.session_guard, "an explicit rebind must settle the flap")
+            # after the bind the next new value is a FRESH candidate (hits 1), not an adopted restart
+            hold, guard = roster.session_guard_verdict(member, {"source": "herdr:claude", "value": "s-next"})
+            self.assertTrue(hold)
+            self.assertEqual((guard["value"], guard["hits"]), ("s-next", 1))
 
     def test_dissolve_archives_the_team_dir(self) -> None:
         with TempState() as ts:

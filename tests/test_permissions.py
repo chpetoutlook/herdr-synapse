@@ -89,9 +89,9 @@ class PermissionTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertTrue(all(r["permissions"]["mode"] == "native" for r in out["members"] if r["kind"] != "human"))
 
-    def test_agents_including_manager_cannot_change_permissions(self):
+    def test_a_plain_agent_cannot_change_permissions(self):
         with TempState() as ts:
-            rigs.set_member(ts, rigs.MEMBER, manager=True)
+            rigs.set_member(ts, rigs.MEMBER, manager=False)
             before = ts.team.team_json.read_bytes()
             for args in ([rigs.MEMBER, "yolo"], ["--default", "native"]):
                 code, out, err = json_out(run_cli(["--json", "--team", "alpha", "permissions", *args],
@@ -99,6 +99,14 @@ class PermissionTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertEqual(err["code"], "author_mismatch")
             self.assertEqual(ts.team.team_json.read_bytes(), before)
+
+    def test_a_manager_may_change_permissions(self):
+        """Operator instruction 2026-12-12: lead/manager holds operator authority by default."""
+        with TempState() as ts:
+            rigs.set_member(ts, rigs.MEMBER, manager=True)
+            code, out, err = json_out(run_cli(["--json", "--team", "alpha", "permissions", rigs.MEMBER, "yolo"],
+                env_no_daemon(ts, HERDR_PANE_ID="w2:p1"), live_api()))
+            self.assertEqual(code, 0, err)
 
     def test_model_command_keeps_native_policy_in_restart_job(self):
         from test_cmd_board import write_live_daemon

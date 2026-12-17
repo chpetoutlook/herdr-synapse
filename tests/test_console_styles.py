@@ -5,6 +5,8 @@ import unittest
 
 from herdr_team import tui_model as tm
 
+from support import requires_curses
+
 
 MEMBERS = [
     {"name": "human", "kind": "human", "role": "operator", "status": "active"},
@@ -109,6 +111,7 @@ class StyleTaggingTests(unittest.TestCase):
 
 class RuntimeAttrTests(unittest.TestCase):
     def test_style_attr_without_colors_uses_bold_dim_reverse(self):
+        requires_curses("style attr constants are real curses attributes")
         import curses
 
         from herdr_team import console
@@ -131,6 +134,7 @@ class RuntimeAttrTests(unittest.TestCase):
         self.assertEqual(console.MEMBER_PALETTE[8 % len(console.MEMBER_PALETTE)], console.MEMBER_PALETTE[2])
 
     def test_link_color_is_bold_magenta(self):
+        requires_curses("link colour constants are real curses attributes")
         import curses
         from unittest.mock import patch
         from herdr_team import console

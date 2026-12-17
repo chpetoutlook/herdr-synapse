@@ -44,7 +44,13 @@ FOCUS_SNAPSHOT_STABLE_MS = 3000
 DIALOG_HOLD_CAP_MS = 600000
 PAIR_BUDGET = 10
 PAIR_WINDOW_MS = 600000
-SAMPLE_GAP_RESET_MS = 10000
+#: A poll gap over this voids the stable window. It must stay ABOVE a normal
+#: slow tick: at 10 s a daemon whose tick phases run 10-15 s reset every window
+#: on every poll, so ``idle_since`` was re-stamped forever and ``done_hold``
+#: never elapsed for any seat (2026-12-14 livelock). The precise guard against
+#: typing into a moving pane is the fresh ``state_change_seq`` re-check, not
+#: this coarse threshold; a real daemon pause (30 s+) still resets.
+SAMPLE_GAP_RESET_MS = 30000
 #: Plan 12 "same-second bursts -> one nudge per range": a nudge waits this long after its newest seq arrived.
 BURST_WINDOW_MS = 1000
 POST_TTL_MS = 1800000

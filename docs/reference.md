@@ -406,7 +406,7 @@ herdr-synapse operator [-h] [--json] [--team NAME|PATH] [--session NAME] [--sock
 </details>
 
 <details>
-<summary><code>superuser</code> — show, designate, or revoke a superuser pane/session (operator-authorized)</summary>
+<summary><code>superuser</code> — show, designate, or revoke a superuser pane/session (operator, team manager or delegated operator)</summary>
 
 ```text
 herdr-synapse superuser [-h] [--json] [--team NAME|PATH] [--session NAME] [--socket PATH] [--session-mismatch-ok] {list,designate,revoke} ...

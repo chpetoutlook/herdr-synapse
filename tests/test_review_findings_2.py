@@ -308,13 +308,13 @@ class GateConfigInertKeysTests(unittest.TestCase):
         self.assertTrue(any("sample gap of 35000 ms; resetting 3 of 3" in line for line in d.logged), d.logged)
 
     def test_sample_gap_reset_is_per_team_terminal(self):
-        """Terminals outside the configured team (another team's, unclaimed) keep the default 10 s threshold."""
-        self.write_gate({"sample_gap_reset_ms": 30000})
+        """Terminals outside the configured team (another team's, unclaimed) keep the default 30 s threshold."""
+        self.write_gate({"sample_gap_reset_ms": 60000})
         d, api, clock = make_daemon(self.ts)
         d.on_connected()
         self.assertIn("term_owner", d.stability)  # the owner's pane is no roster member
         since = d.stability["term_r1"].since_ms
-        ticks(d, clock, 1, step=15)
+        ticks(d, clock, 1, step=45)
         self.assertEqual(d.stability["term_r1"].since_ms, since)
         self.assertNotEqual(d.stability["term_owner"].since_ms, since)
         self.assertTrue(any("resetting 1 of 3 stable window(s)" in line for line in d.logged), d.logged)

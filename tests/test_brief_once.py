@@ -59,7 +59,7 @@ class BriefOnceTests(unittest.TestCase):
         self.assertEqual(sum("duplicate trigger dropped" in line for line in self.d.logged), 3, self.d.logged)
 
         self.run_ticks(10)
-        self.assertEqual(len(self.prompts()), 1, self.d.logged)
+        self.assertEqual(len(self.prompts()), 2, self.d.logged)  # the briefing and its ACK line
         self.assertIsNotNone(self.member().get("briefed_at"))
         self.assertEqual(self.member().get("briefing_generation"), 1)
 

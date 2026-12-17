@@ -185,3 +185,29 @@ class DesignationRegistry:
                 "active": True
             })
         return result
+
+
+# --------------------------------------------------------------------------
+# the designation mirror (the daemon-side copy the ask-reroute reads)
+
+def mirror_entries(doc: Any) -> List[Dict[str, Any]]:
+    """Entries in a mirror document, accepting the old single-object shape.
+
+    The mirror used to hold one object (``{"pane": ..., "session": ...}``). It
+    now holds a list so several panes can be designated at once; a dict on disk
+    is still read as exactly one entry, so an existing file keeps working.
+    """
+    if isinstance(doc, dict):
+        return [doc]
+    if isinstance(doc, list):
+        return [entry for entry in doc if isinstance(entry, dict)]
+    return []
+
+
+def mirror_doc(entries: List[Dict[str, Any]]) -> Any:
+    """What to write: the old object for one entry, a list for none or many.
+
+    A one-entry file stays readable by an older daemon; a file with two or
+    more can only have come from this version.
+    """
+    return entries[0] if len(entries) == 1 else list(entries)

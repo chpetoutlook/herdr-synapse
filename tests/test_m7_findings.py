@@ -12,7 +12,16 @@
 
 from __future__ import annotations
 
-import curses
+import pytest
+
+# curses is ABI-gated on Windows: CPython ships no _curses and the vendored
+# windows-curses wheel is tagged for its own interpreter only. Under a mismatched
+# interpreter the module is invisible, so skip the file by name instead of dying
+# at collection. The reason mirrors tests/support.curses_available.
+curses = pytest.importorskip(
+    "curses",
+    reason="curses-dependent M7 findings tests: this interpreter cannot import curses "
+           "(vendored windows-curses wheel is ABI-locked; set HERDR_TEAM_PYTHON to the pinned interpreter)")
 import unittest
 from typing import List, Tuple, Union
 

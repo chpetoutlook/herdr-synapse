@@ -156,6 +156,17 @@ EDITABLE = "member"
 #: The board snapshot is an archive of everything that was said, so it gets far
 #: more room than a document mirror; at 64 KB a real team's board was truncated.
 MAX_BOARD_BYTES = 8 * 1024 * 1024
+#: Newest posts kept when regenerating the rolling board snapshot. Rendering cost is
+#: linear in posts (every body is re-sanitized), and the snapshot runs on the notifier
+#: tick: a 97k-post board cost ~15 s of a single core per regeneration, repeatedly
+#: stalling the daemon. 2000 posts stayed under a second end-to-end on that board,
+#: well inside the usual one-minute interval; the rest of the record stays readable
+#: through ``board export``, which takes ``last`` the same way.
+BOARD_SNAPSHOT_MAX_POSTS = 2000
+#: Character budget for the snapshot's rendered body (the daemon's board view, not
+#: ``board export``). Below ``MAX_BOARD_BYTES`` so ``write_view`` never truncates: a
+#: raw byte cut can slice a multi-byte character or a block in half.
+BOARD_SNAPSHOT_MAX_CHARS = 2 * 1024 * 1024
 #: ``facts.md`` carries one line per current fact with its id, subject, attribute,
 #: sources and dispute state, 200-300 bytes each, and ``findings_view`` shows up to
 #: 200 facts: right on the 64 KiB default, so it gets its own room rather than
@@ -1967,7 +1978,7 @@ def refresh_gitignore(project_dir: str, team_name: str, force: bool = False) -> 
 
 
 def render_board_snapshot(layout: Any, team_name: str, force: bool = False) -> Dict[str, Any]:
-    """Write the team's whole board to ``<team>/board.md``, archive included.
+    """Write the team's board to ``<team>/board.md``, the newest posts that fit.
 
     The board is the team's record of what happened, and it lived only in the
     plugin's state dir where nobody looks. This keeps a readable copy beside
@@ -1977,6 +1988,13 @@ def render_board_snapshot(layout: Any, team_name: str, force: bool = False) -> D
     and would otherwise dominate every diff, written over any file carrying the
     marker and never over one without it. ``force`` changes nothing for a view
     and is accepted for the callers that pass their own ``--force`` through.
+
+    Bounded on purpose: the newest ``BOARD_SNAPSHOT_MAX_POSTS`` records within
+    ``BOARD_SNAPSHOT_MAX_CHARS``, with a note saying how many were left out.
+    This runs on the notifier tick, and rendering every post of a long-lived
+    team's archive from scratch each minute blocked the daemon for seconds at
+    a time -- long enough that its own idle detector reset all its windows.
+    The full record is still one ``board export`` away; this file is a view.
 
     Best effort: the checkout may be read-only or gone, and this runs from the
     notifier tick whose real job is delivery.
@@ -1993,10 +2011,20 @@ def render_board_snapshot(layout: Any, team_name: str, force: bool = False) -> D
         return out
     target = paths_for(project, team_name)["board"]
     try:
-        records = _store.BoardStore(team_paths).read(include_archive=True, include_retracted=True)
+        # Read one past the bound: that tells us the mirror is partial without
+        # paying for a count of the whole archive. ``render_export_markdown`` cost
+        # is linear in posts (it re-sanitizes every body), and this ran on the
+        # notifier tick: 97k posts took ~15 s of one core every minute, stalling
+        # the tick long enough that the daemon reset every stable window it
+        # tracked. ``last`` reads the active board file and spills into the
+        # archive only when it has to, so the common case stays off the segments.
+        records = _store.BoardStore(team_paths).read(last=BOARD_SNAPSHOT_MAX_POSTS + 1)
     except (HerdrTeamError, OSError) as err:
         out["reason"] = "cannot read the board: {}".format(err)
         return out
+    truncated = len(records) > BOARD_SNAPSHOT_MAX_POSTS
+    if truncated:
+        records = records[-BOARD_SNAPSHOT_MAX_POSTS:]
     out["records"] = len(records)
     out["path"] = os.fspath(target)
 
@@ -2012,7 +2040,14 @@ def render_board_snapshot(layout: Any, team_name: str, force: bool = False) -> D
         members=[m.to_json() for m in doc.members],
         exported_at=newest if isinstance(newest, str) else None,
         exported_by=None,
+        max_chars=BOARD_SNAPSHOT_MAX_CHARS,
     )
+    # A truncated mirror must never read like the whole board.
+    if truncated:
+        marker = "## Posts\n\n"
+        note = ("_Older posts omitted: this mirror keeps the newest {}. Run"
+                " `board export` for the whole record._\n\n".format(BOARD_SNAPSHOT_MAX_POSTS))
+        body = body.replace(marker, marker + note, 1)
     try:
         _paths.ensure_dir(target.parent)
         # The ignore rule must exist before the file does, or a snapshot written

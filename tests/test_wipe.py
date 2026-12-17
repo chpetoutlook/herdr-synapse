@@ -117,12 +117,13 @@ class CommandTests(unittest.TestCase):
 
 
 class ManagerAuthorityTests(unittest.TestCase):
-    """``wipe`` admits the team manager, and only for the archiving form.
+    """``wipe`` admits the team manager for both forms.
 
-    Operator sign-off 2026-12-04 (Open Question 7). The bounded shape matters
-    more than the grant: ``charter.require_human`` is shared with charter /
-    rules / instructions writes, so it is NOT widened -- a manager must not be
-    able to rewrite the rules that govern it.
+    Operator sign-off 2026-12-04 (Open Question 7) bounded the manager to the
+    archiving form. Operator instruction 2026-12-12 supersedes it: a team lead
+    or manager holds the operator's authority by default (W-143 resolves it as
+    superuser), so the purge form and the charter write are admitted too. The
+    audit still distinguishes a manager's action from the operator's own.
     """
 
     def setUp(self):
@@ -150,18 +151,18 @@ class ManagerAuthorityTests(unittest.TestCase):
         self.assertIn("manager_action", [e["event"] for e in read_audit(self.ts.layout, "alpha")],
                       "a manager wipe is distinguishable from the operator's own")
 
-    def test_the_manager_may_not_purge(self):
-        code, _payload, err = self.wipe("--yes", "--purge")
-        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
-        self.assertIn("wipe --purge", err["message"])
-        self.assertEqual(len(store.BoardStore(self.ts.team).read()), 1, "nothing was destroyed")
+    def test_the_manager_may_purge_under_the_operator_authority(self):
+        """2026-12-12: the lead/manager default admits the purge form too."""
+        code, payload, err = self.wipe("--yes", "--purge")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(payload["purge"])
 
-    def test_the_manager_still_may_not_write_the_charter(self):
-        """The gap this deliberately does NOT close: charter writes stay gated."""
-        code, _payload, err = json_out(run_cli(
+    def test_the_manager_may_write_the_charter_under_the_operator_authority(self):
+        """2026-12-12: the same default admits charter writes (was gated)."""
+        code, payload, err = json_out(run_cli(
             ["--json", "charter", "set", "mine now"],
             env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1"), live_api()))
-        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+        self.assertEqual(code, 0, err)
 
     def test_a_non_manager_member_still_cannot_wipe(self):
         doc = store.read_json(self.ts.team.team_json)

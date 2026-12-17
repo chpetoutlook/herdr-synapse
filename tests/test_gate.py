@@ -244,10 +244,10 @@ class StableWindowTests(unittest.TestCase):
         self.assertFalse(w.reset)
 
     def test_window_gap_resets(self):
-        samples = [(NOW - 30000, 7, "idle"), (NOW - 19000, 7, "idle"), (NOW - 2000, 7, "idle")]
+        samples = [(NOW - 80000, 7, "idle"), (NOW - 40000, 7, "idle"), (NOW - 2000, 7, "idle")]
         w = window_from_samples(samples, NOW)
-        self.assertEqual(w.stable_since_ms, NOW - 2000, "an 17 s gap between samples resets the run")
-        w = window_from_samples([(NOW - 20000, 7, "idle")], NOW)
+        self.assertEqual(w.stable_since_ms, NOW - 2000, "a 35 s gap between samples resets the run")
+        w = window_from_samples([(NOW - 35000, 7, "idle")], NOW)
         self.assertIsNone(w.stable_since_ms)
         self.assertTrue(w.reset)
         self.assertEqual(window_from_samples([], NOW).samples, 0)

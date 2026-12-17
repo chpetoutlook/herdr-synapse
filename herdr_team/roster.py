@@ -345,6 +345,66 @@ def short_session(session: Any, tail: int = 8) -> Optional[str]:
     return value if len(value) <= tail else "\u2026" + value[-tail:]
 
 
+#: A pane that keeps reporting different harness sessions is not restarting: it
+#: is flapping -- two agent processes on one terminal, or a harness rewriting
+#: the session in place. Every reading used to be adopted as a restart
+#: (generation + 1, fresh briefing), so one flap became a briefing storm that
+#: the pending-brief dedupe then logged forever without delivering anything.
+#: A changed value is now a CANDIDATE: it is adopted only when the same value
+#: is reported twice in a row. A real restart is stable and passes on the next
+#: poll; a flap alternates and never does. ``bind`` clears the candidate.
+SESSION_GUARD_WINDOW_S = 180.0
+SESSION_GUARD_STABLE_HITS = 2
+
+
+def _guard_ts(value: Any) -> Optional[float]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def session_guard_verdict(member: Any, live_session: Any, now: Optional[float] = None) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Whether a changed live session is confirmed as a restart, or still a flap.
+
+    ``member`` is a roster record (a ``Member`` or its JSON dict). Returns
+    ``(hold, guard)``:
+
+    * ``hold`` False -- adopt (generation + 1, re-brief); ``guard`` is None.
+    * ``hold`` True -- leave the session, the generation and the briefing
+      alone; persist ``guard`` as the candidate being watched.
+
+    A candidate is confirmed when the same value arrives twice in a row. The
+    window expiring discards a candidate, so a stale half-seen value cannot
+    authorise a restart minutes later.
+    """
+    get = member.get if isinstance(member, dict) else (lambda key, default=None: getattr(member, key, default))
+    if live_session is None or same_session_value(get("session"), live_session):
+        return False, None  # the recorded value again: settled, drop any candidate
+    key = session_key(live_session)
+    value = key[1] if key is not None else None
+    if value is None:
+        return False, None
+    now = time.time() if now is None else float(now)
+    state = get("session_guard")
+    state = dict(state) if isinstance(state, dict) else {}
+    last = _guard_ts(state.get("last"))
+    if state and (last is None or now - last > SESSION_GUARD_WINDOW_S):
+        state = {}
+    if state.get("value") == value:
+        hits = int(state.get("hits") or 0) + 1
+    else:
+        hits = 1
+        state = {"value": value, "since": now_iso()}
+    if hits >= SESSION_GUARD_STABLE_HITS:
+        return False, None  # the same value again: a real restart
+    return True, {"value": value, "hits": hits, "since": state.get("since") or now_iso(), "last": now_iso()}
+
+
+
+
 def resume_argv(session: Any) -> List[str]:
     """The exact command that reopens ``session`` (``RESUME_COMMANDS``); refuses what it cannot name."""
     key = session_key(session)
@@ -442,6 +502,13 @@ class Member:
     #: replaced them (``remember_session``). Exact references, never read by
     #: delivery or identity; ``search --history`` is the one consumer.
     session_history: List[Dict[str, Any]] = field(default_factory=list)
+    #: Restart-adoption guard for a pane whose reported session keeps changing
+    #: (``session_guard_verdict``). A dict while a change is being watched, None
+    #: once the session is settled.
+    session_guard: Optional[Dict[str, Any]] = None
+    #: Roles this member held before (``{"role", "retired_at"}``), oldest first;
+    #: written by ``herdr-synapse role``. The party key uses the CURRENT role.
+    previous_roles: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self):
         # W-57: principal_id defaults to terminal_id for backward compatibility
@@ -505,6 +572,10 @@ class Member:
             obj["agent_history"] = self.agent_history
         if self.session_history:
             obj["session_history"] = self.session_history
+        if self.session_guard:
+            obj["session_guard"] = dict(self.session_guard)
+        if self.previous_roles:
+            obj["previous_roles"] = [dict(r) for r in self.previous_roles]
         return obj
 
     @classmethod
@@ -563,6 +634,8 @@ class Member:
             swap=obj.get("swap") if isinstance(obj.get("swap"), dict) else None,
             agent_history=[dict(p) for p in obj.get("agent_history", []) if isinstance(p, dict)],
             session_history=[dict(p) for p in obj.get("session_history") or [] if isinstance(p, dict)],
+            session_guard=dict(obj["session_guard"]) if isinstance(obj.get("session_guard"), dict) else None,
+            previous_roles=[dict(p) for p in obj.get("previous_roles") or [] if isinstance(p, dict)],
         )
 
     def retired_name_active(self, name: str, now: Optional[float] = None) -> bool:
@@ -2210,6 +2283,45 @@ class Roster:
         result = self.remove_member(api, member_name, keep_name=False, reason="left", socket=socket)
         return {"team": self.name, "left": result["removed"]}
 
+    def purge_members(self, name_or_terminal: Optional[str] = None, all_left: bool = False,
+                      reason: str = "purged") -> Dict[str, Any]:
+        """Delete ``left`` tombstones from the roster -- never a live member.
+
+        ``remove`` keeps a tombstone on purpose (the name history and the audit
+        trail) and refuses a member that already left. This is the explicit way
+        to drop that history: by name or ``terminal_id``, or every left member
+        with ``all_left``. A live member carrying the same name or terminal is
+        never touched -- only records whose status is ``left`` are matched.
+        """
+        from .document_sync import document_lock
+
+        with document_lock(self.paths):
+            team = self.load()
+            if all_left:
+                doomed = [m for m in team.members if m.status == "left"]
+            else:
+                if not name_or_terminal:
+                    raise HerdrTeamError("member_not_found", "name a member or pass --all",
+                                         EXIT_REFUSED, {"team": self.name})
+                doomed = [m for m in team.members if m.status == "left" and (
+                    m.name == name_or_terminal or (m.terminal_id and m.terminal_id == name_or_terminal))]
+            if not doomed:
+                raise HerdrTeamError(
+                    "member_not_found",
+                    "no left member matches {!r} in team {!r}".format(name_or_terminal or "*", self.name),
+                    EXIT_REFUSED, {"team": self.name, "name": name_or_terminal})
+
+            def mutate(doc: Team) -> None:
+                if all_left:
+                    doc.members = [m for m in doc.members if m.status != "left"]
+                else:
+                    doc.members = [m for m in doc.members if not (m.status == "left" and (
+                        m.name == name_or_terminal or (m.terminal_id and m.terminal_id == name_or_terminal)))]
+
+            self.update(mutate)
+            return {"team": self.name, "purged": [m.name for m in doomed],
+                    "count": len(doomed), "reason": reason}
+
     def bind(self, api: Any, name: str, target: ResolvedTarget, socket: Optional[str] = None, expected_terminal: Optional[str] = None, expected_generation: Optional[int] = None) -> Dict[str, Any]:
         """Re-attach a ``missing``/``unbound``/``kind_changed`` member to a live agent: ``generation + 1``."""
         previous_terminal: List[Optional[str]] = []
@@ -2223,6 +2335,20 @@ class Roster:
                 raise HerdrTeamError("member_changed", "{} changed during restore".format(name), EXIT_REFUSED)
             if expected_generation is not None and member.generation != expected_generation:
                 raise HerdrTeamError("member_changed", "{} rebound during restore".format(name), EXIT_REFUSED)
+            holder = next((m for m in team.members
+                           if m.name != name and not m.is_human and m.status != "left"
+                           and m.terminal_id and m.terminal_id == target.terminal_id), None)
+            if holder is not None:
+                # One member per terminal: a bind that would give this member a terminal
+                # another live member already owns is refused, never merged. Existing
+                # shared pairs are grandfathered (this only refuses a NEW share) and are
+                # named by doctor.
+                raise HerdrTeamError(
+                    "terminal_taken",
+                    "terminal {} already belongs to {} in team {}".format(target.terminal_id, holder.name, team.team),
+                    EXIT_REFUSED,
+                    {"terminal_id": target.terminal_id, "holder": holder.name, "member": name},
+                )
             if target.kind and target.kind != member.kind and member.status != "kind_changed":
                 raise HerdrTeamError("kind_mismatch", "{} is a {} agent, member {!r} is {}".format(target.pane_id, target.kind, name, member.kind), EXIT_REFUSED, {"name": name, "kind": member.kind, "live_kind": target.kind})
             previous_terminal.append(member.terminal_id)
@@ -2236,6 +2362,7 @@ class Roster:
                 member.kind = target.kind
             if target.agent_session is not None:
                 member.session = target.agent_session
+            member.session_guard = None  # an explicit rebind settles a flapping session
             member.generation = int(member.generation) + 1
             member.status = "active"
             member.last_seen_at = now_iso()
@@ -2306,6 +2433,33 @@ class Roster:
         from .document_sync import document_lock
         with document_lock(self.paths):
             return self._adopt_rename_locked(member_name, new_name, socket)
+
+    def set_role(self, member_name: str, new_role: str, socket: Optional[str] = None) -> Member:
+        """Change one member's role (the operator's or a manager's act), recorded on the board.
+
+        The role is read by routing (``role:<r>``), reviewer resolution, the
+        manager/lead checks and the party key ``(team, role)`` used by
+        verification - so the change is a real roster act, not a display edit.
+        """
+        from .document_sync import document_lock
+        validate_role(new_role)
+        changed: List[Member] = []
+        with document_lock(self.paths):
+            def mutate(team: Team) -> None:
+                member = team.find(member_name)
+                if member is None or member.is_human or member.status == "left":
+                    raise HerdrTeamError("member_not_found", "{!r} is not an agent member of {!r}".format(member_name, team.team), EXIT_REFUSED, {"name": member_name, "team": team.team, "roster": team.names()})
+                member.previous_roles = list(member.previous_roles or []) + [{"role": member.role, "retired_at": now_iso()}]
+                member.role = new_role
+                changed.append(member)
+
+            self.update(mutate)
+        member = changed[0]
+        append_system_record(
+            self.paths, "role_changed",
+            "{} role is now {} (was {})".format(member.name, new_role, (member.previous_roles or [{}])[-1].get("role")),
+            to=["all"], socket=socket)
+        return member
 
     def _adopt_rename_locked(self, member_name: str, new_name: str, socket: Optional[str] = None) -> Member:
         """The roster follows a rename by hand (or ``herdr-synapse rename``): history plus a board note."""

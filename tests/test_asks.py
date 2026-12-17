@@ -518,16 +518,20 @@ class DaemonPopupTests(unittest.TestCase):
         self.d.scan_teams(force=True)
         self.d.tail_boards()
 
-    def test_it_opens_once_for_a_waiting_ask_and_backs_off(self):
+    def test_an_answered_ask_opens_no_popup(self):
+        """The automated operator reply answers the ask, so nothing pops up.
+
+        Supersedes the popup test (2026-12-10): the operator had the automation
+        answer their asks on their behalf, and an ask answered by the
+        automation is not waiting on a person.
+        """
         self.assertEqual(self.opens(), [])
         post(self.ts)
         self.ingest()
+        self.ingest()  # the reply flows on the next tail
+        self.assertEqual(self.team.open_asks, {}, "the automation answered it")
         self.d.raise_asks(self.clock() * 1000)
-        self.assertEqual(len(self.opens()), 1)
-        self.assertEqual(self.opens()[0]["env"], {"HERDR_TEAM": "alpha"})
-        self.clock.advance(1)
-        self.d.raise_asks(self.clock() * 1000)
-        self.assertEqual(len(self.opens()), 1, "it backs off rather than reopening every tick")
+        self.assertEqual(self.opens(), [])
 
     def test_a_busy_popup_slot_is_a_retry_not_an_error(self):
         from support import FakeError
@@ -555,22 +559,17 @@ class DaemonPopupTests(unittest.TestCase):
         self.d.raise_asks(self.clock() * 1000)
         self.assertEqual(self.opens(), [], "Esc means not now, not ask me again in a second")
 
-    def test_an_ask_that_aged_out_of_the_popup_window_does_not_open_an_empty_popup(self):
+    def test_an_answered_ask_does_not_reopen_on_the_retry_interval(self):
         seq = post(self.ts)
         self.ingest()
-        self.assertIn(seq, self.team.open_asks)
-        for i in range(asks.LOOKBACK):
-            post(self.ts, "ordinary board traffic {}".format(i), kind="note", author=PEER, to=(MEMBER,))
-        self.ingest()
-        self.assertIn(seq, self.team.open_asks, "the cheap in-memory tracker retains the old ask")
-        self.assertEqual(asks.pending(self.ts.team), [], "the popup reads only the current bounded window")
-
+        self.ingest()  # the reply flows on the next tail
+        self.assertNotIn(seq, self.team.open_asks, "the automation answered it")
+        self.assertEqual(asks.pending(self.ts.team), [])
         self.d.raise_asks(self.clock() * 1000)
         self.assertEqual(self.opens(), [], "never steal focus for a popup that will render empty")
-        self.assertEqual(self.team.open_asks, {}, "the side-effect boundary refreshes the stale tracker")
         self.clock.advance(D.ASK_POPUP_RETRY_S + 1)
         self.d.raise_asks(self.clock() * 1000)
-        self.assertEqual(self.opens(), [], "a stale ask must not reopen on the retry interval")
+        self.assertEqual(self.opens(), [], "an answered ask must not reopen on the retry interval")
 
     def test_the_policy_turns_the_popup_off(self):
         run_cli(["--json", "--team", "alpha", "ask-policy", "--no-popup"], self.ts.env, FakeApi())
@@ -683,28 +682,31 @@ class OnlyTheAskingKindsAreAsksTests(unittest.TestCase):
         self.assertEqual(self.pending(), [seq])
 
 
-class DelegateIsNotAnAskTests(unittest.TestCase):
-    """A delegate's own post is not a request the operator has to answer.
+class DelegateAskTests(unittest.TestCase):
+    """A delegate's real ask counts like any member's (operator ruling 2026-12-12).
 
-    The ask queue means "a person is needed here". A seat that holds the
-    operator's authority for the team is the operator's hands, so its courtesy
-    notes do not fill the one list that should hold the asks that really need
-    a person.
+    Holding an operator grant does not exempt a question/request/blocked
+    post from the ask queue or the automated reply. A delegate's courtesy
+    note is still not an ask -- by kind, not by delegation.
     """
 
     def setUp(self):
         self.ts = TempState()
         self.addCleanup(self.ts.cleanup)
 
-    def _delegate_post(self, text="ruled: proceed", kind="note"):
+    def _delegate_post(self, text="need a decision", kind="question"):
         rec = {"from": MEMBER, "from_kind": "codex", "from_terminal": "term_r1",
                "origin": {"via": "cli", "verified": True,
                           "operator": {"granted_at": "2026-10-31T00:00:00Z", "expires_at": None}},
                "to": ["human"], "kind": kind, "text": text}
         return store.BoardStore(self.ts.team).append(rec)
 
-    def test_a_delegates_post_is_not_an_ask(self):
-        self._delegate_post()
+    def test_a_delegates_question_is_an_ask(self):
+        seq = self._delegate_post()
+        self.assertEqual([r["seq"] for r in asks.pending(self.ts.team)], [seq])
+
+    def test_a_delegates_note_is_still_not_an_ask(self):
+        self._delegate_post(text="ruled: proceed", kind="note")
         self.assertEqual(asks.pending(self.ts.team), [])
 
     def test_an_ordinary_members_post_is_still_an_ask(self):

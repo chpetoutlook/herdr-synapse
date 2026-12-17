@@ -147,8 +147,9 @@ class Workflow1Tests(unittest.TestCase):
         records = store.BoardStore(team_paths).read()
         self.assertEqual([r["event"] for r in records], ["charter_updated", "manager_changed", "charter_updated"])
         self.assertTrue(all(r["from"] == "system" and r["kind"] == "system" for r in records))
-        # an agent pane may not touch it
-        code, _, err = self.cli(["--json", "charter", "set", "mine now"], HERDR_PANE_ID=REVIEWER_PANE)
+        # an ordinary member's pane may not touch it (the leader is a manager,
+        # and a manager holds operator authority by default since 2026-12-12)
+        code, _, err = self.cli(["--json", "charter", "set", "mine now"], HERDR_PANE_ID=WORKER_PANE)
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(err.splitlines()[0])["code"], "author_mismatch")
         self.assertTrue(team_paths.audit_jsonl.is_file())
@@ -268,7 +269,8 @@ class Workflow1Tests(unittest.TestCase):
         decision = daemon.gate_evaluate(idle, pending, now, None, 0)
         self.assertTrue(decision.deliver, decision)
         text = daemon.nudge_text_for("beta-worker", [post1["seq"], post2["seq"]], 17)
-        self.assertEqual(text, "[herdr-team nudge] 2 new board posts for beta-worker (seq {}-{}). Do not reply; run: herdr-synapse board --new [n17]; then herdr-synapse ack (clears unread)".format(post1["seq"], post2["seq"]))
+        self.assertTrue(text.startswith("[herdr-team nudge] 2 new board posts for beta-worker (seq {}-{}). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack (clears unread)".format(post1["seq"], post2["seq"])), text)
+        self.assertIn("3) Update, edit, clean and prune your todo FIRST", text)
         self.assertLessEqual(len(text), nudge.MAX_NUDGE_CHARS)
         # the marker is refused as post text (echo)
         code, _, err = self.cli(["--json", "--team", TEAM, "post", text])

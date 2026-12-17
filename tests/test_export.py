@@ -59,6 +59,24 @@ class ExportRendererTests(unittest.TestCase):
         self.assertIn("truncated at", out)
         self.assertLess(len(out), render.EXPORT_MAX_TEXT_CHARS + 2000)
 
+    def test_max_chars_keeps_the_newest_posts_and_names_the_omission(self):
+        """The daemon's rolling mirror is capped; the full export leaves it unset."""
+        out = render.render_export_markdown(self.records(30), "alpha", max_chars=1200)
+        self.assertIn("post 30", out)
+        self.assertNotIn("post 1\n", out)
+        self.assertIn("older post", out)
+        self.assertIn("board export", out)
+        self.assertLess(len(out) - out.index("## Posts"), 1200 + 400, "the bound has to actually bind")
+        # posts stay in chronological order inside the kept window
+        kept = [n for n in range(1, 31) if "post {}\n".format(n) in out]
+        self.assertEqual(kept, sorted(kept))
+
+    def test_max_chars_above_the_board_size_drops_nothing(self):
+        out = render.render_export_markdown(self.records(3), "alpha", max_chars=10 ** 6)
+        self.assertNotIn("omitted", out)
+        for n in (1, 2, 3):
+            self.assertIn("post {}".format(n), out)
+
     def test_the_filename_is_safe_and_dated(self):
         name = cmd_board.export_filename("red/../dev", "md", now="2026-09-06T20:07:44.000Z")
         self.assertNotIn("/", name)

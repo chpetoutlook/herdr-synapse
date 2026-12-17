@@ -294,7 +294,7 @@ from unittest import mock
 
 from herdr_team import claude_settings, cmd_hooks, cmd_roster, cmd_ui, hooks as H, ledger as L, paths, roster
 from herdr_team.errors import EXIT_OK, EXIT_REFUSED
-from support import PLUGIN_ROOT, FakeApi, FakeError, fake_agent, requires_posix_sh
+from support import PLUGIN_ROOT, FakeApi, FakeError, fake_agent, platform_path, requires_posix_sh, sh_exe, sh_path
 from test_cmd_board import pane_api as _pane_api
 from test_cmd_roster import env_no_daemon, live_api
 from test_daemon import FakeClock, trust_kinds
@@ -321,7 +321,11 @@ def _prompts(api):
 
 
 class TwoLineBriefingTests(unittest.TestCase):
-    """High: a briefing with a role brief (plan 9.2) is two lines in one job; the second must not count as landed_in_turn."""
+    """High: a briefing with a role brief (plan 9.2) is one job; its lines must not count as landed_in_turn.
+
+    Since the ACK line was added (2026-12-12) a briefing with a role brief is three lines:
+    the briefing, the ACK REQUIRED line, and the role brief.
+    """
 
     def test_second_briefing_line_is_typed_without_wait_and_the_job_lands(self):
         with TempState() as ts:
@@ -345,11 +349,13 @@ class TwoLineBriefingTests(unittest.TestCase):
             store.write_json(ts.team.jobs_dir / "20260904T000000000Z-brief.json", {"v": 1, "kind": "brief", "member": "alpha-reviewer"})
             d.tick()
             _ticks(d, clock, 6)
-            self.assertEqual(len(calls), 2, "both briefing lines typed in one idle window")
+            self.assertEqual(len(calls), 3, "the briefing, its ACK line and the role brief, typed in one idle window")
             self.assertIn("wait", calls[0])
             self.assertNotIn("wait", calls[1], "the follow-on line is queued behind the first Enter, never waited for")
+            self.assertNotIn("wait", calls[2], "the follow-on line is queued behind the first Enter, never waited for")
             self.assertTrue(calls[0]["text"].startswith("[herdr-team briefing] You are"))
-            self.assertTrue(calls[1]["text"].startswith("[herdr-team briefing] Your brief:"))
+            self.assertIn("ACK REQUIRED", calls[1]["text"])
+            self.assertTrue(calls[2]["text"].startswith("[herdr-team briefing] Your brief:"))
             pending = d.teams["alpha"].pending["alpha-reviewer"]
             self.assertEqual(pending.kind, "brief")
             self.assertIsNotNone(pending.landed_ms, "the job landed; it now waits for the ack")
@@ -357,7 +363,7 @@ class TwoLineBriefingTests(unittest.TestCase):
             self.assertIsNotNone(member["briefed_at"])
             self.assertEqual(d.teams["alpha"].ledger.counts()["landed_working"], 1)
             _ticks(d, clock, 4)
-            self.assertEqual(len(calls), 2, "no re-send of a landed briefing")
+            self.assertEqual(len(calls), 3, "no re-send of a landed briefing")
 
 
 class ReaderRuleTests(unittest.TestCase):
@@ -636,9 +642,17 @@ class ShimQuotingTests(unittest.TestCase):
     def test_render_shim_escapes_a_single_quote(self):
         requires_posix_sh("the Claude hook shim is a POSIX shell script with the CLI path baked in; "
                           "Windows cannot execute it, and a machine without sh on PATH cannot either")
-        text = claude_settings.render_shim(Path("/Users/o'brien/herdr-synapse/bin/herdr-synapse"))
-        self.assertIn("HERDR_TEAM_CLI='/Users/o'\\''brien/herdr-synapse/bin/herdr-synapse'", text)
-        proc = subprocess.run(["sh", "-n"], input=text.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        # platform_path, not a literal "/Users/...": Path() re-shapes a POSIX
+        # literal on Windows, so a verbatim assertion there would be about the
+        # platform's separators rather than about the escaping this test is
+        # for (the same distinction platform_path's own docstring records,
+        # 2026-10-21 port fix, W-22).
+        cli = platform_path("Users", "o'brien", "herdr-synapse", "bin", "herdr-synapse")
+        text = claude_settings.render_shim(cli)
+        self.assertIn("HERDR_TEAM_CLI='{}'".format(claude_settings.sh_single_quoted_body(os.fspath(cli))), text)
+        self.assertIn("'\\''", text, "the quote in the path became the sh close-open-close literal")
+        # sh_exe, not a bare "sh": the rig PATH below is not this process's PATH.
+        proc = subprocess.run([sh_exe(), "-n"], input=text.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with self.assertRaises(HerdrTeamError):
             claude_settings.render_shim(Path("/tmp/evil\nrm -rf /"))
@@ -659,14 +673,14 @@ class ShimLogPathTests(unittest.TestCase):
         os.chmod(cli, 0o700)
         shim = tmp / "shim.sh"
         shim.write_text(claude_settings.render_shim(cli))
-        env = {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1", "HERDR_SOCKET_PATH": "/nonexistent/herdr.sock", "PATH": "/usr/bin:/bin", "TMPDIR": os.fspath(tmp), "HOME": os.fspath(tmp / "nohome")}
-        proc = subprocess.run(["sh", os.fspath(shim), "prompt-submit"], input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
+        env = {"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:p1", "HERDR_SOCKET_PATH": "/nonexistent/herdr.sock", "PATH": os.pathsep.join(["/usr/bin", "/bin"]), "TMPDIR": os.fspath(tmp), "HOME": os.fspath(tmp / "nohome")}
+        proc = subprocess.run([sh_exe(), os.fspath(shim), "prompt-submit"], input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertFalse((tmp / "herdr-synapse-hook.log").exists())
         state = tmp / "state"
         state.mkdir()
         env["HERDR_TEAM_STATE_DIR"] = os.fspath(state)
-        proc = subprocess.run(["sh", os.fspath(shim), "prompt-submit"], input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
+        proc = subprocess.run([sh_exe(), os.fspath(shim), "prompt-submit"], input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((state / "hooks-claude.log").exists(), "the per-user state dir is the log location")
 
@@ -678,8 +692,11 @@ class BinHookExitTests(unittest.TestCase):
         requires_posix_sh("this test RUNS bin/hook, which is the POSIX sh script upstream ships; "
                           "on Windows the file is not a Win32 application")
         with TempState() as ts:
-            env = ts.env_with(HERDR_TEAM_PYTHON="/nonexistent/python3", PATH="/usr/bin:/bin")
-            proc = subprocess.run([os.fspath(PLUGIN_ROOT / "bin" / "hook"), "agent_detected"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
+            env = ts.env_with(HERDR_TEAM_PYTHON="/nonexistent/python3", PATH=os.pathsep.join(["/usr/bin", "/bin"]))
+            # sh_exe, not the script itself: bin/hook is a /bin/sh script, so
+            # CreateProcess refuses it outright on Windows with WinError 193
+            # before any of this test's assertions can run (opencode-1-09t).
+            proc = subprocess.run([sh_exe(), sh_path(PLUGIN_ROOT / "bin" / "hook"), "agent_detected"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, env=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(b"python_too_old", proc.stderr, "the launcher's JSON error still reaches the plugin log")
 

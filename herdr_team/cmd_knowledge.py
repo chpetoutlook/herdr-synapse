@@ -14,7 +14,9 @@ and never presented as an instruction.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,7 +32,7 @@ from herdr_team import roster as _roster
 from herdr_team import store
 from herdr_team import workdir as _workdir
 from herdr_team.cli import Command, api_for, emit, layout_for
-from herdr_team.cmd_board import check_write_session, load_doc, resolve_team
+from herdr_team.cmd_board import check_write_session, load_doc, now_iso, resolve_team
 from herdr_team.cmd_roster import _author, _editor_text, _human_only, _team_ops
 from herdr_team.errors import EXIT_REFUSED, HerdrTeamError, UsageError
 
@@ -1449,7 +1451,90 @@ def _pane_loop(stdscr: Any, layout: Any, ascii_only: bool) -> int:
             report = session_status(layout)
 
 
+# --------------------------------------------------------------------------
+# policy: adopt / list / drop the universal charter and policy set
+
+
+def _policy_home(team_paths: Any) -> Path:
+    return Path(team_paths.root) / "universal"
+
+
+def _policy_record(team_paths: Any) -> Tuple[Path, Optional[Dict[str, Any]]]:
+    path = _policy_home(team_paths) / "policy.json"
+    record = store.read_json(path, default=None)
+    return path, record if isinstance(record, dict) else None
+
+
+def _charter_text(team_paths: Any) -> str:
+    doc = load_doc(team_paths) or {}
+    charter = doc.get("charter") if isinstance(doc.get("charter"), dict) else {}
+    return str(charter.get("text") or "")
+
+
+def _add_policy_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("action", nargs="?", choices=("adopt", "list", "drop"),
+                        help="adopt <universal-dir>, list, or drop (restores the charter it replaced)")
+    parser.add_argument("source", nargs="?", help="the universal directory to adopt (with adopt)")
+
+
+def _run_policy(args: argparse.Namespace) -> int:
+    layout, author, team_name = _team_and_author(args)
+    team_paths = layout.team(team_name)
+    path, record = _policy_record(team_paths)
+    current = _charter_text(team_paths)
+    if args.action in (None, "list"):
+        block = str((record or {}).get("charter_block") or "")
+        stated = bool(block) and block in current
+        return emit(args, {"team": team_name, "adopted": record, "charter_states_it": stated},
+                    lambda: ("policy: none adopted" if record is None else
+                             "policy {} adopted from {} by {}; the charter {}states it".format(
+                                 record.get("version"), record.get("source"), record.get("adopted_by"), "" if stated else "does NOT ")))
+    check_write_session(args, layout, team_name)
+    if args.action == "adopt":
+        _human_only(layout, team_name, author, "policy adopt")
+        source = Path(args.source).expanduser() if args.source else None
+        if source is None or not source.is_dir():
+            raise UsageError("policy adopt needs the universal directory: policy adopt <dir>")
+        block_path = source / "CHARTER_UNIVERSAL.md"
+        if not block_path.is_file():
+            raise UsageError("{} has no CHARTER_UNIVERSAL.md".format(source))
+        version = ""
+        if (source / "VERSION").is_file():
+            version = (source / "VERSION").read_text(encoding="utf-8").strip()
+        dest = _policy_home(team_paths)
+        _paths.ensure_dir(dest)
+        files: Dict[str, str] = {}
+        for src in sorted(p for p in source.rglob("*") if p.is_file()):
+            rel = src.relative_to(source)
+            target = dest / rel
+            _paths.ensure_dir(target.parent)
+            data = src.read_bytes()
+            target.write_bytes(data)
+            files[str(rel).replace(os.sep, "/")] = hashlib.sha256(data).hexdigest()
+        block = block_path.read_text(encoding="utf-8").strip()
+        record = {"version": version or "unversioned", "source": os.fspath(source), "adopted_at": now_iso(),
+                  "adopted_by": author.name, "files": files, "charter_before": current, "charter_block": block}
+        store.write_json(path, record)
+        _charter.set_charter(layout, team_name, author, (current + "\n\n" + block).strip(), None, [], urgent=False)
+        return emit(args, {"team": team_name, "adopted": record},
+                    lambda: "policy {} adopted from {}; the charter carries it now".format(record["version"], record["source"]))
+    _human_only(layout, team_name, author, "policy drop")
+    if record is None:
+        raise HerdrTeamError("policy_not_adopted", "no universal policy is adopted for {}".format(team_name), EXIT_REFUSED)
+    _charter.set_charter(layout, team_name, author, str(record.get("charter_before") or ""), None, [], urgent=False)
+    shutil.rmtree(_policy_home(team_paths), ignore_errors=True)
+    return emit(args, {"team": team_name, "dropped": record.get("version")},
+                lambda: "policy {} dropped; the charter it replaced is restored".format(record.get("version")))
+
+
 COMMANDS.extend([
+    Command(
+        name="policy",
+        help="adopt, list or drop the universal charter and policy set",
+        description="Copies a universal set into <team>/universal, records its version and file digests, appends its charter block; drop restores the exact charter text it replaced.",
+        add_arguments=_add_policy_arguments,
+        run=_run_policy,
+    ),
     Command(
         name="knowledge-status",
         help="every team's knowledge base at a glance",

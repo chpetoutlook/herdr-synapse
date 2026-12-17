@@ -21,18 +21,18 @@ CANVAS_LINE = nudge.CANVAS_BRIEFING.format(marker=nudge.MARKER_BRIEFING, cli=nud
 class BriefingText(unittest.TestCase):
     def test_the_canvas_line_comes_last_and_only_when_asked(self):
         plain = nudge.briefing_lines("alpha-worker", "worker", "alpha", "Ship it", [("alpha-reviewer", "reviewer")], "Fix the bug", "herdr-synapse")
-        self.assertEqual(len(plain), 2)
+        self.assertEqual(len(plain), 3)
         self.assertFalse(any("canvas" in line for line in plain))
         lines = nudge.briefing_lines("alpha-worker", "worker", "alpha", "Ship it", [("alpha-reviewer", "reviewer")], "Fix the bug", "herdr-synapse", canvas=True)
-        self.assertEqual(lines[:2], plain)
-        self.assertEqual(lines[2], CANVAS_LINE)
+        self.assertEqual(lines[:3], plain)
+        self.assertEqual(lines[3], CANVAS_LINE)
         self.assertIn("skill get --reference canvas", CANVAS_LINE)
         # QA phase 6 F5: every unprompted canvas call in the live run went through the shell while the eight MCP tools
         # sat unused, because the briefing named a CLI and nothing else.
         self.assertIn("canvas_draw/canvas_look tools if you have them", CANVAS_LINE)
         self.assertLessEqual(len(CANVAS_LINE), nudge.MAX_BRIEF_LINE_CHARS)
         solo = nudge.briefing_lines("gem", "gemini-dev", "gem-canvas", None, [], None, "herdr-synapse", canvas=True)
-        self.assertEqual((len(solo), solo[-1]), (2, CANVAS_LINE))
+        self.assertEqual((len(solo), solo[-1]), (3, CANVAS_LINE))
 
 
 class Notifier(unittest.TestCase):

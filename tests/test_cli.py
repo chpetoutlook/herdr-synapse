@@ -177,8 +177,25 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(layout.session.root, ts.session.root)
             client = cli.api_for(args, layout)
             self.assertEqual(client.socket_path, layout.socket)
+            # A CLI request must not carry the daemon's request-id prefix.
+            self.assertEqual(client.id_prefix, "herdr-synapse-cli")
             args.api = "preset"
             self.assertEqual(cli.api_for(args), "preset")
+
+    def test_api_for_records_the_cli_client_once(self):
+        from herdr_team import attribution
+
+        with TempState() as ts:
+            cli._CLI_CLIENT_RECORDED.clear()
+            args = argparse.Namespace(env=ts.env, team=None, session=None, socket=None)
+            layout = cli.layout_for(args)
+            path = attribution.cli_clients_path(layout.session)
+            cli.api_for(args, layout)
+            cli.api_for(args, layout)
+            rows = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertIn("herdr-synapse-cli", rows[0])
+            cli._CLI_CLIENT_RECORDED.clear()
 
 
 if __name__ == "__main__":

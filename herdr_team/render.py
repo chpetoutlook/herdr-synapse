@@ -207,6 +207,12 @@ def _sender_text(record: Dict[str, Any]) -> str:
     link = record.get("link") if isinstance(record.get("link"), dict) else None
     if link is not None and not link.get("mirror") and record.get("from_team"):
         sender = "{}/{}".format(_safe_token(record.get("from_team")), sender)  # a linked team's manager
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    origin_team = origin.get("team")
+    if isinstance(origin_team, str) and origin_team and origin_team != record.get("from_team"):
+        # The seat's own team, when it is not the team the record was delivered through
+        # (W-136): a reader sees ``seat (team)`` rather than having to infer it.
+        sender += " ({})".format(_safe_token(origin_team))
     label = record.get("from_label")
     if label:
         sender = "{}@{}".format(sender, _safe_token(label))
@@ -732,6 +738,11 @@ def render_who(
         if isinstance(pending, int) and pending > 0:
             hold = member.get("hold")
             tags.append(("nudges:{}" if ascii_only else "↪{}").format(pending) + (" ({})".format(_safe_token(str(hold), 24)) if hold else ""))
+        unread = member.get("unread")
+        if isinstance(unread, int) and unread > 0:
+            oldest = member.get("unread_oldest_age_s")
+            tags.append("unread:{}".format(_safe_token(unread, 12)) + (
+                " oldest {}".format(age_text(float(oldest))) if isinstance(oldest, (int, float)) else ""))
         if member.get("muted_until"):
             tags.append("muted")
         if member.get("briefings_enabled") is False and not is_human:
@@ -873,8 +884,18 @@ def render_me(member: Dict[str, Any], team_doc: Dict[str, Any]) -> str:
             ))
     else:
         lines.append("teammates: none yet")
+    todos = member.get("todos")
+    if isinstance(todos, dict) and todos.get("open"):
+        lines.append("todos: {} open ({} doing); herdr-synapse todo list".format(
+            _safe_token(todos.get("open"), 12), _safe_token(todos.get("doing", 0), 12)))
     if member.get("unread") is not None:
-        lines.append("unread: {} (cursor {})".format(_safe_token(member.get("unread"), 12), _safe_token(member.get("cursor"), 12)))
+        oldest = member.get("unread_oldest_age_s")
+        age = ""
+        if member.get("unread") and isinstance(oldest, (int, float)):
+            minutes = int(oldest) // 60
+            age = ", oldest {}m".format(minutes) if minutes < 60 else ", oldest {}h{:02d}m".format(minutes // 60, minutes % 60)
+        lines.append("unread: {}{} (cursor {})".format(
+            _safe_token(member.get("unread"), 12), age, _safe_token(member.get("cursor"), 12)))
     whiteboard = member.get("whiteboard") if isinstance(member.get("whiteboard"), dict) else None
     if whiteboard and isinstance(whiteboard.get("line"), str) and whiteboard.get("line"):
         # ``features.me_line``: whether the canvas is on for this team, live visuals, the version, and where to learn it.
@@ -946,12 +967,20 @@ def render_export_markdown(
     members: Optional[Iterable[Dict[str, Any]]] = None,
     exported_at: Optional[str] = None,
     exported_by: Optional[str] = None,
+    max_chars: Optional[int] = None,
 ) -> str:
     """The whole board as a standalone document a human can keep or share.
 
     Unlike ``render_markdown``, which is one member's unread view, this is an
     archive: it carries the charter and roster the posts refer to, so the file
     still makes sense long after the session is gone.
+
+    ``max_chars`` bounds the post section: the newest records that fit are kept
+    and an older ones omitted line says how many. It exists for the daemon's
+    rolling mirror, which is regenerated on a timer and must not pay to render
+    a 100k-post archive nobody reads back -- truncating the *output* after a
+    full render still paid for the full render. ``None`` renders every record,
+    which is what ``board export`` wants.
     """
     ordered = sorted((r for r in records if isinstance(r, dict)), key=_seq_key)
     seqs = [r.get("seq") for r in ordered if isinstance(r.get("seq"), int)]
@@ -989,19 +1018,26 @@ def render_export_markdown(
         out.append("_No posts._")
         return "\n".join(out) + "\n"
 
-    for record in ordered:
+    # Rendering is the expensive half (sanitizing every body, ~200 chars/ms for
+    # a real board), so a bounded render walks newest first and stops the moment
+    # it has enough. The blocks are then re-emitted oldest first so the file
+    # still reads chronologically. ``max_chars`` is applied to UTF-8 length, so
+    # a caller passing a byte cap gets a file that fits it.
+    blocks: List[str] = []
+    used = 0
+    omitted = 0
+    for record in reversed(ordered):
         sender = _safe_token(record.get("from"), 40)
         kind = _safe_token(record.get("kind"), 20)
         event = _safe_token(record.get("event"), 32) if record.get("event") else ""
         heading = "### #{} · {} · {} → {} · {}{}".format(
             _safe_token(record.get("seq"), 12), _safe_token(record.get("ts"), 30),
             sender, _export_recipients(record), kind, " {}".format(event) if event else "")
-        out.append(heading)
-        out.append("")
+        block: List[str] = [heading, ""]
         body = _safe_text(str(record.get("text") or ""))
         if len(body) > EXPORT_MAX_TEXT_CHARS:
             body = body[:EXPORT_MAX_TEXT_CHARS] + "\n\n_[truncated at {} characters]_".format(EXPORT_MAX_TEXT_CHARS)
-        out.append(body or "_(no text)_")
+        block.append(body or "_(no text)_")
         details: List[str] = []
         if record.get("urgent"):
             details.append("urgent")
@@ -1015,7 +1051,25 @@ def render_export_markdown(
         if isinstance(refs, list) and refs:
             details.append("refs: {}".format(", ".join(_safe_token(str(r), 120) for r in refs)))
         if details:
-            out.append("")
-            out.append("_{}_".format(" · ".join(details)))
+            block.append("")
+            block.append("_{}_".format(" · ".join(details)))
+        block.append("")
+        text = "\n".join(block)
+        if max_chars is not None:
+            if not blocks:
+                used = len("\n".join(out).encode("utf-8")) + 1
+            else:
+                used += 1  # the join's separator before this block
+            used += len(text.encode("utf-8"))
+            if used > max_chars:
+                omitted = len(ordered) - len(blocks)
+                break
+        blocks.append(text)
+    if omitted:
+        lo, hi = seqs[0], seqs[-1]
+        out.append("_{} older post{} (of {}, {}-{}) omitted: this mirror keeps the newest posts only;"
+                   " run `board export` for the whole record._".format(
+                       omitted, "" if omitted == 1 else "s", len(ordered), lo, hi))
         out.append("")
+    out.extend(reversed(blocks))
     return "\n".join(out).rstrip() + "\n"

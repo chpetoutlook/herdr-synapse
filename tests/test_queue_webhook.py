@@ -153,12 +153,14 @@ class LinkedTeamRouting(TwoTeamRig):
         self.assertNotEqual(code, 0)
         self.assertEqual(err["code"], "link_broken")
 
-    def test_a_non_manager_member_cannot_speak_across_a_link(self):
+    def test_a_non_manager_member_may_speak_across_a_link(self):
+        # Operator decision 2026-12-11: membership, not the manager seat, is
+        # what a cross-team message needs; it still lands with beta's manager.
         self.link()
         worker_env = env_no_daemon(self.ts, HERDR_PANE_ID="w2:p2")   # alpha-worker, not the manager
-        code, _payload, err = self.cli(["--team", "alpha", "queue", "submit", "x", "--member", "team:beta"], env=worker_env)
-        self.assertNotEqual(code, 0)
-        self.assertEqual(err["code"], "queue_not_authorized")
+        payload = self.ok(self.cli(["--team", "alpha", "queue", "submit", "x", "--member", "team:beta"], env=worker_env))
+        self.assertEqual(payload["member"], B_MANAGER)
+        self.assertEqual(payload["origin"], "team:alpha")
 
     def test_a_team_cannot_be_told_to_prompt_itself(self):
         self.link()

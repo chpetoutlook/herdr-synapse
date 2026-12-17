@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 from herdr_team import canvas_render as _canvas_render
 from herdr_team import harnesses as _harnesses
 from herdr_team import paths
+from herdr_team import platform_compat as _compat
 from herdr_team.api import RunResult, parse_cli_json
 from herdr_team.errors import HerdrTeamError, exit_code_for
 
@@ -384,15 +385,31 @@ class TempState:
         self.members = [dict(m) for m in (members if members is not None else FAKE_MEMBERS)]
         if write_team:
             self.write_team_json()
-        self.env: Dict[str, str] = {
-            "HOME": os.fspath(self.home),
-            "XDG_CONFIG_HOME": os.fspath(self.config_home),
-            "XDG_STATE_HOME": os.fspath(self.state_home),
-            "HERDR_TEAM_STATE_DIR": os.fspath(self.state_root),
-            "HERDR_SOCKET_PATH": os.fspath(self.socket_path),
-            "HERDR_ENV": "1",
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        }
+        # PATH is the ONE value taken from the ambient environment, because a
+        # rig command may need a real interpreter to exist. Every other
+        # ambient value is deliberately absent, and that includes the agent
+        # harness markers (``AI_AGENT``, ``CLAUDECODE``, ``CLAUDE_CODE``,
+        # ``OPENCODE``, ``CODEX``, ...): identity refuses a process it can see
+        # an agent harness started, so a pytest run launched from a Claude Code
+        # shell would otherwise be told "not_a_member" for a command this rig
+        # is driving as the operator. Scrubbing them here - rather than relying
+        # on the dict simply never copying them - means a later "inherit
+        # os.environ" edit cannot silently move the world's outside tier into
+        # a refusal (opencode-1-dnq.2). A test that WANTS the refusal passes
+        # the marker back explicitly through ``env_with``; the guard itself is
+        # untouched.
+        path = os.environ.get("PATH") or "/usr/bin:/bin"
+        self.env: Dict[str, str] = dict(
+            HOME=os.fspath(self.home),
+            XDG_CONFIG_HOME=os.fspath(self.config_home),
+            XDG_STATE_HOME=os.fspath(self.state_home),
+            HERDR_TEAM_STATE_DIR=os.fspath(self.state_root),
+            HERDR_SOCKET_PATH=os.fspath(self.socket_path),
+            HERDR_ENV="1",
+            PATH=path,
+        )
+        for name in _compat.HARNESS_MARKER_VARS:
+            self.env.pop(name, None)
 
     def write_team_json(self, charter: Optional[Dict[str, Any]] = None, revision: int = 1) -> Dict[str, Any]:
         from herdr_team import store
@@ -1045,6 +1062,38 @@ def requires_posix_sh(reason: str) -> None:
         raise unittest.SkipTest(reason)
 
 
+def sh_exe() -> str:
+    """An absolute path to the POSIX ``sh`` that will run a ``/bin/sh`` script here.
+
+    ``shutil.which`` answers with the real file on Windows too
+    (``C:\\Program Files\\Git\\usr\\bin\\sh.EXE``), so "Windows has no sh" is not
+    the blocker - the rig is: it hands the child a deliberately tiny PATH, and a
+    child process resolves an application against the environment IT is given,
+    not the one the test process inherited. A bare ``"sh"`` in
+    ``subprocess.run`` therefore cannot be found from the rig's own PATH even
+    though ``requires_posix_sh`` just passed on the process PATH. The absolute
+    path is reachable from any rig PATH.
+    """
+    found = shutil.which("sh")
+    if found is None:  # defensive: requires_posix_sh already skipped the case
+        raise unittest.SkipTest("this test runs the Claude hook shim under a POSIX sh and none is on PATH")
+    return os.fspath(found)
+
+
+def sh_path(path: Any) -> str:
+    """A path in the form a POSIX ``sh`` script can actually exec.
+
+    A backslash is an escape character in sh, so a Windows path is eaten:
+    ``exec C:\\Users\\LOU\\...\\python.exe`` reaches the kernel as
+    ``C:UsersLOU...python.exe`` and dies 127 - and every such call in the hook
+    shim ends in ``|| true``, which swallows the message and leaves the hook
+    printing nothing. Forward slashes are accepted by CreateProcess, so the
+    translation is safe on both hosts.
+    """
+    text = os.fspath(path)
+    return text.replace("\\", "/") if os.name == "nt" else text
+
+
 def platform_path(*parts: str) -> Path:
     """A path in this platform's own shape, for a test that asserts on a path.
 
@@ -1087,6 +1136,39 @@ def symlink_privilege() -> tuple:
         return True, "symlink creation is available"
     finally:
         shutil.rmtree(probe, ignore_errors=True)
+
+
+def curses_available() -> tuple:
+    """(available, reason) - can this interpreter import the curses stdlib here?
+
+    On Windows CPython ships no ``_curses``: synapse vendors the
+    ``windows-curses`` wheel as ABI-tagged binaries under
+    ``vendor/win_curses``, and a binary tagged for another interpreter is
+    invisible to the loader, so ``import curses`` dies with
+    ``ModuleNotFoundError``. Measuring that here - rather than letting each
+    curses-dependent test die on its own import - is what turns a collection
+    error into a stated skip: the harness reports the answer
+    (``tests/conftest.py`` puts it in the pytest header), so a skip is
+    distinguishable from a pass, exactly like ``symlink_privilege``.
+    """
+    try:
+        import curses  # noqa: F401
+    except Exception as err:  # ImportError on Windows; anything else is a broken runtime
+        return False, "curses is unavailable to this interpreter ({}: {}); the vendored windows-curses wheel is ABI-locked to its own Python, so set HERDR_TEAM_PYTHON to the pinned interpreter".format(type(err).__name__, err)
+    return True, "curses imports under this interpreter"
+
+
+def requires_curses(reason: str) -> None:
+    """Skip a curses-dependent test when this interpreter cannot import curses.
+
+    Call at the top of a test whose body imports ``curses`` (or drives a pane
+    entrypoint that refuses on ``require_vendor_curses`` before the behaviour
+    under test): the named reason, not a ``ModuleNotFoundError``, is the
+    result, and ``-rs`` shows it per test.
+    """
+    available, why = curses_available()
+    if not available:
+        raise unittest.SkipTest("{}: {}".format(reason, why))
 
 
 def assert_mode(path, expected: int) -> None:

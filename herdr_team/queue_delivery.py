@@ -162,9 +162,25 @@ class QueueDelivery:
                 and m.get("status") != "left"]
 
     def _agent_for(self, member: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The member's agent, or ``None`` when its pane has none.
+
+        ``cached=True`` because this is the one read whose answer only decides
+        *whether to try*: ``None`` skips the member for this tick -- the item
+        stays pending, nothing is failed. It is asked once per member per tick,
+        which is what made a roomful of absent panes cost ~16 requests a second
+        indefinitely (PANE-RENAME-20261209-02). ``Daemon.fresh_agent`` records
+        every miss whatever the flag, and drops it the moment a listing shows
+        the agent back, so a member whose agent just started is picked up on
+        the next poll.
+
+        The delivery is unaffected either way: an agent that exists is never
+        cached, so the record the push hands to ``deliver_line`` is a live read
+        every time; only the "no agent" answer is throttled, and on that path
+        the queue skips the member instead of failing it.
+        """
         agent = self.daemon.agents.get(str(member.get("terminal_id") or ""))
         if agent is None and member.get("pane_id"):
-            agent = self.daemon.fresh_agent(str(member.get("pane_id")))
+            agent = self.daemon.fresh_agent(str(member.get("pane_id")), cached=True)
         return agent
 
     def _peek(self, q: PromptQueue, member: str) -> Optional[Dict[str, Any]]:

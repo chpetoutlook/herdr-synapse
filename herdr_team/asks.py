@@ -43,20 +43,17 @@ def is_ask(record: Any) -> bool:
     means "somebody has to answer this" -- that list is short, and everything
     in it is real.
 
-    A member the operator delegated to is the operator's hands inside its
-    team: its post addressed to the operator is not a request the operator
-    has to answer, so it does not enter the ask queue either. The operator
-    still sees it on the board and in its inbox; it just does not sit in the
-    one list that means "a person is needed here".
+    A delegated operator seat asking the operator is still an ask: the
+    operator ruled (2026-12-12) that such posts receive the automated
+    reply like any member's, so holding a grant does not exempt a
+    question from the queue. (Delegated seats still ANSWER asks as the
+    operator's hands -- see ``answered_by``.)
     """
     if not isinstance(record, dict):
         return False
     if record.get("from") in (None, "human", "system"):
         return False
     if record.get("kind") not in ("question", "request", "blocked"):
-        return False
-    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
-    if origin.get("operator"):
         return False
     return "human" in [t for t in (record.get("to") or []) if isinstance(t, str)]
 
@@ -83,7 +80,7 @@ def answered_by(record: Any, session: Any = None, team: Optional[str] = None) ->
     elif session is not None and team and isinstance(who, str):
         from herdr_team import operator as _operator
 
-        if _operator.active(session, team, who) is None:
+        if _operator.active(session, team, who) is None and _operator.role_default(session, team, who) is None:
             return None  # a peer answer is a note, not an answer
     else:
         return None

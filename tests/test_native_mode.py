@@ -674,6 +674,31 @@ class BatchReadTests(unittest.TestCase):
         self.assertEqual([(a.n, a.owner, a.outcome) for a in item.attempts],
                          [(1, "git-head", "succeeded")])
 
+    def test_a_ref_comment_reconstructs_the_reference(self):
+        """W-144: refs ride the bead as REF comments on a native read."""
+        WS._run_bd = lambda *_a, **_k: (1, "", "no bd calls expected")
+        bead = self._bead("W-1", labels=["synapse-work-id:W-1"], comments=[
+            {"author": "alice", "created_at": "2026-12-13T00:00:00Z",
+             "text": "REF: action=add team=beta id=W-2 role=blocks by=alice at=2026-12-13T00:00:00Z"}])
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        self.assertIsNotNone(item)
+        self.assertEqual([(r["team"], r["id"], r["role"]) for r in item.refs],
+                         [("beta", "W-2", "blocks")])
+
+    def test_the_item_type_labels_reconstruct_the_type_and_fill(self):
+        """W-228 read side: task_type:/fill_role:/fill_team: come back on a native read."""
+        WS._run_bd = lambda *_a, **_k: (1, "", "no bd calls expected")
+        bead = self._bead("W-1", labels=["synapse-work-id:W-1", "task_type:docs",
+                                         "fill_role:analysis", "fill_role:organizer",
+                                         "fill_team:git"])
+        item = WS.bead_to_item(team(), bead, {"bd-1": "W-1"}, snapshot=True, wid_counts={"W-1": 1})
+        self.assertEqual(item.task_type, "docs")
+        self.assertEqual(item.fill, {"by": "role", "roles": ["analysis", "organizer"], "team": "git"})
+        plain = WS.bead_to_item(team(), self._bead("W-2", bead_id="bd-2", labels=["synapse-work-id:W-2"]),
+                                {"bd-2": "W-2"}, snapshot=True, wid_counts={"W-2": 1})
+        self.assertIsNone(plain.task_type)
+        self.assertEqual(plain.fill, {})
+
     def test_snapshot_reads_the_review_state_from_the_label(self):
         """``bd state`` is a label query, so the snapshot label is authoritative."""
         WS._run_bd = lambda *_a, **_k: (1, "", "no bd calls expected")

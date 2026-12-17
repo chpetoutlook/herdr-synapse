@@ -631,7 +631,8 @@ class ControlJobTests(unittest.TestCase):
         said = self.records("context_compacted")
         self.assertEqual(len(said), 1)
         self.assertEqual(said[0]["requested_by"], "human")
-        self.assertEqual(said[0]["to"], [TARGET, "all"])
+        self.assertEqual(said[0]["to"], [TARGET, "human"],
+                         "a compaction is the member's and the operator's record, not every seat's unread")
         self.assertIsNone(self.team.rt(TARGET).control_pending)
         self.assertNotIn(TARGET, self.team.pending)
         self.assertEqual(self.records("member_restarted"), [], "a compaction is not a restart")

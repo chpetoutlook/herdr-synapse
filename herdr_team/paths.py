@@ -809,6 +809,16 @@ class SessionPaths:
         return self.root / "links.lock"
 
     @property
+    def state_dir(self) -> Path:
+        """Forensic records that must outlive ``daemon.json`` and the rotating ``daemon.log``.
+
+        ``restart-history.jsonl``, ``burst-captures.jsonl`` and ``cli-clients.jsonl`` live
+        here (``herdr_team.attribution``). Kept under the session root so a session
+        teardown removes it with everything else.
+        """
+        return self.root / "state"
+
+    @property
     def superuser_designations_json(self) -> Path:
         """Server-local superuser pane/session designation registry (W-16 designated superuser pane/session feature)."""
         return self.root / "superuser_designations.json"

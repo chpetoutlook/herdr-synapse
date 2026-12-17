@@ -428,7 +428,7 @@ tails every board and, for each post addressed to a member, types one line
 once that member is safe to interrupt:
 
 ```
-[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply; run: herdr-synapse board --new [n17]
+[herdr-team nudge] 2 new board posts for reviewer (seq 41-42). Do not reply. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack
 ```
 
 Posts arriving within 1 s of each other (`burst_window_ms`) become one

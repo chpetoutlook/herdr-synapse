@@ -469,6 +469,8 @@ class World(object):
         self.collect = collect
         self.violations: List[Dict[str, Any]] = []
         self.trace: List[str] = []
+        self.cli_calls = 0
+        self.cli_commands: List[str] = []
         self.tmp = Path(tempfile.mkdtemp(prefix="orc-")).resolve()
         self.project = self.tmp / "p0"
         self.project.mkdir()
@@ -544,6 +546,15 @@ class World(object):
         with mock.patch.object(cli, "build_parser", _parser):
             code = cli.main(["--json"] + list(argv) + ["--team", TEAM], env=self.gen.ts.env,
                             stdout=out, stderr=err, api=FakeApi())
+        # Counted so the oracle can PROVE it drove the CLI. A world where
+        # every command exits nonzero - identity refusing the rig as a
+        # harness-descended process, say - still records those as violations
+        # (collect=True), but a run whose violations are all "the command
+        # never ran" is a run that checked nothing. The counter makes that a
+        # named failure rather than a green suite with an empty claim
+        # (opencode-1-dnq.2).
+        self.cli_calls += 1
+        self.cli_commands.append(" ".join(argv))
         text = out.getvalue().strip()
         try:
             payload = json.loads(text) if text else None
@@ -564,6 +575,16 @@ class World(object):
             self.seed, len(self.violations), len(self.trace), first)]
         lines.extend("  {:>2}. {}".format(n + 1, label) for n, label in enumerate(self.trace))
         return "\n".join(lines)
+
+    def ran_the_cli(self) -> bool:
+        """True when this world actually drove the CLI at least once.
+
+        ``cli_calls`` counts every ``run_cli`` entry, including the ones that
+        exited nonzero - what matters is that the dispatcher did the work. A
+        seed whose generator happens to produce no CLI step at all also lands
+        here, which the caller treats as a claim gap, not an error.
+        """
+        return self.cli_calls > 0
 
     # -- the world's own writes ------------------------------------------
 
@@ -1741,6 +1762,17 @@ class FolderInvariantOracleTests(unittest.TestCase):
                     world.run(steps)
                 finally:
                     world.close()
+                if not world.ran_the_cli():
+                    # A green suite here would assert nothing about the CLI
+                    # path this test exists to cover: every command would have
+                    # refused before the dispatcher did anything. Measured
+                    # 2026-12-10 (opencode-1-dnq.2): identity refuses with
+                    # "an agent harness started this process (claude.exe)" when
+                    # the sweep is not suppressed, and the rig's MARKERS are
+                    # the ambient ones a harness-descended pytest inherits.
+                    self.fail("seed {} ran no CLI command in {} steps, so it proved nothing about the "
+                              "CLI path; commands the world did try: {}".format(
+                                  seed, len(world.trace), world.cli_commands or "(none)"))
                 if world.violations:
                     self.fail("{}\n\ndistinct failures:\n  {}".format(world.report(), "\n  ".join(_distinct(world.violations))))
 

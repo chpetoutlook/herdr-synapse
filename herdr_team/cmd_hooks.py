@@ -103,6 +103,32 @@ BRIEF_HEADER = '[herdr-team briefing context: you are "{name}" ({role}) in team 
 PROBE_TIMEOUT_S = 30.0
 
 
+def _write_text(out: Any, text: str) -> None:
+    """Write hook output to a stream that may not carry its code points.
+
+    A Windows child inherits a cp1252 stdout, and the briefing carries an
+    arrow (U+2192) in its instructions line; writing it there raised
+    UnicodeEncodeError from inside ``finish`` and the hook printed nothing at
+    all -- the member silently got no context (opencode-1-09t). Bytes go out
+    as UTF-8 through the buffer when there is one, and through the text
+    stream with unencodable characters replaced otherwise: one replaced
+    character is strictly better than a hook that produces no output.
+    """
+    buffer = getattr(out, "buffer", None)
+    if buffer is not None:
+        try:
+            out.flush()
+        except (ValueError, OSError):
+            pass
+        buffer.write(text.encode("utf-8", "replace"))
+        buffer.flush()
+        return
+    try:
+        out.write(text)
+    except UnicodeEncodeError:
+        out.write(text.encode("ascii", "replace").decode("ascii"))
+    out.flush()
+
 
 def _now_iso() -> str:
     now = datetime.now(timezone.utc)
@@ -874,8 +900,7 @@ def run_hook_input(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             emit(args, result)
         elif text:
-            out.write(text if text.endswith("\n") else text + "\n")
-            out.flush()
+            _write_text(out, text if text.endswith("\n") else text + "\n")
         return code
 
     if env.get("HERDR_TEAM_HOOKS", "") == "off":
@@ -992,7 +1017,7 @@ def run_hook_input(args: argparse.Namespace) -> int:
         emit(args, result)
         return code
     if message:
-        out.write(message + "\n")
+        _write_text(out, message + "\n")
         out.flush()
     return code
 

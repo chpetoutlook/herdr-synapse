@@ -201,6 +201,39 @@ class DoctorTests(unittest.TestCase):
             self.assertTrue(any("restart is held" in w for w in warnings), warnings)
             self.assertTrue(any("share terminal" in w for w in warnings), warnings)
 
+    def test_doctor_names_a_link_that_cannot_deliver(self):
+        with TempState() as ts:
+            api = FakeApi()
+            from herdr_team import links as L
+            row = mock.Mock(teams=["alpha", "beta"])
+            with mock.patch.object(L, "load", return_value=[row]), \
+                 mock.patch.object(L, "state", return_value="paused: beta has no manager"):
+                code, payload, err = json_out(run_cli(["--json", "doctor"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(any("link alpha <-> beta is paused" in w for w in payload["warnings"]), payload["warnings"])
+            with mock.patch.object(L, "load", return_value=[row]), \
+                 mock.patch.object(L, "state", return_value="broken"):
+                code, payload, err = json_out(run_cli(["--json", "doctor"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(any("is broken" in w for w in payload["warnings"]), payload["warnings"])
+
+    def test_doctor_names_open_de_stall_decisions_and_policy_drift(self):
+        with TempState() as ts:
+            api = FakeApi()
+            from herdr_team import store
+            store.BoardStore(ts.team).append({
+                "from": "system", "kind": "system", "event": "de_stall", "to": ["alpha-reviewer"], "text": "x",
+                "de_stall": {"member": "alpha-worker", "state_digest": "abc123", "wait": {}}})
+            doc = store.read_json(ts.team.team_json)
+            doc["charter"] = {"seq": 1, "text": "We delegate recommended solution paths to the team.",
+                              "refs": [], "updated_at": "2026-01-01T00:00:00Z", "updated_by": "human"}
+            store.write_json(ts.team.team_json, doc)
+            code, payload, err = json_out(run_cli(["--json", "doctor"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            warnings = payload["warnings"]
+            self.assertTrue(any("de-stall decision(s) open" in w for w in warnings), warnings)
+            self.assertTrue(any("without the de-stall verifier rule" in w for w in warnings), warnings)
+
     def test_doctor_plugin_list_only_when_allowed(self):
         with TempState() as ts:
             api = FakeApi()

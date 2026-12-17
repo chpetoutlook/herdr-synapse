@@ -123,6 +123,62 @@ class DelegateCapabilityTests(unittest.TestCase):
             charter.require_human(self.layout, TEAM, author, "charter set")
         self.assertEqual(caught.exception.code, "author_mismatch")
 
+    # -- naming a superuser: the manager's half, the operator's half ----------------
+
+    def test_the_team_manager_may_name_a_superuser_for_its_own_team(self):
+        manager = self._delegate(granted=False)  # manager flag from setUp, no operator grant
+        self.assertFalse(manager.operator)
+        cmd_roster._superuser_authority(self.layout, TEAM, manager, "superuser designate", False)
+
+    def test_the_team_manager_may_name_a_global_superuser(self):
+        manager = self._delegate(granted=False)
+        cmd_roster._superuser_authority(self.layout, TEAM, manager, "superuser designate", True)
+
+    def test_the_grant_holder_may_name_a_global_superuser(self):
+        cmd_roster._superuser_authority(self.layout, TEAM, self.delegate, "superuser designate", True)
+
+    def test_a_member_without_grant_or_manager_flag_cannot_name_a_superuser(self):
+        author = identity.Author(WORKER, "claude", identity.VIA_CLI, True, team=TEAM)
+        with self.assertRaises(HerdrTeamError) as caught:
+            cmd_roster._superuser_authority(self.layout, TEAM, author, "superuser designate", False)
+        self.assertEqual(caught.exception.code, "author_mismatch")
+        with self.assertRaises(HerdrTeamError) as caught:
+            cmd_roster._superuser_authority(self.layout, TEAM, author, "superuser designate", True)
+        self.assertEqual(caught.exception.code, "author_mismatch")
+
+    def test_a_manager_decides_a_grant_when_a_second_manager_verifies(self):
+        from unittest import mock
+
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == WORKER:
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        manager = self._delegate(granted=False)  # MEMBER: manager flag from setUp, no operator grant
+        # role_default already lets a team's manager decide; patch it out to prove the
+        # verified-second-manager rule on its own.
+        with mock.patch("herdr_team.operator.role_default", return_value=None):
+            cmd_roster._strictly_human(self.layout, TEAM, manager, "operator grant", scope="team", verified_by=WORKER)
+            for bad in (None, MEMBER):  # no verifier, or the decider itself
+                with self.assertRaises(HerdrTeamError) as caught:
+                    cmd_roster._strictly_human(self.layout, TEAM, manager, "operator grant", scope="team", verified_by=bad)
+                self.assertEqual(caught.exception.code, "author_mismatch")
+
+    def test_lead_is_one_command_for_manager_grant_and_superuser(self):
+        from test_cmd_roster import json_out, live_api, run_cli
+
+        env = self.ts.env_with(HERDR_PANE_ID="w2:p1")
+        env[cmd_roster.NO_DAEMON_ENV] = "1"
+        code, payload, err = json_out(run_cli(["--json", "--team", TEAM, "lead", WORKER], env, live_api()))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(payload["steps"]), ["manager", "operator", "superuser"])
+        doc = store.read_json(self.ts.team.team_json)
+        self.assertEqual([m["name"] for m in doc["members"] if m.get("manager")], [WORKER])
+        from herdr_team import operator as _operator
+        from herdr_team import superuser_designations as _des
+        self.assertTrue(_operator.active(self.ts.session, TEAM, WORKER))
+        self.assertTrue(_des.DesignationRegistry(self.ts.session).list_designations())
+
 
 class _WaitArgs:
     """The two fields ``_wait_seconds`` reads off the argparse namespace."""

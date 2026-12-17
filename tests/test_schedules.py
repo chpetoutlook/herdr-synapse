@@ -14,7 +14,7 @@ from unittest import mock
 from herdr_team import daemon as D
 from herdr_team import console, operator, render, schedules as S, store, tui_model
 from herdr_team.errors import HerdrTeamError
-from support import FakeApi, TempState, requires_posix_sh, wait_until
+from support import FakeApi, TempState, requires_posix, wait_until
 from test_cmd_roster import env_no_daemon, json_out, live_api, run_cli
 from test_daemon import make_daemon
 
@@ -761,8 +761,16 @@ class ConsoleTests(unittest.TestCase):
 
 class PrecheckProcessTests(unittest.TestCase):
     def test_exit_codes_output_and_a_killed_process_group(self):
-        requires_posix_sh("the precheck commands are POSIX shell built-ins, and the timeout path "
-                          "depends on killing a POSIX process group; Windows has neither")
+        # requires_posix, not requires_posix_sh: the host decides the shell
+        # here, not the rig's PATH. ``run_precheck`` runs the command under
+        # ``%COMSPEC% /c`` on Windows and ``/bin/sh -c`` elsewhere, so the
+        # assertions below describe a POSIX shell's builtins ("sleep", the
+        # ``;`` list) and its process group. A machine that merely has an ``sh``
+        # somewhere still reaches cmd.exe, and then "sleep 5; echo never" is one
+        # unrecognised command - which fails as "nonzero" instead of a timeout
+        # (measured 2026-12-10, opencode-1-09t).
+        requires_posix("the precheck commands are POSIX shell built-ins, and the timeout path "
+                       "depends on killing a POSIX process group; Windows has neither")
         with TempState() as ts:
             env = {"PATH": "/usr/bin:/bin", "HOME": os.fspath(ts.home), "LANG": "C"}
             ok = S.run_precheck("echo fresh mentions", os.fspath(ts.tmp), env, 5)

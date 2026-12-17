@@ -15,11 +15,45 @@ from typing import Any, Dict, List, Optional
 from herdr_team import links as _links
 from herdr_team import paths as _paths
 from herdr_team import roster as _roster
+from herdr_team import store
 from herdr_team.cli import Command, api_for, emit, layout_for
 from herdr_team.errors import EXIT_REFUSED, HerdrTeamError
 from herdr_team.identity import audit
 
 HOW = "herdr-synapse post --to team:{other} \"<text>\""
+
+
+def _link_flow(layout: Any, link: Any, lookback: int = 400) -> Dict[str, Any]:
+    """Count each link message once across both teams' boards (mirror + delivery rows).
+
+    A message id that has a mirror row but no delivered row is half-landed: the
+    outbox journal still owes the other copy, and a post that looks sent is not.
+    That is the state worth naming, so it is kept as a list of ids.
+    """
+    seen: Dict[str, Dict[str, Any]] = {}
+    for team in link.teams:
+        try:
+            records = store.BoardStore(layout.team(team)).read(last=lookback, include_retracted=True)
+        except HerdrTeamError:
+            continue
+        for rec in records:
+            row = rec.get("link")
+            if not isinstance(row, dict) or not row.get("id") or row.get("other_team") not in link.teams:
+                continue
+            entry = seen.setdefault(str(row["id"]), {"mirror": False, "delivered": False, "last_at": None})
+            if row.get("mirror"):
+                entry["mirror"] = True
+            else:
+                entry["delivered"] = True
+            stamp = rec.get("ts")
+            if isinstance(stamp, str) and (entry["last_at"] is None or stamp > entry["last_at"]):
+                entry["last_at"] = stamp
+    return {
+        "messages": len(seen),
+        "delivered": sum(1 for e in seen.values() if e["delivered"]),
+        "half_landed": sorted(k for k, e in seen.items() if e["mirror"] and not e["delivered"]),
+        "last_at": max((e["last_at"] for e in seen.values() if e["last_at"]), default=None),
+    }
 
 
 def _author(args: argparse.Namespace, layout: Any, api: Any, team: str) -> Any:
@@ -116,7 +150,10 @@ def _run_links(args: argparse.Namespace) -> int:
     for link in _links.load(layout.session):
         if not link.active and not args.all:
             continue
-        rows.append(dict(link.to_json(), state=_links.state(layout.session, link), managers={t: _links.manager_of(layout.session, t) for t in link.teams}))
+        flow = _link_flow(layout, link)
+        row = dict(link.to_json(), state=_links.state(layout.session, link), managers={t: _links.manager_of(layout.session, t) for t in link.teams},
+                   flow=flow, stalled=bool(flow["half_landed"]) or _links.state(layout.session, link) != "active")
+        rows.append(row)
 
     def human() -> str:
         if not rows:
@@ -125,6 +162,8 @@ def _run_links(args: argparse.Namespace) -> int:
         for row in rows:
             a, b = row["teams"]
             lines.append("{} <-> {}  {}  ({} / {}){}".format(a, b, row["state"], row["managers"].get(a) or "no manager", row["managers"].get(b) or "no manager", "  " + str(row["note"]) if row.get("note") else ""))
+            if row["flow"]["half_landed"]:
+                lines.append("  {} message(s) half-landed (mirror without delivery): the outbox still owes them".format(len(row["flow"]["half_landed"])))
         return "\n".join(lines)
 
     return emit(args, {"links": rows, "session": layout.slug}, human)

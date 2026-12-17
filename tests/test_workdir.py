@@ -1731,6 +1731,27 @@ class BoardSnapshotTests(unittest.TestCase):
         body = workdir.gitignore_body(["alpha"])
         self.assertIn("alpha/board.md", body)
 
+    def test_a_board_past_the_mirror_bound_keeps_the_newest_posts_and_says_so(self):
+        """Rendering the whole archive every minute blocked the notifier tick."""
+        self.set_project()
+        for index in range(workdir.BOARD_SNAPSHOT_MAX_POSTS + 5):
+            self.post("post {}".format(index))
+        result = workdir.render_board_snapshot(self.layout, self.team)
+        self.assertEqual(result["records"], workdir.BOARD_SNAPSHOT_MAX_POSTS, result)
+        text = self.target.read_text(encoding="utf-8")
+        self.assertIn("post {}".format(workdir.BOARD_SNAPSHOT_MAX_POSTS + 4), text)
+        self.assertNotIn("post 0\n", text)
+        self.assertIn("Older posts omitted", text)
+
+    def test_a_board_within_the_mirror_bound_carries_no_omission_note(self):
+        self.set_project()
+        for index in range(3):
+            self.post("post {}".format(index))
+        workdir.render_board_snapshot(self.layout, self.team)
+        text = self.target.read_text(encoding="utf-8")
+        self.assertIn("post 0", text)
+        self.assertNotIn("omitted", text)
+
 
 class DaemonFolderMoveTests(unittest.TestCase):
     """The move has to reach the agents: each one is carrying the old path."""

@@ -67,7 +67,7 @@ class BriefAckRegressionTests(unittest.TestCase):
         self.clock.advance(100)
         self.d.tick()
         self.assertFalse(any("re-briefing" in line for line in self.d.logged), self.d.logged)
-        self.assertEqual(len([m for m, _ in self.api.calls if m == "agent.prompt"]), 1)
+        self.assertEqual(len([m for m, _ in self.api.calls if m == "agent.prompt"]), 2)  # the briefing and its ACK line
 
     def test_without_a_write_the_daemon_still_rebriefs_once(self):
         team = self._land_briefing()

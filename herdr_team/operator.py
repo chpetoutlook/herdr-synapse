@@ -129,6 +129,58 @@ def revoke(session: SessionPaths, team: str, member: str) -> bool:
     return True
 
 
+#: Roster-derived defaults, keyed by (team.json path, mtime, size, member).
+#: team.json changes rarely and this is consulted per board record in some
+#: paths, so the parse is cached and invalidated by the file's own stamp.
+_ROLE_DEFAULT_CACHE: Dict[Any, Any] = {}
+
+
+def role_default(session: SessionPaths, team: Optional[str], member: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The lead/manager default for one member, or None.
+
+    Operator instruction 2026-12-12: the roles that coordinate a team -- a
+    member carrying the roster ``manager`` flag, or a ``lead``/``manager``
+    role -- hold the operator's authority for that team by default. It is
+    team-scoped, never expires, and carries ``source: role_default`` so an
+    audit never mistakes it for a recorded delegation.
+
+    This is a POLICY answer, deliberately NOT folded into ``active``: the
+    manager lane (party independence, own-member scope, the narrow limits)
+    is a separate, narrower authority and is classified by its own tests.
+    The gates that mean "the operator's authority" consult this explicitly.
+    """
+    if not team or not member:
+        return None
+    try:
+        path = session.team(team).team_json
+        stat = path.stat()
+    except Exception:  # noqa: BLE001 - an unreadable roster grants nothing extra
+        return None
+    key = (str(path), stat.st_mtime_ns, stat.st_size, member)
+    if key in _ROLE_DEFAULT_CACHE:
+        return _ROLE_DEFAULT_CACHE[key]
+    found = None
+    doc = store.read_json(path, default=None)
+    for row in (doc or {}).get("members") or []:
+        if not isinstance(row, dict) or row.get("name") != member:
+            continue
+        if row.get("manager") or str(row.get("role") or "") in ("lead", "manager"):
+            found = {
+                "team": team,
+                "member": member,
+                "granted_at": row.get("joined_at"),
+                "granted_by": "role-default",
+                "expires_at": None,
+                "note": "team lead/manager authority by default",
+                "source": "role_default",
+            }
+        break
+    if len(_ROLE_DEFAULT_CACHE) > 512:
+        _ROLE_DEFAULT_CACHE.clear()
+    _ROLE_DEFAULT_CACHE[key] = found
+    return found
+
+
 def refuse_without_grant(team: Optional[str], author: Any, action: str) -> HerdrTeamError:
     """The refusal a member gets when it tries an operator-only command."""
     return HerdrTeamError(

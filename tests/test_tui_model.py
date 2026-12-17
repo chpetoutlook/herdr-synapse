@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from support import FAKE_AGENTS, FAKE_MEMBERS, PLUGIN_ROOT, FakeApi, TempState, assert_mode, fake_agent, requires_posix
+from support import FAKE_AGENTS, FAKE_MEMBERS, PLUGIN_ROOT, FakeApi, TempState, assert_mode, fake_agent, requires_curses, requires_posix
 
 from herdr_team import cmd_board, compose, console, paths, picker, store, tui_model
 from herdr_team.errors import HerdrTeamError
@@ -1463,6 +1463,7 @@ class PaneEntrypointSocketGateTests(unittest.TestCase):
         return args, api, io.StringIO()
 
     def test_console_skips_an_unlisted_socket_before_writing_console_json(self):
+        requires_curses("console.run_args refuses on require_vendor_curses before the socket gate")
         with TempState() as ts:
             args, api, err = self._gated(ts, "console", target_pane=None)
             with mock.patch("sys.stderr", err):
@@ -1473,6 +1474,7 @@ class PaneEntrypointSocketGateTests(unittest.TestCase):
             self.assertIsNone(paths.read_pointer(ts.config_dir))
 
     def test_compose_skips_an_unlisted_socket(self):
+        requires_curses("compose.run_args refuses on require_vendor_curses before the socket gate")
         with TempState() as ts:
             args, api, err = self._gated(ts, "compose")
             with mock.patch("sys.stderr", err):
@@ -1482,6 +1484,7 @@ class PaneEntrypointSocketGateTests(unittest.TestCase):
             self.assertFalse(ts.session.console_json.exists())
 
     def test_picker_skips_an_unlisted_socket(self):
+        requires_curses("picker.run_args refuses on require_vendor_curses before the socket gate")
         with TempState() as ts:
             args, api, err = self._gated(ts, "picker", dry_run=True)
             with mock.patch("sys.stderr", err):
@@ -1500,6 +1503,7 @@ class PaneEntrypointSocketGateTests(unittest.TestCase):
             self.assertEqual(api.calls, [])
 
     def test_listed_socket_reaches_the_tty_check(self):
+        requires_curses("compose.run_args refuses on require_vendor_curses before the tty check")
         # With the socket listed the gate is transparent: the next guard (no tty under the test runner) fires.
         with TempState() as ts:
             args, api, _err = self._gated(ts, "compose")

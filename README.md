@@ -1458,7 +1458,15 @@ herdr-synapse work add "Map competitor pricing tiers" --to research-analyst \
 herdr-synapse work add "Draft the pricing page" --to copywriter --deps W-1 --quick
 herdr-synapse work list          # what is unfinished, and why
 herdr-synapse work next          # exactly what you should run next
+herdr-synapse work note add W-1 "the pricing sheet has a stale row 4" --ref artifacts/pricing.md
+herdr-synapse work note list --owner me   # or --item W-1 / --epic W-3
 ```
+
+A note is an annotation attached to an item, not a state change: any seat with
+`work add` authority writes one on any item **without claiming it**, and
+`work show` lists them. In native mode a note is a bead comment, so it survives
+a cache rebuild and is readable by a native read. Notes are bounded (500 per
+item, 4000 chars each) and are not carried in queue rows.
 
 The owner runs `work claim W-1`, then `work done W-1 --outcome succeeded|failed|partial
 --summary "..." --deliverable ... --evidence ...`. Failure is an outcome, never
@@ -1897,7 +1905,7 @@ empty; the pane is not the one you are looking at; and rate limits allow it.
 The result is one line in the agent's input box:
 
 ```
-[herdr-team nudge] 1 new board post for red-dev-claude-dev (seq 131). Do not reply; run: herdr-synapse board --new [n17]
+[herdr-team nudge] 1 new board post for red-dev-claude-dev (seq 131). Do not reply. Run: 1) herdr-synapse board --new [n17] 2) herdr-synapse ack
 ```
 
 The agent runs that command, reads the posts under a header that marks them

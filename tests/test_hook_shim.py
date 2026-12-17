@@ -23,9 +23,10 @@ from unittest import mock
 
 from herdr_team import claude_settings as cs
 from herdr_team import cli, cmd_hooks, store
-from support import assert_mode, FakeHerdrServer, PLUGIN_ROOT, requires_posix, requires_posix_sh, TempState
+from support import assert_mode, FakeHerdrServer, PLUGIN_ROOT, requires_posix, requires_posix_sh, sh_exe, sh_path, TempState
 
 SHIM_SOURCE = PLUGIN_ROOT / "hooks" / "claude" / cs.HOOK_FILE_NAME
+
 
 # Runs the real ``hook-input`` command through the cmd_hooks registry only, so
 # the shell tests do not depend on every other command module importing.
@@ -89,7 +90,10 @@ class ShimCase(unittest.TestCase):
         driver = self.tmp / "driver.py"
         driver.write_text(DRIVER.format(root=os.fspath(PLUGIN_ROOT)), encoding="utf-8")
         wrapper = self.tmp / "herdr-synapse"
-        wrapper.write_text("#!/bin/sh\nexec {} {} \"$@\"\n".format(sys.executable, os.fspath(driver)), encoding="utf-8")
+        # sh_path on both: a Windows path with backslashes is an escape sequence
+        # to sh, and the resulting 127 is swallowed by the shim's "|| true".
+        wrapper.write_text("#!/bin/sh\nexec {} {} \"$@\"\n".format(
+            sh_path(sys.executable), sh_path(driver)), encoding="utf-8")
         os.chmod(wrapper, 0o700)
         return wrapper
 
@@ -106,10 +110,13 @@ class ShimCase(unittest.TestCase):
         return wrapper
 
     def env(self, **overrides: Optional[str]) -> Dict[str, str]:
+        # PATH must be joined with this platform's separator. A hardcoded ":"
+        # is one directory name on Windows (os.pathsep is ";"), so a child that
+        # resolves an application against this PATH finds nothing.
         base = self.ts.env_with(
             HERDR_PANE_ID="w2:p2",
             HERDR_TEAM_HOOK_LOG=os.fspath(self.log),
-            PATH="/usr/bin:/bin",
+            PATH=os.pathsep.join(["/usr/bin", "/bin"]),
             HERDR_TEAM_PYTHON=sys.executable,
         )
         for key, value in overrides.items():
@@ -120,8 +127,10 @@ class ShimCase(unittest.TestCase):
         return base
 
     def run_shim(self, shim: Path, action: str, stdin: Optional[str] = "{}", env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        # sh_exe(), not "sh": the rig's PATH is deliberately tiny, so the shell
+        # is called by its absolute path (see sh_exe).
         return subprocess.run(
-            ["sh", os.fspath(shim), action],
+            [sh_exe(), os.fspath(shim), action],
             input=None if stdin is None else stdin.encode("utf-8"),
             stdin=subprocess.DEVNULL if stdin is None else None,
             stdout=subprocess.PIPE,
@@ -230,7 +239,10 @@ class BrokenEnvironmentTests(ShimCase):
             self.assertEqual(proc.stderr, b"")
         log = self.log.read_text(encoding="utf-8")
         self.assertEqual(log.count("herdr-synapse CLI not found"), 3)
-        self.assertIn("/nonexistent/dir/herdr-synapse", log)
+        # The baked POSIX path is logged in the RUNNING platform's shape, which
+        # on Windows is backslashed and drive-relative. Compare against that
+        # platform's own rendering of the same path, not a hardcoded one.
+        self.assertIn(str(Path("/nonexistent/dir/herdr-synapse")), log)
 
     def test_path_fallback_finds_herdr_team(self):
         bindir = self.tmp / "bin"
@@ -238,7 +250,7 @@ class BrokenEnvironmentTests(ShimCase):
         wrapper = self.sentinel_cli()
         shutil.move(os.fspath(wrapper), os.fspath(bindir / "herdr-synapse"))
         shim = self.write_shim("/nonexistent/herdr-synapse")
-        proc = self.run_shim(shim, "stop", env=self.env(PATH="{}:/usr/bin:/bin".format(bindir)))
+        proc = self.run_shim(shim, "stop", env=self.env(PATH=os.pathsep.join([os.fspath(bindir), "/usr/bin", "/bin"])))
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertTrue(self.sentinel.exists())
 

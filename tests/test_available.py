@@ -96,7 +96,15 @@ class Rig:
         (codex / "models_cache.json").write_text(json.dumps(CODEX_CACHE))
         (codex / "fast.config.toml").write_text('model = "gpt-5.5"\n')
         (codex / "config.toml").write_text("")
-        self.env = dict(ts.env_with(PATH="{}:/usr/bin:/bin".format(self.bin)))
+        # PATH must be joined with THIS platform's separator. A hardcoded ":"
+        # is one directory name on Windows (os.pathsep is ";"), so
+        # shutil.which("claude", path=...) found nothing and the whole catalog
+        # came back empty -- every assertion that reads it moved (opencode-1-09t).
+        # The fakes are never executed: Rig patches harnesses.RUN, and run_cli
+        # runs cli.main in-process. Only findability matters, so "/usr/bin" and
+        # "/bin" stay as harmless no-directory entries on a unix run and as
+        # unreadable drive-relative entries on Windows.
+        self.env = dict(ts.env_with(PATH=os.pathsep.join([os.fspath(self.bin), "/usr/bin", "/bin"])))
         harnesses.clear_cache()
 
     def run(self, argv: Any, cwd: Any, env: Any):

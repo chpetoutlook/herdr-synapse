@@ -185,14 +185,15 @@ class CrossTeam(CliRig):
         self.assertEqual(S.load(self.ts.session.team("beta")).items[payload["id"]]["prompt"], "review the patch")
         self.assertEqual(len(S.load(self.ts.team).items), 0)
 
-    def test_a_plain_member_does_not_speak_for_the_team_across_a_link(self):
+    def test_a_plain_member_may_speak_for_the_team_across_a_link(self):
+        # Operator decision 2026-12-11: any member may message across an active
+        # link; the prompt lands in beta's queue aimed at its manager.
         self._make_team("beta", manager=True)
         self._make_manager(self.ts.team, REVIEWER)
         _links.link(self.ts.session, "alpha", "beta", by="operator")
-        # alpha-worker is a member but not alpha's manager.
-        code, _p, err = self.worker("queue", "submit", "x", "--member", "team:beta")
-        self.assertEqual((code, err["code"]), (1, "queue_not_authorized"))
-        self.assertEqual(len(S.load(self.ts.session.team("beta")).items), 0)
+        payload = self.ok(self.worker("queue", "submit", "x", "--member", "team:beta"))
+        self.assertEqual(payload["member"], "beta-worker")
+        self.assertEqual(len(S.load(self.ts.session.team("beta")).items), 1)
 
     def _make_team(self, name, manager=False):
         """A second team on disk, in this session (the request side is not linked yet)."""
