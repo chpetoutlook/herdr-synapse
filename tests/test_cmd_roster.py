@@ -637,12 +637,48 @@ class MemberCommands(unittest.TestCase):
             self.assertEqual(payload["member"]["generation"], 2)
             self.assertEqual(payload["member"]["status"], "active")
 
+    def test_bind_refuses_a_terminal_another_member_holds(self):
+        with TempState() as ts:
+            api = live_api()
+            env = env_no_daemon(ts)
+            doc = store.read_json(ts.team.team_json)
+            doc["members"][0]["status"] = "missing"
+            store.write_json(ts.team.team_json, doc)
+            code, payload, err = json_out(run_cli(["--json", "bind", "alpha", "alpha-reviewer", "w2:p2"], env, api))
+            self.assertEqual(code, 1)
+            self.assertEqual(err["code"], "terminal_taken")
+            self.assertEqual(err["holder"], "alpha-worker")
+
+    def test_a_join_refuses_a_terminal_the_team_already_holds(self):
+        with TempState() as ts:
+            api = live_api()
+            env = env_no_daemon(ts)
+            code, payload, err = json_out(run_cli(["--json", "add", "alpha", "w2:p1", "--role", "tester", "--as", "tess", "--brief", "Test it."], env, api))
+            self.assertEqual(code, 1)
+            self.assertEqual(err["code"], "terminal_taken")
+            self.assertEqual(err["holder"], "alpha-reviewer")
+
     def test_remove_unknown_member(self):
         with TempState() as ts:
             code, _, err = json_out(run_cli(["--json", "remove", "alpha", "nobody"], env_no_daemon(ts), live_api()))
             self.assertEqual(code, 1)
             self.assertEqual(err["code"], "member_not_found")
             self.assertIn("alpha-reviewer", err["roster"])
+
+    def test_remove_purge_drops_left_tombstones(self):
+        with TempState() as ts:
+            api = live_api()
+            env = env_no_daemon(ts)
+            code, payload, err = json_out(run_cli(["--json", "remove", "alpha", "alpha-reviewer"], env, api))
+            self.assertEqual(code, 0, err)
+            code, payload, err = json_out(run_cli(["--json", "remove", "alpha", "--purge", "--all"], env, api))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(payload, {"team": "alpha", "purged": ["alpha-reviewer"], "count": 1})
+            doc = store.read_json(ts.team.team_json)
+            self.assertEqual([m["name"] for m in doc["members"]], ["alpha-worker", "human"])
+            code, _, err = json_out(run_cli(["--json", "remove", "alpha", "--purge", "--all"], env, api))
+            self.assertEqual(code, 1)
+            self.assertEqual(err["code"], "member_not_found")
 
     def test_member_cannot_remove_or_rename_a_teammate(self):
         with TempState() as ts:
@@ -794,6 +830,25 @@ class MeWhoAudit(unittest.TestCase):
             code, payload, _ = json_out(run_cli(["--json", "--team", "alpha", "who", "--role", "worker"], ts.env, api))
             self.assertEqual([m["name"] for m in payload["members"]], ["alpha-worker"])
 
+    def test_who_reports_the_age_of_the_oldest_unread(self):
+        with TempState() as ts:
+            write_live_daemon(ts)
+            store.write_json(ts.session.who_json, self._who_json(ts))
+            api = live_api()
+            for _ in range(2):
+                store.BoardStore(ts.team).append({
+                    "from": "alpha-reviewer", "from_kind": "codex", "from_pane": "w2:p1",
+                    "from_terminal": "term_r1", "from_gen": 1,
+                    "origin": {"via": "cli", "verified": True},
+                    "to": ["alpha-worker"], "kind": "note", "text": "hi"})
+            code, payload, err = json_out(run_cli(["--json", "--team", "alpha", "who"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            member = [m for m in payload["members"] if m["name"] == "alpha-worker"][0]
+            self.assertEqual(member["unread"], 2)
+            self.assertIsInstance(member.get("unread_oldest_age_s"), int)
+            code, out, _ = run_cli(["--team", "alpha", "who"], ts.env, api)
+            self.assertIn("unread:2 oldest", out)
+
     def test_who_falls_back_to_agent_list_when_daemon_dead(self):
         with TempState() as ts:
             store.write_json(ts.session.who_json, self._who_json(ts))
@@ -898,7 +953,9 @@ class CharterAndBrief(unittest.TestCase):
 
     def test_too_long_and_file(self):
         with TempState() as ts:
-            code, _, err = json_out(run_cli(["--json", "--team", "alpha", "charter", "set", "x" * 2001], ts.env))
+            from herdr_team import charter as _ch
+
+            code, _, err = json_out(run_cli(["--json", "--team", "alpha", "charter", "set", "x" * (_ch.MAX_CHARTER_CHARS + 1)], ts.env))
             self.assertEqual(code, 1)
             self.assertEqual(err["code"], "charter_too_long")
             self.assertEqual(err["hint"], "--charter-file")
@@ -908,7 +965,7 @@ class CharterAndBrief(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertIn("charter.md", payload["charter"]["refs"])
             self.assertTrue(ts.team.charter_md.is_file())
-            self.assertLessEqual(len(payload["charter"]["text"]), 2000)
+            self.assertLessEqual(len(payload["charter"]["text"]), _ch.MAX_CHARTER_CHARS)
 
     def test_charter_edit_without_tty(self):
         with TempState() as ts:

@@ -88,6 +88,40 @@ class BriefAndAssignment(Rig):
         code, _p, err = self.worker("work", "claim", "W-1")
         self.assertEqual((code, err["code"]), (1, "work_taken"))
 
+    def test_any_member_may_assign_but_deciding_verbs_stay_narrow(self):
+        """Operator policy 2026-12-10: every verified member dispatches work.
+
+        Creating was already open to a member (_add only gates non-members);
+        assigning was not. The item assigned must be someone ELSE's request,
+        otherwise the old requester rule would pass this test unchanged - the
+        first version did exactly that and the negative control caught it.
+        """
+        item = self.ok(self.worker("work", "add", "Sweep the recordings folder", "--quick"))["work"]
+        self.assertEqual((item["id"], item["requester"]), ("W-1", WORKER))
+        self.ok(self.human("work", "add", "Landing copy", "--to", WORKER, "--quick"))
+        item = self.ok(self.worker("work", "assign", "W-2", REVIEWER))["work"]
+        self.assertEqual((item["owner"], item["requester"]), (REVIEWER, "human"))
+        item = self.ok(self.worker("work", "update", "W-2", "--title", "Landing copy v2"))["work"]
+        self.assertEqual(item["title"], "Landing copy v2")
+        code, _p, err = self.worker("work", "cancel", "W-2")
+        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+
+    def test_the_requester_may_rule_but_a_bystander_may_not(self):
+        """Operator decision 2026-12-10: the requester may rule on its own item.
+
+        The trade is explicit: a requester ruling its own item done skips the
+        review the item names. A member who is neither requester nor manager
+        stays refused.
+        """
+        self.ok(self.worker("work", "add", "Decide the schema", "--quick"))
+        item = self.ok(self.worker("work", "rule", "W-1", "--outcome", "accepted",
+                                   "--status", "done", "--summary", "checked by hand"))["work"]
+        self.assertEqual(item["status"], "done")
+        self.ok(self.human("work", "add", "Second item", "--quick"))
+        code, _p, err = self.worker("work", "rule", "W-2", "--outcome", "accepted",
+                                   "--status", "done", "--summary", "not mine")
+        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
+
     def test_brief_file_sections_are_read(self):
         path = self.ts.tmp / "brief.md"
         path.write_text("# Brief\n## Target\nQ4 launch audience\n## Acceptance evidence\nlegal approved\n## Unrelated\nignored\n", encoding="utf-8")
@@ -597,6 +631,34 @@ class ReviewFindings(Rig):
         self.ok(self.worker("orient"))
         from herdr_team import mission as M
         M.gather(self.ts.layout)
+
+
+class OneLiveAttemptTests(unittest.TestCase):
+    """At most one attempt is live, even after an out-of-order replay.
+
+    Live shape (W-149, 2026-12-13): a claim event replayed after a newer one
+    left attempt 1 open beside attempt 2. Settling 2 would then have revived 1
+    as the live attempt, because ``attempt`` reads the open ones.
+    """
+
+    def _items(self):
+        return {"W-1": W.Item(
+            id="W-1", title="t", requester="r", created_at="t0",
+            attempts=[W.Attempt(n=1, owner="a", gen=1, claimed_at="t1"),
+                      W.Attempt(n=2, owner="b", gen=1, claimed_at="t2")],
+            status=W.STATUS_IN_PROGRESS)}
+
+    def test_the_newest_open_attempt_is_the_live_one(self):
+        self.assertEqual(self._items()["W-1"].attempt.n, 2)
+
+    def test_a_settle_closes_a_lagging_older_attempt(self):
+        items = self._items()
+        W._apply(items, {"op": W.OP_SETTLE, "id": "W-1", "by": "b", "at": "t3",
+                         "outcome": "succeeded", "summary": "done"})
+        # The settled attempt stays the current one (as it always has); the
+        # lagging older attempt is the one that must never resurface.
+        self.assertEqual(items["W-1"].attempt.n, 2)
+        self.assertTrue(items["W-1"].attempts[0].closed, "the superseded attempt must be closed")
 
 
 class Model(unittest.TestCase):

@@ -1294,7 +1294,13 @@ def _create_members(args: argparse.Namespace, layout: Layout, api: Any, env: Dic
     team_name = team.team
     charter_doc: Optional[Dict[str, Any]] = None
     if charter_body is not None or args.charter_file is not None:
-        charter = _charter.set_charter(layout, team_name, author, charter_body, args.charter_file, list(args.ref))
+        # The operator's standing rules ride every new charter (2026-12-17),
+        # appended once in the SAME write: a second charter write would add a
+        # board post and shift every later seq the create relies on.
+        _body = charter_body
+        if args.charter_file is None:
+            _body = _charter.with_relay_rule(_charter.with_standing_rules(charter_body))
+        charter = _charter.set_charter(layout, team_name, author, _body, args.charter_file, list(args.ref))
         charter_doc = charter.to_json()
         team = _roster.load_team(team_paths)
     members_out: List[Dict[str, Any]] = []

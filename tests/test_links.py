@@ -10,7 +10,7 @@ from test_cmd_roster import env_no_daemon, json_out, live_api, run_cli
 from test_daemon import make_daemon
 from test_workspace_team import add_team
 
-from herdr_team import cmd_hooks, links, picker, render, store, tui_model
+from herdr_team import cmd_board, cmd_hooks, links, picker, render, store, tui_model
 from herdr_team import daemon as D
 from herdr_team.errors import HerdrTeamError
 
@@ -144,6 +144,23 @@ class CrossPostTests(Rig):
     def as_manager(self):
         return env_no_daemon(self.ts, HERDR_PANE_ID="w2:p1")
 
+    def test_a_flood_through_a_link_is_capped_on_the_receiving_side(self):
+        """T-19: the receiving team's per-link cap refuses the flood."""
+        from unittest import mock
+
+        with mock.patch.object(cmd_board, "LINK_RATE_MAX", 2):
+            for i in range(2):
+                code, _payload, err = self.cli(
+                    ["post", "--to", "team:beta", "--kind", "request", "m{}".format(i)],
+                    env=self.as_manager())
+                self.assertEqual(code, 0, err)
+            code, _payload, err = self.cli(
+                ["post", "--to", "team:beta", "--kind", "request", "one too many"],
+                env=self.as_manager())
+        self.assertEqual(code, 1)
+        self.assertEqual(err["code"], "link_rate_limited")
+        self.assertEqual(err["limit"], 2)
+
     def test_the_manager_writes_the_delivered_copy_there_and_the_mirror_here(self):
         code, payload, err = self.cli(["post", "--to", "team:beta", "--kind", "request", "can you review CVE-093?"], env=self.as_manager())
         self.assertEqual(code, 0, err)
@@ -157,11 +174,13 @@ class CrossPostTests(Rig):
         self.assertEqual((mirror["from"], mirror["to"], mirror["link"]["id"], mirror["link"]["mirror"]), (A_MANAGER, ["team:beta"], link["id"], True))
         self.assertEqual(payload["seq"], link["mirror_seq"])
 
-    def test_a_plain_member_is_pointed_at_its_manager_and_the_operator_may_speak(self):
-        code, _payload, err = self.cli(["post", "--to", "team:beta", "hello"], env=env_no_daemon(self.ts, HERDR_PANE_ID="w2:p2"))
-        self.assertEqual((code, err["code"]), (1, "author_mismatch"))
-        self.assertIn(A_MANAGER, err["message"])
-        self.assertEqual(len(self.board("beta")), 1, "nothing was delivered")  # the link_established only
+    def test_a_plain_member_and_the_operator_may_speak_across_a_link(self):
+        # Every verified member may message across an active link by default
+        # (operator decision 2026-12-11); the copy still lands with beta's manager.
+        code, payload, err = self.cli(["post", "--to", "team:beta", "hello"], env=env_no_daemon(self.ts, HERDR_PANE_ID="w2:p2"))
+        self.assertEqual(code, 0, err)
+        delivered = next(r for r in self.board("beta") if r["seq"] == payload["link"]["delivered_seq"])
+        self.assertEqual((delivered["from"], delivered["to"]), ("alpha-worker", [B_MANAGER]))
         code, payload, err = self.cli(["--team", "alpha", "post", "--to", "team:beta", "from the operator"])
         self.assertEqual(code, 0, err)
         self.assertEqual(next(r for r in self.board("beta") if r["seq"] == payload["link"]["delivered_seq"])["from"], "human")
@@ -206,6 +225,27 @@ class CrossPostTests(Rig):
         landed = next(r for r in self.board("alpha") if r["seq"] == reply["link"]["delivered_seq"])
         self.assertEqual(landed["reply_to"], first["link"]["mirror_seq"], "re#N points at alpha's own copy of the question")
         self.assertEqual((landed["from"], landed["from_team"], landed["to"]), (B_MANAGER, "beta", [A_MANAGER]))
+
+    def test_a_reply_to_a_plain_local_ask_lands_on_the_askers_board(self):
+        """A cross-team answer to a plain local ask must carry its seq.
+
+        The ask lives on beta's board, so beta's ask tracker can only close it
+        when the delivered copy's reply_to names that seq. The mirror on
+        alpha's board must not carry a foreign seq.
+        """
+        beta_env = env_no_daemon(self.ts, HERDR_PANE_ID="w7:p1")
+        code, ask, err = self.cli(["--team", "beta", "post", "--kind", "question",
+                                   "--to", "all", "who can take this?"], env=beta_env)
+        self.assertEqual(code, 0, err)
+        code, reply, err = self.cli(["post", "--to", "team:beta",
+                                     "--reply-to", str(ask["seq"]), "I can take it"], env=self.as_manager())
+        self.assertEqual(code, 0, err)
+        delivered = next(r for r in self.board("beta") if r["seq"] == reply["link"]["delivered_seq"])
+        self.assertEqual(delivered["reply_to"], ask["seq"],
+                         "the delivered copy must point at the ask on the asker's board")
+        mirror = next(r for r in self.board("alpha") if r["seq"] == reply["link"]["mirror_seq"])
+        self.assertIsNone(mirror.get("reply_to"),
+                          "the asker's seq means nothing on the sender's board")
 
     def test_the_two_locks_are_taken_in_team_name_order(self):
         order = []
@@ -489,8 +529,34 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(m.stage, "link_pick")
         tui_model.picker_apply_key(m, "ENTER")
         self.assertIn("gamma has no manager", m.error or "")
-        tui_model.picker_apply_key(m, "ESC")
-        self.assertEqual(m.stage, "select")
+
+
+class CrossTeamAggregateTests(Rig):
+    """T-14: ``who --cross-team`` is a read-only aggregate, equal to each team's own read."""
+
+    def test_the_aggregate_equals_each_teams_own_read_and_writes_nothing(self):
+        self.link()
+        self.cli(["--team", "beta", "post", "--to", "human", "hello operator"])
+        beta_paths = self.ts.session.team("beta")
+        seq_before = (beta_paths.board_seq).read_text(encoding="utf-8")
+        cursor_before = (beta_paths.human_cursor("human")).read_text(encoding="utf-8") \
+            if beta_paths.human_cursor("human").exists() else None
+        code, payload, err = self.cli(["--team", "alpha", "who", "--cross-team"])
+        self.assertEqual(code, 0, err)
+        row = next(r for r in payload["cross_team"] if r["team"] == "beta")
+        self.assertEqual(row["state"], "active")
+        self.assertEqual(row["manager"], B_MANAGER)
+        # the same unread the beta board itself would report for the operator
+        own = json_out(run_cli(["--json", "--team", "beta", "who"],
+                               env_no_daemon(self.ts), self.api))[1]
+        self.assertEqual(row["unread_for_you"], own["unread_for_you"])
+        # nothing was written: the board and the operator's cursor are unchanged
+        self.assertEqual(beta_paths.board_seq.read_text(encoding="utf-8"), seq_before)
+        if cursor_before is not None:
+            self.assertEqual(beta_paths.human_cursor("human").read_text(encoding="utf-8"), cursor_before)
+        else:
+            self.assertFalse(beta_paths.human_cursor("human").exists(),
+                             "the aggregate must never write the other team's cursor")
 
 
 # --------------------------------------------------------------------------
@@ -519,6 +585,62 @@ class BriefingTests(Rig):
         block = render.render_context_post(rec)
         self.assertIn("from: beta/{}".format(B_MANAGER), block)
         self.assertIn("a peer team's manager is asking, not the operator", block)
+
+
+class MeshObserverTests(Rig):
+    def test_a_link_counts_each_message_once_and_names_half_landed(self):
+        self.link()
+        alpha = self.ts.session.team("alpha")
+        beta = self.ts.session.team("beta")
+        store.BoardStore(alpha).append({"from": "alpha-reviewer", "to": ["team:beta"], "kind": "note", "text": "one",
+                                        "link": {"id": "m1", "other_team": "beta", "mirror": True}})
+        store.BoardStore(beta).append({"from": "beta-worker", "to": ["alpha-reviewer"], "kind": "note", "text": "one",
+                                       "link": {"id": "m1", "other_team": "alpha"}})
+        store.BoardStore(alpha).append({"from": "alpha-reviewer", "to": ["team:beta"], "kind": "note", "text": "two",
+                                       "link": {"id": "m2", "other_team": "beta", "mirror": True}})
+        code, payload, err = self.cli(["links"])
+        self.assertEqual(code, 0, err)
+        row = [r for r in payload["links"] if set(r["teams"]) == {"alpha", "beta"}][0]
+        self.assertEqual(row["flow"]["messages"], 2)
+        self.assertEqual(row["flow"]["delivered"], 1)
+        self.assertEqual(row["flow"]["half_landed"], ["m2"])
+        self.assertTrue(row["stalled"])
+        code, out, err = run_cli(["--json", "--team", "alpha", "links"], env_no_daemon(self.ts), self.api)
+        self.assertEqual(code, 0, err)
+
+
+class AddressingTests(Rig):
+    """W-141 ruling (a): manager routing is kept, and the team token goes alone."""
+
+    def test_the_team_token_goes_alone(self):
+        self.link()
+        code, payload, err = self.cli(["--team", "alpha", "post", "--to", "team:beta", "--to", "alpha-worker", "hi"])
+        self.assertEqual(code, 2)
+        self.assertIn("goes alone", str(err))
+
+    def test_the_delivered_copy_is_addressed_to_the_target_managers(self):
+        self.link()
+        code, payload, err = self.cli(["--team", "alpha", "post", "--to", "team:beta", "hello"])
+        self.assertEqual(code, 0, err)
+        delivered = [r for r in self.board("beta")
+                     if isinstance(r.get("link"), dict) and not r["link"].get("mirror")
+                     and r["link"].get("id") == payload["link"]["id"]]
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]["to"], ["beta-worker"])
+
+
+class SessionLocalTests(Rig):
+    def test_links_are_session_local(self):
+        from herdr_team import paths
+
+        self.link()
+        self.assertIsNotNone(links.find(self.ts.session, "alpha", "beta"))
+        other_root = self.ts.state_root / "sessions" / "other"
+        other_root.mkdir(parents=True, exist_ok=True)
+        other = paths.SessionPaths(root=other_root, slug="other")
+        self.assertEqual(links.load(other), [])
+        self.assertIsNone(links.find(other, "alpha", "beta"))
+        self.assertTrue(str(self.ts.session.links_json).startswith(str(self.ts.session.root)))
 
 
 if __name__ == "__main__":

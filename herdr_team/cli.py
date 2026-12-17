@@ -51,6 +51,7 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "herdr_team.cmd_restore",
     "herdr_team.cmd_swap",
     "herdr_team.cmd_board",
+    "herdr_team.cmd_broadcast",
     "herdr_team.cmd_misc",
     "herdr_team.cmd_update",
     "herdr_team.cmd_hooks",
@@ -65,6 +66,7 @@ COMMAND_MODULES: Tuple[str, ...] = (
     "herdr_team.cmd_links",
     "herdr_team.cmd_work",
     "herdr_team.cmd_queue",
+    "herdr_team.cmd_mcd",
     "herdr_team.cmd_facts",
     "herdr_team.cmd_recall",
     "herdr_team.cmd_available",
@@ -182,14 +184,41 @@ def layout_for(args: argparse.Namespace) -> _paths.Layout:
 
 
 def api_for(args: argparse.Namespace, layout: Optional[_paths.Layout] = None) -> Any:
-    """A ``HerdrApi`` bound to the resolved socket (tests may pre-set ``args.api``)."""
+    """A ``HerdrApi`` bound to the resolved socket (tests may pre-set ``args.api``).
+
+    CLI requests carry the ``herdr-synapse-cli`` prefix instead of the daemon's
+    ``herdr-synapse`` one, so a ``herdr-server.log`` request can be attributed to the
+    client that issued it (pane-rename follow-up 3). The first CLI process to resolve a
+    session also records itself under ``<session>/state/cli-clients.jsonl`` - once per
+    process, not once per ``api_for`` call, since a single command can build several.
+    """
     preset = getattr(args, "api", None)
     if preset is not None:
         return preset
     from herdr_team.api import HerdrApi
+    from herdr_team import attribution
 
     resolved = layout if layout is not None else layout_for(args)
-    return HerdrApi(resolved.socket, env=args.env)
+    _record_cli_client_once(resolved, attribution)
+    return HerdrApi(resolved.socket, env=args.env, id_prefix=attribution.CLI_PREFIX)
+
+
+_CLI_CLIENT_RECORDED: set = set()
+
+
+def _record_cli_client_once(resolved: _paths.Layout, attribution: Any) -> None:
+    """Record this CLI process against its session at most once; never fail the command."""
+    session = getattr(resolved, "session", None)
+    if session is None:
+        return
+    key = os.fspath(session.root)
+    if key in _CLI_CLIENT_RECORDED:
+        return
+    _CLI_CLIENT_RECORDED.add(key)
+    try:
+        attribution.record_cli_client(session)
+    except Exception:  # noqa: BLE001 - registration is forensic, never fatal
+        pass
 
 
 def _utf8_stream(out: IO[str]) -> IO[str]:

@@ -108,13 +108,13 @@ class CharterSetTests(unittest.TestCase):
     def test_over_length_text_is_refused_with_the_file_hint(self) -> None:
         with TempState() as ts:
             with self.assertRaises(HerdrTeamError) as ctx:
-                charter.set_charter(ts.layout, "alpha", HUMAN, "x" * 2001, None, [])
+                charter.set_charter(ts.layout, "alpha", HUMAN, "x" * (charter.MAX_CHARTER_CHARS + 1), None, [])
             err = ctx.exception
             self.assertEqual(err.code, "charter_too_long")
             self.assertEqual(err.exit_code, EXIT_REFUSED)
             self.assertIn("--charter-file", err.message)
             self.assertEqual(err.details["hint"], "--charter-file")
-            self.assertEqual(charter.set_charter(ts.layout, "alpha", HUMAN, "y" * 2000, None, []).seq, 2)
+            self.assertEqual(charter.set_charter(ts.layout, "alpha", HUMAN, "y" * charter.MAX_CHARTER_CHARS, None, []).seq, 2)
 
     def test_file_is_copied_to_charter_md_and_referenced(self) -> None:
         with TempState() as ts:
@@ -316,5 +316,59 @@ class RecordBuilderTests(unittest.TestCase):
             self.assertEqual(api.calls, [])
 
 
+class PolicyPrecedenceTests(unittest.TestCase):
+    """T-16: the universal block governs; a conflicting local line is REGISTERED, not applied."""
+
+    BLOCK = "DO keep the central server healthy.\nDO read the board on each wake."
+
+    def _adopted(self, ts):
+        uni = ts.team.root / "universal"
+        uni.mkdir(parents=True, exist_ok=True)
+        (uni / "CHARTER_UNIVERSAL.md").write_text(self.BLOCK, encoding="utf-8")
+        return uni
+
+    def test_a_conflicting_local_line_is_recorded_not_applied(self) -> None:
+        import json
+
+        with TempState() as ts:
+            uni = self._adopted(ts)
+            local = "Mission: x.\nDON'T use the central server for writes.\nDO answer your asks."
+            operative, conflicts = charter.reconcile_policy_text(ts.team, local + "\n" + self.BLOCK, "tester")
+            self.assertEqual(len(conflicts), 1)
+            self.assertEqual(conflicts[0]["reason"], "polarity")
+            self.assertNotIn("DON'T use the central server", operative)
+            self.assertIn("DO answer your asks", operative)
+            self.assertTrue(operative.startswith("DO keep the central server"),
+                            "the universal block governs the operative text")
+            rows = [json.loads(line) for line in
+                    (uni / "conflicts.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual((rows[0]["precedence"], rows[0]["by"]), ("universal", "tester"))
+
+    def test_without_an_adopted_policy_nothing_changes(self) -> None:
+        with TempState() as ts:
+            text = "Mission: x.\nDON'T use the central server."
+            self.assertEqual(charter.reconcile_policy_text(ts.team, text, "tester"), (text, []))
+
+    def test_a_vague_overlap_is_not_a_conflict(self) -> None:
+        with TempState() as ts:
+            self._adopted(ts)
+            text = "DON'T put a server in a pocket."   # shares only "server"
+            operative, conflicts = charter.reconcile_policy_text(ts.team, text + "\n" + self.BLOCK, "tester")
+            self.assertEqual(conflicts, [])
+            self.assertIn("pocket", operative)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class StandingOperatorRulesTests(unittest.TestCase):
+    def test_the_block_is_appended_once_and_complete(self) -> None:
+        text = charter.with_standing_rules("Mission: keep the record truthful")
+        self.assertTrue(text.startswith("Mission: keep the record truthful"))
+        self.assertIn("Standing rules (operator directive, 2026-12-17)", text)
+        self.assertIn("NOTHING IS EXEMPT", text)  # whole block, not truncated
+        self.assertEqual(charter.with_standing_rules(text), text)  # idempotent
+
+    def test_an_empty_charter_is_just_the_rules(self) -> None:
+        self.assertEqual(charter.with_standing_rules(None), charter.STANDING_OPERATOR_RULES)

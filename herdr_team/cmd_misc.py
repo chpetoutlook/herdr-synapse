@@ -626,6 +626,12 @@ def _run_doctor(args: argparse.Namespace) -> int:
         except HerdrTeamError as err:
             errors.append("team {}: {}".format(name, err.message))
             continue
+        from herdr_team import cross_team as _cross
+        ct_warn, ct_err = _cross.denylist_health(layout.team(name))
+        if ct_warn:
+            warnings.append(ct_warn)
+        if ct_err:
+            errors.append(ct_err)
         members = agent_members(doc)
         missing = len([m for m in members if m.get("status") not in ("active", "starting")])
         terminals: Dict[str, List[str]] = {}
@@ -654,6 +660,31 @@ def _run_doctor(args: argparse.Namespace) -> int:
                       "missing_missions": missing_missions, "board": integrity})
         if missing_missions:
             warnings.append("team {} has no Mission for: {}".format(name, ", ".join(missing_missions)))
+        # De-stall: an open decision request and a drifted policy paragraph are
+        # both invisible otherwise (the sweep nudges the manager, doctor shows it).
+        try:
+            from herdr_team import operator_unblock as _ou
+
+            records = store.BoardStore(layout.team(name)).read(last=400)
+            opened: Dict[str, int] = {}
+            closed: set = set()
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                body = rec.get("de_stall")
+                if isinstance(body, dict) and isinstance(rec.get("seq"), int):
+                    opened[str(body.get("state_digest"))] = rec["seq"]
+                if isinstance(rec.get("de_stall_closed"), str):
+                    closed.add(rec["de_stall_closed"])
+            open_de = [d for d in opened if d not in closed]
+            if open_de:
+                warnings.append("team {}: {} de-stall decision(s) open (a member waits on the operator; the manager was nudged): {}".format(
+                    name, len(open_de), ", ".join("#{}".format(opened[d]) for d in sorted(open_de)[:5])))
+            flat = " ".join(str(((doc.get("charter") or {}).get("text")) or "").split())
+            if "recommended solution paths" in flat and "one other manager or lead" not in flat:
+                warnings.append("team {}: its charter speaks of recommended solution paths without the de-stall verifier rule (1 verifier, 2 in total for an override); reconcile it with: herdr-synapse --team {} charter set \"...\"".format(name, name))
+        except HerdrTeamError as err:
+            warnings.append("team {}: de-stall check failed: {}".format(name, err.code))
         if doc.get("socket") and os.path.realpath(str(doc["socket"])) != os.fspath(layout.socket):
             warnings.append("team {} belongs to socket {}".format(name, doc["socket"]))
         if integrity["corrupt"] or integrity["duplicate_seqs"]:
@@ -664,6 +695,17 @@ def _run_doctor(args: argparse.Namespace) -> int:
                 "Re-post it with `herdr-synapse post`, never by writing board.jsonl directly.".format(
                     name, integrity["corrupt"], len(integrity["duplicate_seqs"]),
                     ", ".join(str(s) for s in integrity["duplicate_seqs"][:8]) or "none"))
+    from herdr_team import links as _links_module
+
+    for link in _links_module.load(layout.session):
+        link_state = _links_module.state(layout.session, link)
+        if link_state == "active":
+            continue
+        a, b = link.teams
+        if link_state == "broken":
+            warnings.append("link {} <-> {} is broken (explicit opt-out); cross-team posts between them are refused: herdr-synapse link {} {}".format(a, b, a, b))
+        else:
+            warnings.append("link {} <-> {} is {}; cross-team posts are refused until a manager is set: herdr-synapse --team <team> manager <name>".format(a, b, link_state))
     console = read_console_json(layout.session)
     console_open = bool(console.get("open")) and pid_alive(int(console.get("pid") or 0))
     payload = {

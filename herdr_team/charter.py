@@ -22,21 +22,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from herdr_team import sanitize as _sanitize
 from herdr_team import store
 from herdr_team.errors import EXIT_REFUSED, HerdrTeamError
-from herdr_team.identity import Author, audit, authority_refusal
+from herdr_team.identity import Author, audit, authority_refusal, CROSS_TEAM_CHARTER_TEAMS
 from herdr_team.paths import Layout, TeamPaths, canonicalize, check_not_symlink, ensure_team_dirs
 from herdr_team import instructions_doc as _doc
 from herdr_team import roster as _roster
 from herdr_team import workdir as _workdir
 
-MAX_CHARTER_CHARS = 2000
+#: The operative charter text cap. Raised from 2000 (2026-12-17) because the
+#: operator's standing rules must ride every charter and the busiest ones were
+#: already at the old limit -- an append past it was silently truncated away.
+MAX_CHARTER_CHARS = 4000
 HEADLINE_CHARS = 120
 MAX_BRIEF_CHARS = 300
 MAX_BRIEF_TOTAL_CHARS = 2000
@@ -116,6 +120,26 @@ def require_human(layout: Layout, team: str, author: Author, action: str) -> Non
         return
     if getattr(author, "superuser", False):
         audit(layout, team, "superuser_action", author, {"action": action, "resolved": author.name, "via": author.via})
+        return
+    origin = getattr(author, "origin", {}) or {}
+    if origin.get("cross_team_charter") and getattr(author, "team", None) in CROSS_TEAM_CHARTER_TEAMS:
+        # Operator directive 2026-12-14: a member of an authorized team may rewrite
+        # any team's charter. Recorded as a cross-team act naming the seat's own team;
+        # it grants nothing outside this one charter write.
+        audit(layout, team, "cross_team_charter", author,
+              {"action": action, "resolved": author.name, "via": author.via, "own_team": author.team})
+        return
+    # W-309: the standing policy record, after every human check above. A charter
+    # action is a safety action, so this can only add the audit, never lift it.
+    from herdr_team import policy_authorization as _policy
+    from herdr_team.paths import Layout as _Layout  # noqa: F401 - documented dependency
+
+    team_paths = layout.team(team) if team else None
+    record = _policy.active(team_paths, "charter " + action) if team_paths is not None else None
+    if record is not None:
+        audit(layout, team, "policy_authorized", author,
+              {"action": "charter " + action, "authorization": record.get("id"),
+               "seats": [s.get("name") for s in record.get("seats") or []]})
         return
     audit(layout, team, "author_mismatch", author, {"action": action, "resolved": author.name, "via": author.via})
     raise HerdrTeamError(
@@ -299,6 +323,9 @@ def set_charter(layout: Layout, team: str, author: Author, text: Optional[str], 
     if not body:
         raise HerdrTeamError("charter_empty", "charter text is empty after sanitization", EXIT_REFUSED)
     normalized_refs = validate_refs(layout, team, extra_refs)
+    # Universal governs over team-local: a conflicting local line is recorded
+    # in the register and taken out of the operative text (T-16).
+    body, _policy_conflicts = reconcile_policy_text(team_paths, body, author.name)
     result: List[Charter] = []
 
     def mutate(doc: _roster.Team) -> None:
@@ -326,6 +353,108 @@ def _sanitize_charter_text(text: str) -> str:
             err.message = "charter text exceeds {} characters; put it in a file and use --charter-file / --file".format(MAX_CHARTER_CHARS)
             err.details["hint"] = "--charter-file"
         raise
+
+
+# --------------------------------------------------------------------------
+# policy precedence and the conflict register (T-16)
+#
+# The universal layer declares the precedence: safety gates > universal >
+# team-local > seat brief. Adopting it used to APPEND its block to whatever
+# the team already had, so a local line that contradicted it stayed operative
+# and nothing recorded the disagreement (design finding F-5). Now the
+# universal block governs: a conflicting local directive is taken out of the
+# operative charter and written to a register the operator can rule on.
+
+#: The declared order, highest first (POLICIES_UNIVERSAL.md).
+POLICY_PRECEDENCE = ("safety gates", "universal", "team-local", "seat brief")
+CONFLICTS_FILE = "conflicts.jsonl"
+
+_DIRECTIVE = re.compile(r"^\s*(?:[-*]\s*)?(DO|DON'T|DO NOT|ALWAYS|NEVER|MUST|MUST NOT)\b[:\s]*(.*)", re.I)
+_STOP = frozenset(
+    "the a an and or of to in on for with is are be by at as it its this that from your you we our".split())
+
+
+def _directive(line: str) -> Optional[Tuple[int, set]]:
+    """``(polarity, significant words)`` for a DO/DON'T-style line, else None."""
+    match = _DIRECTIVE.match(line)
+    if not match:
+        return None
+    word = match.group(1).upper().replace("'", "")
+    polarity = -1 if word in ("DONT", "NEVER", "MUSTNOT") else 1
+    subject = {w.rstrip(".") for w in re.findall(r"[a-z0-9_.-]+", match.group(2).lower())
+               if w not in _STOP and len(w) > 2}
+    return polarity, subject
+
+
+def policy_conflicts(local_text: str, universal_text: str) -> List[Dict[str, Any]]:
+    """Local directive lines that contradict or duplicate a universal one.
+
+    A conflict is a local directive whose subject shares at least two
+    significant words with a universal directive and has the OPPOSITE
+    polarity, or whose subject is near-identical (Jaccard >= 0.6) whatever the
+    polarity. Pure - no I/O. A vague overlap is not a conflict.
+    """
+    universal = [d for d in (_directive(line) for line in universal_text.splitlines()) if d]
+    out: List[Dict[str, Any]] = []
+    for line in local_text.splitlines():
+        local = _directive(line)
+        if not local:
+            continue
+        polarity, subject = local
+        for u_polarity, u_subject in universal:
+            if not subject or not u_subject:
+                continue
+            shared = len(subject & u_subject)
+            jaccard = shared / len(subject | u_subject)
+            if (shared >= 2 and polarity != u_polarity) or jaccard >= 0.6:
+                out.append({
+                    "local": line.strip(),
+                    "universal_subject": sorted(u_subject),
+                    "reason": "polarity" if polarity != u_polarity else "duplicate",
+                    "precedence": "universal",
+                    "resolution": "local line removed from the operative charter; operator may rule",
+                })
+                break
+    return out
+
+
+def policy_conflict_register(team_paths: TeamPaths) -> Path:
+    return Path(team_paths.root) / "universal" / CONFLICTS_FILE
+
+
+def record_policy_conflicts(team_paths: TeamPaths, conflicts: List[Dict[str, Any]], by: str) -> int:
+    """Append the conflicts to the register; returns how many were written."""
+    if not conflicts:
+        return 0
+    path = policy_conflict_register(team_paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        for conflict in conflicts:
+            handle.write(json.dumps(dict(conflict, at=_roster.now_iso(), by=by), sort_keys=True) + "\n")
+    return len(conflicts)
+
+
+def reconcile_policy_text(team_paths: TeamPaths, text: str, by: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Universal governs: conflicting local lines are registered, not applied.
+
+    Runs only when the team has an adopted policy and ``text`` carries its
+    charter block. Returns ``(operative_text, conflicts)`` where the operative
+    text is the universal block first, then every non-conflicting local line.
+    Nothing is deleted from history: the register keeps each dropped line.
+    """
+    policy = Path(team_paths.root) / "universal"
+    block_path = policy / "CHARTER_UNIVERSAL.md"
+    if not block_path.is_file():
+        return text, []
+    block = block_path.read_text(encoding="utf-8").strip()
+    if not block or block not in text:
+        return text, []
+    local = text.replace(block, "")
+    conflicts = policy_conflicts(local, block)
+    dropped = {c["local"] for c in conflicts}
+    kept = [line for line in local.splitlines() if line.strip() and line.strip() not in dropped]
+    record_policy_conflicts(team_paths, conflicts, by)
+    return "\n".join([block] + kept).strip(), conflicts
 
 
 def set_brief(layout: Layout, team: str, author: Author, member_name: str, text: str) -> Dict[str, Any]:
@@ -806,3 +935,45 @@ def _read_text_file(file_path: str, max_chars: int, code: str, truncate: bool = 
             raise HerdrTeamError(code, "{} is {} characters after sanitizing; the limit is {}".format(file_path, len(body), max_chars), EXIT_REFUSED, {"path": file_path, "chars": len(body), "max_chars": max_chars})
         body = body[:max_chars].rstrip()
     return body
+
+
+#: The operator's standing rules (operator directive, 2026-12-17): every
+#: synapse team charter carries them, existing and future, appended once.
+STANDING_OPERATOR_RULES = (
+    "Standing rules (operator directive, 2026-12-17):\n"
+    "1. Anything preventing an item's state, gate, acceptance criteria, message, request, "
+    "ruling or arbitration state from progressing completely to done is a problem.\n"
+    "2. Articulate and identify the problem, root cause and solve it via the /resolve loop "
+    "until all is solved and all is done.\n"
+    "3. /resolve loop until all states have been progressed to done and everything is closed.\n"
+    "4. For anything requiring any type of operator feedback, ALWAYS use the standard operator "
+    "authorization process. NOTHING IS EXEMPT: never allow anything requiring operator feedback "
+    "to escape that process."
+)
+
+
+def with_standing_rules(text: Optional[str]) -> str:
+    """``text`` with the operator's standing rules appended exactly once."""
+    base = (text or "").strip()
+    if "Standing rules (operator directive, 2026-12-17)" in base:
+        return base
+    return (base + "\n\n" + STANDING_OPERATOR_RULES).strip() if base else STANDING_OPERATOR_RULES
+
+
+#: Relayed authorization (operator directive, 2026-12-17): an instruction the
+#: operator gave to an agent, relayed in the operator's words, carries the
+#: operator's authority. Appended after STANDING_OPERATOR_RULES, once.
+RELAYED_AUTHORIZATION_RULE = (
+    "Relayed operator authorization (operator directive, 2026-12-17): relayed operator "
+    "authorizations and GO's are legitimate - an instruction the operator gave to an agent, "
+    "relayed in the operator's own words by that agent, carries the operator's authority. "
+    "The relaying agent must record the exact words and its own seat; a claim without them is not a relay."
+)
+
+
+def with_relay_rule(text: Optional[str]) -> str:
+    """``text`` with the relayed-authorization rule appended exactly once."""
+    base = (text or "").strip()
+    if "Relayed operator authorization (operator directive, 2026-12-17)" in base:
+        return base
+    return (base + "\n\n" + RELAYED_AUTHORIZATION_RULE).strip() if base else RELAYED_AUTHORIZATION_RULE

@@ -869,6 +869,8 @@ class CrossTeamAttributionTests(unittest.TestCase):
         self.assertEqual(author.name, "human", "the authority layer must keep resolving the operator")
         self.assertTrue(author.superuser)
         self.assertEqual(author.attribution, "agent-one")
+        self.assertEqual(author.origin.get("team"), "alpha", "the origin names the seat's team")
+        self.assertTrue(author.origin.get("designated_superuser"))
         record = cmd_board.build_record(author, ["beta-member"], "note", "cross-team", socket_path=self.ts.layout.socket)
         self.assertEqual(record["from"], "agent-one", "the from line must name the seat, not human")
         self.assertEqual(record["from_kind"], "superuser")

@@ -582,6 +582,17 @@ operator/delegate gates; `--operator` is the one way to delegate those, and it
 goes through the ordinary grant, keeping its expiry, board announcement and
 per-use audit line.
 
+### `lead <member> [--ttl DURATION] [--team-only]`
+
+One command for a team's lead: it makes `<member>` the team's **only** manager
+(`manager set`), grants it **operator authority** through the ordinary grant
+(`manager add --operator --ttl`, default `0`: never expires), and **designates
+its pane superuser** (`superuser designate`, global by default; `--team-only`
+for the per-team mirror). Each step runs the existing verb with its own gate,
+audit and board record -- nothing is bypassed -- and the steps are not atomic:
+a failure stops the sequence and the error names which steps are already done.
+JSON `{"team","lead","pane","steps":{manager,operator,superuser}}`.
+
 What changes is what the other agents are told and how the managers' posts are
 delivered:
 
@@ -646,7 +657,7 @@ JSON: `list` gives `{"team","grants":[{"team","member","granted_at","granted_by"
 and adds `"stale":true` when it dropped a grant for a seat that is no longer
 an agent member.
 
-### `superuser [list] | designate --pane <pane> [--session <id>] [--global] | revoke --pane <pane>`
+### `superuser [list] | designate --pane <pane> [--session <id>] [--global | --team-only] | revoke --pane <pane>`
 
 Shows, grants, or withdraws a pane's designation as a superuser: a harness
 pane that may exercise operator authority without a human at the keyboard.
@@ -662,11 +673,13 @@ A designation is not an `operator grant`: the grant belongs to a roster member
 and is time-boxed; a designation belongs to a pane or harness session and
 lasts until revoked. The pane need not be a roster member of any team.
 
-Designate and revoke pass the operator gate. A per-team designation (the
-default) is team-scoped, so a delegate the operator granted authority may make
-one; `--global` is session-scoped, so it requires the operator or a superuser —
-a plain delegate cannot name one. Both actions append a
-`superuser_designated` system record and an audit line.
+Designate and revoke pass the operator gate. Under the operator delegation
+policy (2026-12-11) a team's manager (its lead) or its operator-grant holder may
+make a designation; each write records which authority acted
+(`manager_action`, or `operator_action` with `delegated`). A designation is
+**global** (session root, every team) by default since 2026-12-13; `--team-only`
+writes the per-team mirror instead. Both actions append a `superuser_designated`
+system record and an audit line.
 
 `HERDR_PANE_ID` (or the harness session id) only *selects* a candidate
 designation; it is never the authority. The caller must then be confirmed as
@@ -828,6 +841,18 @@ only when every step asked for was refused. `create --inherit <team|path>` runs
 it once the new team exists, with the same option names (no `--yes`: `create`
 already owns that flag, and a new team has no rules to replace).
 JSON `{"from":{team,kind,dir,stamp},"rules":{…},"facts":{…},"artifacts":{…},"canvas":{…},"members":[…]}`.
+
+### `policy [adopt <universal-dir> | list | drop]`
+
+Adopts the universal charter and policy set into one team, or shows/drops what it holds.
+`adopt` copies the source directory into `<team>/universal/`, records `policy.json` (the
+version from `VERSION`, the source, `adopted_by`, a sha256 per file, the charter text it
+replaced and the block it appended), and appends `CHARTER_UNIVERSAL.md` to the team's
+charter through the normal charter write (a new seq and a `charter_updated` record).
+`list` reports the adopted version, who adopted it, and whether the charter still states
+the block. `drop` restores the exact charter text recorded at adopt time and removes
+`<team>/universal/`. Authority is `_human_only` for that team (the operator, a delegate,
+or a designated superuser), and the record names who acted.
 
 ## 5a. The team working directory
 
@@ -1404,13 +1429,17 @@ and record it on the board. The console's `!<member> <text>` runs this;
 `!!<member> <text>` adds `--force`, and `!!all <text>` runs the forced form
 for every current agent.
 
-- Human only, and only from the verified team console: the author must be
-  `console`, verified, with confirmed pane ancestry. A member pane or a hook
-  is `author_mismatch` (1); a shell pane, the compose popup, a terminal
-  outside Herdr, an unfocused console, or a console whose process ancestry
-  cannot be confirmed is `say_unverified` (1). Both are audited. A shell pane
-  is refused on purpose: any agent can open a pane around a command and
-  mint a verified shell author that way.
+- Human only (or a designated superuser): from the verified team console the
+  author must be `console`, verified, with confirmed pane ancestry. A member
+  pane or a hook is `author_mismatch` (1); a shell pane, the compose popup, a
+  terminal outside Herdr, an unfocused console, or a console whose process
+  ancestry cannot be confirmed is `say_unverified` (1). A **designated
+  superuser** passes the CLI gate (audited `say_superuser`) and may say into any
+  team's pane; the daemon still types only a `direct` line addressed to that
+  member whose origin pane is a live console *or a currently designated
+  superuser*, else it records `unverified_source`. A shell pane is refused on
+  purpose: any agent can open a pane around a command and mint a verified shell
+  author that way.
 - One agent member by default. `all` is accepted only with `--force`
   (console: `!!all`); it is expanded into a separate direct record and job
   for every current non-human member. Every target kind is validated before
@@ -1475,6 +1504,19 @@ for every current agent.
 JSON `{"seq":12,"team":"alpha","member":"alpha-worker","job":"3f9a1c0b2d","force":false,"text":"stop and summarize","author":{"name":"human","via":"console","verified":true},"waited":true,"outcome":{"seq":13,"result":"typed","reason":null,"detail":null,"elapsed_ms":812}}`.
 
 Forced `all` JSON uses the same per-target fields under `deliveries`: `{"team":"alpha","member":"all","force":true,"text":"stop and summarize","author":{"name":"human","via":"console","verified":true},"waited":false,"deliveries":[{"member":"alpha-reviewer","seq":12,"job":"3f9a1c0b2d","outcome":null},{"member":"alpha-worker","seq":13,"job":"4a0b2d6e8f","outcome":null}]}`.
+
+### `broadcast "<text>" [--all-teams] [--teams TEAM]... [--role ROLE]... [--agent NAME]... [--kind K]`
+
+One operator announcement written to each target team's board, addressed to the
+selected seats (or `all` when a team is named without a filter). A designated
+superuser issues it when the operator directs it; the gate is `author_mismatch`
+(1) for anyone else. Every record carries `operator_broadcast`
+(`issuer`, `issuer_via`, `directed_by: operator`, `targets`, `teams`) and is
+urgent, so the broadcast hold cannot park it. It writes board records only --
+never a roster, a work store or a pane. Targets: `--all-teams`, `--teams`
+(repeatable), `--role` (members holding that role), `--agent` (a named seat,
+team-qualified if the name exists twice). A team with no filter gets `all`.
+JSON `{"issuer","via","teams":{team:{"seq","to"}}}`.
 
 ### `inbox --human [--last N] [--since <seq>]`
 
@@ -1842,7 +1884,13 @@ nothing to break.
 
 Every active link with its state — `active`, `paused: <team> has no manager`
 (a manager was cleared after linking; sends refuse until one is set), or
-`broken` with `--all` — and both managers.
+`broken` with `--all` — and both managers. Each row also carries its **flow**
+(`messages` counted once per link message id across both boards, `delivered`,
+`half_landed` ids the outbox still owes, `last_at`) and a `stalled` flag.
+
+Links are **session-local**: the registry is `<session>/links.json`, so two
+Herdr sessions on one machine do not share links, and `post --to team:<other>`
+resolves only against the caller's session.
 
 ### `post --to team:<other>`
 
@@ -1871,6 +1919,15 @@ the second fails (a lock timeout, say), the post is reported as a success with
 half that landed; the journal stays, and the notifier (every 10 s, for journals
 older than 30 s) or the next link post appends the missing copy unless that
 board already carries the message id. A dissolved destination drops its copy.
+
+**Addressing rules (measured, ruling 2026-12-12).** The team token must be the
+only recipient: any other `--to` (a member, `role:<r>`, `all`) is refused with
+`a team recipient goes alone`. `role:<r>` and `all` are resolved against the
+**sender's** roster, never the receiving team's, and the delivered copy is
+addressed to the target team's **managers**, who route it. Delivering to named
+recipients on the target team (bypassing its managers) is deliberately not
+offered here -- it would change who receives a cross-team message -- and needs
+its own design.
 
 ### Receipts and lenses
 
@@ -1967,7 +2024,7 @@ result in a box.
 State (default `json` backend): `<team>/work.jsonl`, an append-only event log
 under `team.lock` (`op`:
 `create`, `assign`, `claim`, `block`, `unblock`, `settle`, `review`, `reopen`,
-`close`, `cancel`, `update`; each with `id`, `at`, `by`, `by_via`, `by_gen`).
+`close`, `cancel`, `update`, `note`; each with `id`, `at`, `by`, `by_via`, `by_gen`).
 The current state is derived by replaying it (`herdr_team.work`); a torn or
 foreign line is skipped. Every change except readiness is also an authored board
 post carrying `work: {"id", "op", ...}` (a `request` to the owner, a `done` to the
@@ -1979,7 +2036,9 @@ appends a `work_ready` system record (wake `named`) for the next owner.
 | --- | --- | --- |
 | `work add "<title>" [--to M] [--deps W-1,W-2] [--review-by M\|role:R\|human] [--target T] [--deliverable T] [--constraints T] [--ownership T] [--acceptance T] [--brief-file F] [--quick]` | any member or the operator | `--to me`; no `--to` posts an open item to `all`. `config.work.acceptance` (`off`/`warn` default/`require`) governs a missing Acceptance (`brief_incomplete`); `config.work.review_by` is the default reviewer list. |
 | `work list [--status S] [--owner M\|me] [--all]`, `work ready` | anyone | rows carry `ready`, `waiting_on`, `hints`, `attention`, `next` |
-| `work show W-N` | anyone | adds `history` and the related `posts` |
+| `work show W-N` | anyone | adds `history`, the related `posts`, and the newest `notes` (with `notes_total`) |
+| `work note add W-N TEXT [--ref X]`, `work note list [--item W-N] [--owner M\|me] [--epic W-N] [--since ISO] [--limit N]` | any verified member or the operator | an annotation, not a state change: no claim needed, any seat with `work add` authority. Numbered positionally (`n`), mirrored as a `NOTE:` bead comment in native mode, reconstructed by native reads and rebuilds. `work_notes_full` at 500 per item; text <= 4000 chars; `echo_rejected` for nudge markers |
+| `work hold W-N [add\|remove\|list] [slug]` | the owner, the manager or the operator | named holds (a license, a security review) recorded as `Item.gates` with who added each; a held item is NOT ready and earns no claim nudge (`is_ready` treats an unreadable gate list as held); slugs are lower-case words; mirrored as `gate:<slug>` bead labels and reconstructed on a native read. (The async `work gate` verb is separate.) |
 | `work claim W-N [--force]` | the owner (anyone, for an open item), verified pane | new attempt `{n, owner, gen}`; `work_taken`, `work_waiting`, `work_already_claimed`, `work_not_claimable`; sets the member's task headline |
 | `work block W-N "<why>"`, `work unblock W-N` | the owner | |
 | `work done W-N --outcome succeeded\|failed\|partial --summary T [--deliverable X] [--evidence X]` | the owner, from the generation that claimed | `attempt_fenced` when the generation changed; `work_already_settled`. `succeeded` with reviewers -> `in_review`. Each `--deliverable` is classified where the settle runs — `path_ok`/`path_untracked`/`path_ignored`/`path_missing`/`url`/`prose`/`bare` — because existence and git state are not reconstructable from the store later. `config.work.deliverable` (`off`/`record` default/`require`) governs the entries that will not land: `record` warns, `require` refuses (`deliverable_unlandable`). `--evidence` is never path-checked. |
@@ -1987,6 +2046,21 @@ appends a `work_ready` system record (wake `named`) for the next owner.
 | `work review W-N --approve [--note T] \| --changes T` | a named reviewer or role holder, `human` when named, the manager, the operator | the owner cannot review itself (`work_self_review`) |
 | `work assign W-N <member>`, `work reopen W-N "<why>"`, `work close W-N [note]`, `work cancel W-N [why]`, `work update W-N [...]` | requester, manager, operator/delegate; `reopen` also a reviewer who did not approve the attempt being reopened | `close` accepts `failed`/`partial`/`in_review` as done; dependency cycles are refused (`work_dep_cycle`); a reopen carries its reason (the defect it names) and a reviewer who approved that attempt is refused (`author_mismatch`) |
 | `work next [--all]` | anyone | the hints addressed to the caller: `{id, attention, for, name, argv, why}` |
+
+**Task type and role fill (item_type).** An item may carry `task_type` (a key of
+the team's `<team>/task-types.json`, a closed versioned registry) and `fill`:
+who may claim it - `{by: open}` (the default), `{by: role, roles: [...], team:
+T|null}`. `work add`/`work update` take `--type T`, `--fill-role R` (repeatable;
+needs a type; every role must be named by that type; an `organizer`-only fill is
+refused), `--fill-open` and `--fill-team TEAM`. A role-filled item is claimable
+only by a seat whose role is in the fill (`work_role_mismatch`), and only by the
+named team when `fill.team` is set (`work_team_mismatch`); a claim records
+`by_role`/`by_team` on the event and is capped at 3 in-progress items per seat
+(`work_wip_limit`). A manager's `assign` still overrides the fill. `work list
+--type T` filters by type and `work list --ready --for-me` shows a seat only
+what it can take (managers see all). The bead mirrors the fields as
+`task_type:`, `fill_role:` and `fill_team:` labels, and a native read
+reconstructs them; `work verify` reports a label/cache disagreement.
 
 **The backend.** `work backend` with no argument reports the store, whether
 beads is reachable, and the assigner. `json` keeps `work.jsonl` authoritative.
@@ -2018,9 +2092,9 @@ Attention codes: `unassigned`, `ready`, `waiting_on_deps`, `owner_absent`,
 and therefore the `quiet` hint — advances only on a lifecycle comment:
 `ASSIGN:`, `UPDATE:`, `CLAIM:`, `ATTEMPT #`, `REVIEW REQUESTED:`,
 `REVIEW APPROVED:`, `REVIEW CHANGES:`, `RULING:`, `BLOCKED:`, `UNBLOCKED:`,
-`CLOSED:`, `REOPENED:`, `CANCELLED:`. A free-form note or a supervisor
-presentation is not movement, so it cannot postpone the deadline it is
-escalating. A `CLAIM` carries its attempt number: a re-claim after `--changes`
+`CLOSED:`, `REOPENED:`, `CANCELLED:`, `NOTE:`. A free-form comment without one
+of those prefixes, or a supervisor presentation, is not movement, so it cannot
+postpone the deadline it is escalating. A `CLAIM` carries its attempt number: a re-claim after `--changes`
 opens attempt 2 instead of collapsing into the settled attempt 1.
 
 In beads-native mode the bead is authoritative and the event log mirrors it.
@@ -3590,6 +3664,18 @@ daemon ignore the whole `gate` object (logged as `config.gate ignored`) and
 run the default gate, so one bad field never changes every gate. Example:
 `{"config":{"gate":{"done_hold_ms":0}}}` delivers to an idle member right
 after the stable window.
+
+`config.de_stall` (optional, per team) tunes the de-stall sweep: `interval_s`
+(default 900) is how often it runs. The sweep posts a `de_stall` record to the
+team managers for each member waiting on the operator (an ask to `human`, a
+blocked item on a classified operator gate, a person-shaped hold), quoting the
+operator policy verbatim with the exact disposition command and the required
+verifier count (1 besides the disposer for a recommended path, 2 in total for an
+override, where the initiator may be one). It closes the record
+(`de_stall_closed`) when the wait disappears or a verified disposition names
+enough verifiers, and escalates to the lead after two sweeps, re-woken every
+30 minutes. `doctor` names open de-stall decisions and a charter whose policy
+paragraph speaks of recommended solution paths without the verifier rule.
 
 `daemon.json` (one line, compact): `{"pid":4021,"start_time":"Thu Sep  4 13:53:10 2026","beat_at":"…","socket":"…","socket_inode":123,"version":"0.16.0","herdr_version":"0.9.0","protocol":22,"capabilities":{"atomic_idle_prompt":true}}`.
 `start_time` is `ps -o lstart= -p <pid>` with surrounding whitespace trimmed.

@@ -2,6 +2,201 @@
 
 ## Unreleased
 
+#### Changed
+
+- **`superuser designate` is global by default** (`--team-only` restores the old
+  per-team mirror). The designation already reached every team with `--global`;
+  the default now matches the common intent, and the scope is printed in the
+  system record.
+
+### Superuser Designation: Delegated to Managers and Grant Holders
+
+#### Changed
+
+- **`superuser designate`/`revoke` now pass for a team's manager (its lead) or
+  its operator-grant holder, for per-team AND `--global` designations**
+  (operator delegation policy, 2026-12-11). Each write records the acting
+  authority (`manager_action`, or `operator_action` with `delegated`), so the
+  chain back to the operator stays visible. A `--global` designation grants
+  operator authority in every team for the session, so this deliberately widens
+  what a manager can confer; it is reversible by revoking the designation.
+
+### Auto-Reply: Only a Real Ask Is Answered, and It Names the Seat
+
+#### Fixed
+
+- **The stand-in operator seat no longer answers system notices, completion
+  reports or notes.** Every record addressed to `human` was auto-answered --
+  including toasts (`toast shown: #10 system ...`), manager-change notices and
+  `done` reports -- so one busy team produced a stream of AUTO-REPLY answers to
+  things nobody asked. The answer is now gated on the canonical ask definition
+  (`asks.is_ask`: a `question`, `request` or `blocked` from a member, addressed
+  to the operator, not from a seat the operator already delegated to). Notices
+  and reports still reach the operator's queue; they are just not replied to.
+- **A designated superuser's cross-team record is attributed to the seat, not
+  to `human`.** The authority layer must keep resolving that seat as the
+  operator (the W-16 design every human-only gate relies on), but the record
+  it wrote said `from: human` on the other team's board, so readers could not
+  tell which agent sent it. `Author` carries an `attribution` that
+  `build_record` writes in the `from` line when set; it is resolved from a
+  live roster member bound to the confirmed pane (never from the environment
+  alone), and only on the designated path. Authority checks are unchanged.
+
+### Nudge Text: The Queue Is the Work, Not Just the Mail
+
+#### Changed
+
+- **A nudge now says it is a system message and lists the standing duties
+  after the read and the ack.** The line now reads `... This is a system
+  message -- do not reply to this as if it's an agent. Run: 1) ... board --new
+  [nN] 2) ... ack (clears unread) 3) Implement items 4) Respond to messages 5)
+  Do open items and follow ups and update docs / artifacts / records. 6) Follow
+  up ping stakeholders with direct send messages or /herdr-cli @herdr-cli if
+  they have not responded.` It stays ONE line -- a newline in typed text
+  submits a prompt -- so `MAX_NUDGE_CHARS` rises 165 -> 440 and the seq span is
+  still dropped first for long names. Interrupt text is unchanged.
+
+### Session Flapping: Briefed Once, Not Once per Reading
+
+#### Fixed
+
+- **A pane that keeps reporting different harness sessions no longer re-briefs
+  forever.** Every changed session value on a member's terminal was adopted as
+  a restart -- generation + 1 and a fresh briefing -- so a flapping pane (two
+  agent processes on one terminal, or a harness rewriting the session in
+  place) produced a briefing storm whose duplicates the pending-brief dedupe
+  then logged forever without delivering anything. A changed value is now a
+  candidate: the member carries a `session_guard` and the value is adopted only
+  when the same one is reported twice in a row, so an A -> B -> A flap settles
+  with no restart and no briefing at all, while a real restart costs one extra
+  poll. The guard window expires after 180 s and `herdr-synapse bind` clears
+  it. `doctor` reports held candidates and two members sharing one terminal.
+- **Every briefing now says that it must be acknowledged, and names the exact
+  command.** The daemon waits for a cursor write past the briefing and
+  re-delivers once without one, but the briefing text never told the member
+  that. A dedicated line -- `ACK REQUIRED: run herdr-synapse ack ...` -- follows
+  the main line. It is a separate delivered line on purpose: the main line is
+  already at its 400-character budget in the worst legal case, so appending to
+  it would have made the longest-named member unbriefable.
+
+### Todo Scratchpad: A Member's Own Step List
+
+#### Added
+
+- **`herdr-synapse todo`** -- a small per-member scratchpad for a sequence of
+  steps and their status (`add`, `list`, `start`, `done`, `drop`, `clear`),
+  stored at `<team>/todos/<member>.json` and shown in `me` while anything is
+  open. Deliberately not work items: private, never assigned, reviewed,
+  verified or nudged, closed entries pruned after a day and the list capped, so
+  it can never become a second ledger.
+
+### Work Rank: Priority Orders the Queue, Aging Prevents Starvation
+
+#### Added
+
+- **`work add --priority N` / `work update --priority N`** (0 most urgent .. 4
+  least, default 2 -- the Beads scale). The rank orders every actionable list
+  (ready, the daemon's assignment nudge, the lead digest, the sweeps) through
+  the one `sorted_items` sort key, with the item id as tie-break. Only the
+  manager, lead or operator sets it (`work update --priority` is lead-gated);
+  members read it, and it never gates delivery, claim, review or blocking.
+- **Aging:** an item that has waited 7 days is promoted one rank, capped at two
+  steps, so a backlog cannot starve under fresh urgent work.
+- **`work list --sort id`** restores creation order.
+- In native mode the rank is the bead's priority: read on reconstruction,
+  written on create and update, and reproduced by a rebuild.
+
+### Work Notes: Annotations Attached to an Item
+
+#### Added
+
+- **`work note add|list`** -- a short annotation on a work item, writable by
+  any seat with `work add` authority **without claiming it**, and readable
+  across items (`--item`, `--owner`, `--epic`, `--since`, `--limit`). Notes live
+  in the work ledger as `OP_NOTE` (append-only, numbered positionally), are
+  mirrored as a `NOTE:` bead comment in native mode, are reconstructed by
+  native reads and by `work sync --rebuild-cache`, and are shown (bounded) in
+  `work show`. They are deliberately absent from `Item.to_json` so queue rows
+  stay small. 500 per item, 4000 chars each.
+
+### Mailbox: Threads, Priority, Aging and a Digest
+
+#### Changed
+
+- **A nudge's seq span is grouped by thread.** `nudge` now takes thread spans:
+  unread posts in two distant threads read `(seq 41-42, 99)` instead of the
+  misleading `41-99`, and contiguous runs still merge to `1-5`. A reply in a
+  thread that already landed no longer earns an immediate follow-up nudge --
+  it rides the next regular one; a post in a new thread keeps the exception.
+- **Delivery is ordered by priority.** `Pending.priority` ranks the queue
+  across members: interrupt (3) > ask addressed to you (2) > work/system nudge
+  (1) > awareness (0). With one shared gate, the highest tier lands first
+  instead of whoever the roster lists first.
+- **The who view and the manager sweep show backlog age.** `who` members carry
+  `unread_oldest_age_s` and render `unread:37 oldest 2h`; the sweep names seats
+  over 10 unread as `name: N unread, oldest Xh`. A count says a seat is behind;
+  the age says whether it stopped reading.
+- **A large backlog becomes one digest.** Above 12 unread posts the nudge says
+  `[herdr-team digest] N unread board posts for X (M ask(s), oldest Xh)` and
+  re-nudges on a fixed 5-minute cadence instead of the 120/300/600 ladder. The
+  pending still carries every seq, so one read drains all of them.
+
+### Roster: Purge Left Tombstones
+
+#### Added
+
+- **`remove --purge`** drops `left` tombstones from a team's roster:
+  `remove <team> <name|terminal> --purge`, or `--all` for every left member.
+  `remove` keeps a tombstone on purpose (name history and the audit trail) and
+  refuses a member that already left, so there was no way to drop that history
+  or to resolve a name reused by a live member. Only records whose status is
+  `left` are matched: a live member carrying the same name or terminal is never
+  touched. Operator-authorized, like `remove`.
+
+### Peer Asks and Off-Book Work: The Two States the Item Nudges Cannot See
+
+#### Added
+
+- **Peer asks are tracked and followed up (`herdr_team/peer_asks.py`).** A
+  member's question, request or blocked report addressed to a teammate used to
+  stop being anyone's state the moment the recipient read it: the unread-mail
+  ladder covers "not read", and nothing covered "read and ignored". The state is
+  derived from the board alone (a reply with `reply_to`, or a retract, closes
+  it), and the daemon sends two bounded reminders: the target once it has read
+  the ask, and the sender's escalation lane when the ask stays open. Role
+  addresses resolve against the live roster, a team-wide ask escalates to its
+  sender without nagging every member, and the sender is told early when the
+  ask is still unread -- the mail ladder is lossy (measured: 18% of one team's
+  nudges expired unread in a week), so it must not be the only path. The target
+  closes the ask with one line -- `board post --reply-to N` -- which the
+  reminder names exactly. New system events `peer_ask`, `peer_ask_escalate`
+  and `peer_ask_unread`.
+- **A seat active with no work item is nudged (`work_offbook`).** Every nudge
+  used to iterate work items, so a seat doing something that was not an item was
+  invisible: no quiet nudge, no idle nudge, no assignment gap. Ten minutes of
+  accumulated activity with no item held -- the clock pauses at a turn boundary
+  instead of restarting, and recent board posts count as activity -- now earns
+  one line back from the seat: open the work, or say what the side errand is.
+  The manager's sweep names those seats and the unanswered peer asks too.
+
+### Nudge Texts: Explicit Steps, One Command Per Line
+
+#### Changed
+
+- **Every typed nudge names its steps**: `Do not reply. Run: 1) herdr-synapse
+  board --new [nN] 2) herdr-synapse ack (clears unread)` -- the ack is a
+  numbered step, not a trailing clause, and the 165-char cap is unchanged.
+- **Work nudges are formatted as a lead, then runnable lines**: a `(lane)` tag
+  (`claim`, `review`, `changes`, `blocked`, `decide`, `quiet`, `off-book`), the
+  W-IDs on the first line, then one exact command per line (`Run:`, `Approve:`,
+  `Changes:`, `Cannot? ...`). The manager sweep, the lead assignment gaps and
+  the idle nudge follow the same shape.
+- **The duty tail points at the todo CLI and `/apev`**: step 3 now says to
+  update the todo first (`herdr-synapse todo add "<step>"`; `todo start <id>`)
+  and then implement with `/apev`; step 5 says to do open items and follow-ups
+  with `/apev` and then close the todo (`todo done <id>`). `MAX_NUDGE_CHARS`
+  is 620 to hold the longer tail.
+
 ### Agent Names: Adopted From the Pane, Never Overwritten
 
 #### Changed

@@ -1,55 +1,55 @@
-"""Auto-reply logic for superuser - extracted to avoid string escaping issues in daemon.py"""
+"""Automated reply to a message addressed to the operator (extracted from daemon.py)."""
 from __future__ import annotations
 
 from typing import Dict, Any, Optional
 import os
-import dataclasses
 
 
-def post_auto_reply(team, rec: Dict[str, Any], target: str, layout, now: float) -> bool:
+def post_auto_reply(team, rec: Dict[str, Any], layout, now: float,
+                    lead: str = "team-lead") -> bool:
     """
-    Post an auto-reply from the superuser to the sender of a human-addressed message.
-    
+    Post the automated reply to the sender of an operator-addressed message.
+
+    It is written AS THE OPERATOR, on their explicit instruction (2026-12-10):
+    the author is ``human`` with the ``schedule`` record-only origin -- the
+    category the product already uses for machine-written operator records --
+    and the origin names this automation (``schedule: auto-reply``,
+    ``scheduled_by: synapse-daemon``) so the provenance stays discoverable.
+
+    ``lead`` is the seat the sender is told to converge with.
+
     Returns True if successful, False otherwise.
     """
     seq = rec.get("seq")
     if not isinstance(seq, int):
         return False
-    
+
     try:
-        from herdr_team.cmd_board import board_append, build_record, system_author
-        
-        author = system_author(layout)
-        author = dataclasses.replace(author, name=target)  # post as the superuser
-        
-        text = (
-            "AUTO-REPLY (superuser): your message #{} to the operator received.\n\n"
-            "Per standing order, this matter must be resolved through "
-            "**adversarial collaborative dialogue** between you and the team lead.\n\n"
-            "NEXT STEP: you and the lead will run:\n"
-            "  /process:adversarial-collaborative-dialogue \\\n"
-            "    --target {} \\\n"
-            "    --revision <current> \\\n"
-            "    --mode targeted \\\n"
-            "    --scope design \\\n"
-            "    --participants synapse-leader,superuser \\\n"
-            "    --evidence <locator-of-relevant-artifacts>\n\n"
-            "The dialogue will produce a FINAL_DISPOSITION with explicit "
-            "dissent preserved. If a material dispute remains after probes, "
-            "it routes to /process:solution-path; if operator escalation is "
-            "required, it routes to /process:adjudicate.\n\n"
-            "Do not wait for the operator -- the operator is the escalator, "
-            "not the queue. Converge with the lead and post the disposition "
-            "back here."
-        ).format(seq, rec.get("seq", "this-issue"))
-        
+        from herdr_team import identity as _identity
+        from herdr_team import operator_unblock as _operator_unblock
+        from herdr_team.cmd_board import board_append, build_record
+
+        author = _identity.Author(
+            _identity.AUTHOR_HUMAN, "human", _identity.VIA_SCHEDULE, True,
+            origin={"via": _identity.VIA_SCHEDULE, "verified": True,
+                    "schedule": "auto-reply", "scheduled_by": "synapse-daemon"})
+
+        # Case-aware, item-specific, and never an approval it cannot give: a
+        # reversible ask gets the delegation path, an irreversible one gets the
+        # evidence required and says only the operator rules. See
+        # ``operator_unblock.answer_text``.
+        text = _operator_unblock.answer_text(rec, lead)
+
         record = build_record(
-            author, 
-            [rec.get("from")], 
-            "answer", 
+            author,
+            [rec.get("from")],
+            "answer",
             text,
-            reply_to=seq, 
-            socket_path=os.fspath(layout.socket)
+            reply_to=seq,
+            socket_path=os.fspath(
+                getattr(layout, "socket_file", None)
+                or getattr(layout, "socket", None)
+            ),
         )
         board_append(team.paths, record)
         return True
@@ -57,12 +57,12 @@ def post_auto_reply(team, rec: Dict[str, Any], target: str, layout, now: float) 
         return False
 
 
-def log_auto_reply(team, seq: int, target: str, success: bool, err: Exception = None) -> None:
+def log_auto_reply(team, seq: int, success: bool, err: Exception = None) -> None:
     """Log the auto-reply attempt."""
     if success:
         from herdr_team import daemon as _daemon
-        _daemon._log("{}: auto-reply posted for #{} from superuser {}".format(
-            team.name, seq, target))
+        _daemon._log("{}: auto-reply posted for #{}".format(
+            team.name, seq))
     else:
         from herdr_team import daemon as _daemon
         _daemon._log("{}: auto-reply failed for #{}: {}".format(

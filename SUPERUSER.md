@@ -26,11 +26,11 @@ keys*; they never grant anything on their own.
 ### 1. Designate the pane
 
 ```bash
-# A pane id, e.g. w1S:p7 (per-team designation)
+# A pane id, e.g. w1S:p7 (GLOBAL designation by default: reaches every team)
 herdr-synapse superuser designate --pane w1S:p7
 
-# A global designation: reaches every team in the session
-herdr-synapse superuser designate --pane w1S:p7 --global
+# The old per-team mirror instead
+herdr-synapse superuser designate --pane w1S:p7 --team-only
 
 # Bind a specific harness session id to the pane as well
 herdr-synapse superuser designate --pane w1S:p7 --session <session-id>
@@ -40,11 +40,13 @@ herdr-synapse superuser list
 herdr-synapse superuser revoke --pane w1S:p7
 ```
 
-`designate` and `revoke` pass the operator gate. A per-team designation is
-team-scoped, so a delegate the operator granted authority may make one;
-`--global` is session-scoped and requires the operator or a superuser.
-Designations are unlimited and independent — every active entry is honoured —
-and `designate` is idempotent for the same pane or session.
+`designate` and `revoke` pass the operator gate. Under the operator delegation
+policy (2026-12-11) a team's manager (its lead) or its operator-grant holder may
+make a designation, per-team or `--global`; each write records which authority
+acted. A `--global` designation reaches every team in the session and is the
+broadest grant the CLI offers. Designations are unlimited and independent —
+every active entry is honoured — and `designate` is idempotent for the same pane
+or session.
 
 ### 2. Use the pane
 
@@ -74,7 +76,10 @@ herdr-synapse superuser list --json
 
 `me` reports the resolved author (`name`, `kind`, `via`). A board record from
 that seat carries `kind: "superuser"` and an `origin` naming the confirmed
-`pane_id` and `session_id`.
+`pane_id` and `session_id`. Its `from` line names the agent seat behind the
+designation when a roster member is bound to that pane (the authority layer
+still resolves the seat as the operator; `from` falls back to `human` only
+when no seat can be named).
 
 ---
 

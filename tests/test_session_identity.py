@@ -222,6 +222,62 @@ class RehydrateBySessionTests(unittest.TestCase):
         self.assertEqual([(b.how, b.kind_matches) for b in result.bindings], [("session", False)])
 
 
+class SessionGuardTests(unittest.TestCase):
+    """The restart-adoption guard: a session change is adopted only once it repeats."""
+
+    def test_a_flap_is_never_adopted(self):
+        member = {"session": sess("s0")}
+        for value in ("s1", "s2", "s3", "s4", "s5"):
+            hold, guard = roster.session_guard_verdict(member, sess(value))
+            self.assertTrue(hold, value)
+            member["session_guard"] = guard  # what the daemon and the hook do with it
+        # one value repeated twice is a real restart, and it is adopted once
+        hold, guard = roster.session_guard_verdict(member, sess("s5"))
+        self.assertFalse(hold)
+        self.assertIsNone(guard)
+
+    def test_a_value_that_returns_to_the_recorded_one_settles(self):
+        # the live A -> B -> A pair: B is only a candidate, then A is the recorded value again
+        member = {"session": sess("a")}
+        hold, guard = roster.session_guard_verdict(member, sess("b"))
+        self.assertTrue(hold)
+        member["session_guard"] = guard
+        hold, guard = roster.session_guard_verdict(member, sess("a"))
+        self.assertFalse(hold)
+        self.assertIsNone(guard)
+
+    def test_the_window_expiring_discards_a_candidate(self):
+        member = {"session": sess("s0"), "session_guard": {
+            "value": "s3", "hits": 1, "since": "2020-01-01T00:00:00Z", "last": "2020-01-01T00:00:00Z"}}
+        hold, guard = roster.session_guard_verdict(member, sess("fresh"))
+        self.assertTrue(hold)  # a new candidate, not a confirmation of the stale one
+        self.assertEqual((guard["value"], guard["hits"]), ("fresh", 1))
+
+    def test_the_guard_survives_a_member_round_trip(self):
+        guard = {"value": "s3", "hits": 1, "since": "2026-12-10T00:00:00Z", "last": "2026-12-10T00:01:00Z"}
+        member = roster.Member.from_json({"name": "a", "role": "r", "kind": "codex", "terminal_id": "term_a", "session_guard": guard})
+        self.assertEqual(member.to_json()["session_guard"], guard)
+        self.assertNotIn("session_guard", roster.Member.from_json({"name": "a", "role": "r", "kind": "codex", "terminal_id": "term_a"}).to_json())
+
+    def test_alternating_values_are_never_a_confirmation(self):
+        # W-96 review note 2: hits must count consecutive readings of ONE
+        # value, not the number of changes seen: A,B,A is three readings but
+        # only two distinct values, so the second A is not a confirmation of
+        # the first.
+        member = {"session": sess("s0")}
+        for value in ("a", "b", "a", "b", "a"):
+            hold, guard = roster.session_guard_verdict(member, sess(value))
+            self.assertTrue(hold, value)
+            self.assertEqual((guard["value"], guard["hits"]), (value, 1), value)
+            member["session_guard"] = guard
+        # the positive control: one value twice in a row IS a confirmation
+        hold, guard = roster.session_guard_verdict(member, sess("a"))
+        self.assertFalse(hold)
+        self.assertIsNone(guard)
+
+
+
+
 # --------------------------------------------------------------------------
 # the daemon
 
@@ -269,6 +325,12 @@ class DaemonSessionTests(unittest.TestCase):
         self.ts.write_team_json()
         self.connect(self.rows(sess("first")))
         self.assertEqual(member_doc(self.ts, "alpha-reviewer")["generation"], 1)
+        # one reading is only a candidate: a flap must not bump the generation
+        self.repoll(self.rows(sess("second")))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"]), ("first", 1, "2026-09-07T10:00:00Z"))
+        self.assertEqual(len(jobs(self.ts)), 0)
+        # the same value again confirms it: one restart, one briefing
         self.repoll(self.rows(sess("second")))
         m = member_doc(self.ts, "alpha-reviewer")
         self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"], m["status"], m["terminal_id"], m["name"]), ("second", 2, None, "active", "term_r1", "alpha-reviewer"))
@@ -282,6 +344,54 @@ class DaemonSessionTests(unittest.TestCase):
         self.repoll(self.rows(sess("second")))
         self.assertEqual(member_doc(self.ts, "alpha-reviewer")["generation"], 2)
         self.assertEqual(len(board_events(self.ts, "member_restarted")), 1)
+        self.assertEqual(len(jobs(self.ts)), 1)
+
+    def test_a_flapping_session_is_never_rebriefed(self):
+        self.ts.members[0].update({"session": sess("s0"), "briefed_at": "2026-09-07T10:00:00Z", "briefing_seq": 1})
+        self.ts.write_team_json()
+        self.connect(self.rows(sess("s0")))
+        for value in ("s1", "s2", "s3", "s4", "s5"):
+            self.repoll(self.rows(sess(value)))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"]), ("s0", 1, "2026-09-07T10:00:00Z"))
+        self.assertEqual(len(jobs(self.ts)), 0)
+        self.assertEqual(m["session_guard"]["value"], "s5")
+        self.assertTrue(any("holding its restart and briefing" in line for line in self.d.logged), self.d.logged)
+        # one value seen twice is a real restart, adopted once
+        self.repoll(self.rows(sess("s5")))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"]), ("s5", 2))
+        self.assertEqual(len(jobs(self.ts)), 1)
+
+    def test_a_session_that_returns_to_the_recorded_value_settles_without_a_restart(self):
+        # the live A -> B -> A pair from the git team (2026-12-11 05:18:48/50)
+        self.ts.members[0].update({"session": sess("a"), "briefed_at": "2026-09-07T10:00:00Z"})
+        self.ts.write_team_json()
+        self.connect(self.rows(sess("a")))
+        self.repoll(self.rows(sess("b")))
+        self.repoll(self.rows(sess("a")))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"]), ("a", 1, "2026-09-07T10:00:00Z"))
+        self.assertIsNone(m.get("session_guard"))
+        self.assertEqual(len(jobs(self.ts)), 0)
+
+    def test_a_reactivation_from_missing_in_the_same_tick_as_a_flap_takes_no_generation(self):
+        # W-96 review note 3: the reactivation bump and the flap hold can land
+        # in the same tick. One restart is one generation, taken when the
+        # session is CONFIRMED -- not when the roster merely notices the seat
+        # is back.
+        self.ts.members[0].update({"session": sess("s0"), "status": "missing", "briefed_at": "2026-09-07T10:00:00Z"})
+        self.ts.write_team_json()
+        self.connect(self.rows(sess("s1")))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual(m["status"], "active")
+        self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"]), ("s0", 1, "2026-09-07T10:00:00Z"))
+        self.assertEqual(m["session_guard"]["value"], "s1")
+        self.assertEqual(len(jobs(self.ts)), 0)
+        # the same value again confirms it: exactly one generation, one brief
+        self.repoll(self.rows(sess("s1")))
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"]), ("s1", 2))
         self.assertEqual(len(jobs(self.ts)), 1)
 
     def test_a_session_change_makes_the_poll_reconcile_at_once(self):
@@ -342,6 +452,8 @@ class DaemonSessionTests(unittest.TestCase):
         ]
         self.api.set_response("pane.list", {"type": "pane_list", "panes": [{"terminal_id": "term_new", "pane_id": "w2:p4", "label": "team:alpha/reviewer", "agent": "codex"}]})
         self.connect(rows)
+        # one reading is only a candidate; the same value again confirms the restart
+        self.repoll(rows)
         m = member_doc(self.ts, "alpha-reviewer")
         self.assertEqual((m["terminal_id"], m["session"]["value"], m["generation"], m["briefed_at"]), ("term_new", "theirs", 2, None))
         self.assertTrue(any("rebound by label" in line for line in self.d.logged), self.d.logged)
@@ -413,14 +525,31 @@ class HookSlowPathSessionTests(unittest.TestCase):
         doc["members"][0].update({"session": sess("first"), "briefed_at": "2026-09-07T10:00:00Z"})
         store.write_json(self.ts.team.team_json, doc)
         self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", "alpha-reviewer", agent_session=sess("second"))})
-        code, out = self.run_event()
+        # one reading is only a candidate; the same value again confirms the restart
+        self.run_event()
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"]), ("first", 1, "2026-09-07T10:00:00Z"))
+        self.assertEqual(len(jobs(self.ts)), 0)
+        self.run_event()
         m = member_doc(self.ts, "alpha-reviewer")
         self.assertEqual((m["session"]["value"], m["generation"], m["briefed_at"], m["terminal_id"]), ("second", 2, None, "term_r1"))
         self.assertEqual(len(jobs(self.ts)), 1)
         # the same session again is idempotent
-        code, out = self.run_event()
+        self.run_event()
         self.assertEqual(member_doc(self.ts, "alpha-reviewer")["generation"], 2)
         self.assertEqual(len(jobs(self.ts)), 1)
+
+    def test_a_flapping_session_is_never_rebriefed_in_the_hook_path(self):
+        doc = store.read_json(self.ts.team.team_json)
+        doc["members"][0].update({"session": sess("s0"), "briefed_at": "2026-09-07T10:00:00Z"})
+        store.write_json(self.ts.team.team_json, doc)
+        for value in ("s1", "s2", "s3", "s4"):
+            self.api.set_response("agent.get", lambda params, v=value: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", "alpha-reviewer", agent_session=sess(v))})
+            self.run_event()
+        m = member_doc(self.ts, "alpha-reviewer")
+        self.assertEqual((m["session"]["value"], m["generation"]), ("s0", 1))
+        self.assertEqual(m["session_guard"]["value"], "s4")
+        self.assertEqual(len(jobs(self.ts)), 0)
 
     def test_a_first_session_is_adopted_quietly(self):
         self.api.set_response("agent.get", lambda params: {"type": "agent_info", "agent": fake_agent("w2:p1", "term_r1", "codex", "alpha-reviewer", agent_session=sess("first"))})

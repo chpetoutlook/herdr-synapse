@@ -720,6 +720,24 @@ class TaskAndAck(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(err["code"], "ack_from_hook")
 
+    def test_a_human_ack_advances_the_human_reader_the_inbox_reads(self):
+        """The operator's cursor is ``human@<label>``, not a bare ``human`` file.
+
+        The console and ``inbox`` read ``human@human``; ``ack`` advanced
+        ``author.name`` (``human``), so an operator ack could never clear the
+        inbox it was meant to clear. The ack also refused the operator outright.
+        """
+        with TempState() as ts:
+            api = pane_api()
+            run_cli(["--json", "--team", "alpha", "post", "one"], ts.env, api)
+            code, payload, err = json_out(run_cli(["--json", "ack"], ts.env, api))
+            self.assertEqual(code, 0, err)
+            self.assertTrue(ts.team.human_cursor("human").exists(),
+                            "the operator's cursor is the reader the inbox reads")
+            self.assertEqual(store.read_json(ts.team.human_cursor("human")).get("surfaced_by"), "cli")
+            self.assertFalse(ts.team.cursor("human").exists(),
+                             "a plain human cursor is not the reader the inbox uses")
+
 
 class SessionMismatchGuard(unittest.TestCase):
     """RS-08 regression: writes against a team whose socket differs from the resolved one are refused (plan 12)."""
