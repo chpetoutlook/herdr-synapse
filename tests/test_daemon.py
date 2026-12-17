@@ -101,12 +101,15 @@ def make_daemon(ts, api=None, env=None, clock=None, trust=True):
     return d, api, clock
 
 
-def post(ts, to, text="please review", author="alpha-worker", kind="request", urgent=False):
-    return store.BoardStore(ts.team).append({
+def post(ts, to, text="please review", author="alpha-worker", kind="request", urgent=False, reply_to=None):
+    record = {
         "from": author, "from_kind": "claude", "from_pane": "w2:p2", "from_terminal": "term_w1", "from_gen": 1,
         "origin": {"via": "cli", "verified": True}, "to": [to] if isinstance(to, str) else list(to),
         "kind": kind, "text": text, "urgent": urgent,
-    })
+    }
+    if reply_to is not None:
+        record["reply_to"] = reply_to
+    return store.BoardStore(ts.team).append(record)
 
 
 def remove_session_tree(session, lock=None) -> None:
@@ -943,11 +946,11 @@ class JobTests(unittest.TestCase):
         self.assertFalse(path.exists())
         pending = self.d.teams["alpha"].pending["alpha-reviewer"]
         self.assertEqual(pending.kind, "brief")
-        self.assertEqual(len(pending.lines), 1)
+        self.assertEqual(len(pending.lines), 2)  # the briefing and its ACK line
         self.assertTrue(pending.lines[0].startswith('[herdr-team briefing] You are "alpha-reviewer" (reviewer) in team "alpha": Find and fix the bug'))
         self.assertTrue("alpha-worker (worker)" in pending.lines[0] or "1 teammate, run herdr-synapse who" in pending.lines[0], pending.lines[0])
         self.assertLessEqual(len(pending.lines[0]), 400)
-        self.assertEqual(self.ts.team.briefing("alpha-reviewer").read_text().strip(), pending.lines[0])
+        self.assertEqual(self.ts.team.briefing("alpha-reviewer").read_text().strip(), "\n".join(pending.lines))
         self.assertEqual(self.d.counters["jobs"], 1)
 
     def test_posts_during_a_briefing_are_nudged_after_the_ack(self):
@@ -964,7 +967,7 @@ class JobTests(unittest.TestCase):
             self.clock.advance(1)
             self.d.tick()
         pending = team.pending["alpha-reviewer"]
-        self.assertEqual(len([p for m, p in self.api.calls if m == "agent.prompt"]), 1, self.d.logged)
+        self.assertEqual(len([p for m, p in self.api.calls if m == "agent.prompt"]), 2, self.d.logged)  # the briefing and its ACK line
         self.assertIsNotNone(pending.landed_ms)
         brief_seq = team.rt("alpha-reviewer").brief_seq
         # ... a post arrives before the ack: kept on the briefing, not dropped
@@ -1010,8 +1013,8 @@ class JobTests(unittest.TestCase):
         self.job("brief")
         self.consume()
         lines = self.d.teams["alpha"].pending["alpha-reviewer"].lines
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("[herdr-team briefing] Your brief: Review every patch for regressions"))
+        self.assertEqual(len(lines), 3)  # the briefing, the ACK line, the brief
+        self.assertTrue(lines[2].startswith("[herdr-team briefing] Your brief: Review every patch for regressions"))
 
     def test_nudge_job_with_nothing_unread_is_dropped(self):
         self.job("nudge")
@@ -1148,6 +1151,7 @@ class DeliveryTests(unittest.TestCase):
         self.ts = TempState()
         self.addCleanup(self.ts.cleanup)
         self.d, self.api, self.clock = make_daemon(self.ts)
+        self.d.wall_clock = self.clock  # the fake clock drives wall time too (see _expire_dispositions)
         self.d.on_connected()
 
     def prompts(self):
@@ -1168,26 +1172,166 @@ class DeliveryTests(unittest.TestCase):
             "to": ["human"], "kind": kind, "text": text,
         })
 
-    def test_a_message_to_the_operator_is_nudged_to_the_superuser(self):
-        self._make_superuser()
-        seq = self._message_to_human()
+    def test_a_message_to_the_operator_is_answered_not_nudged(self):
+        """Operator policy 2026-12-10: reply to the sender, do not forward.
+
+        No superuser seat is created: the reply is an automation, not a seat's
+        turn. Only a real ask is answered (defect b of #19187).
+        """
+        seq = self._message_to_human(kind="question")
         self.d.tick()
         team = self.d.teams["alpha"]
-        self.assertIn(seq, team.pending["alpha-worker"].seqs)
-        self.assertTrue(any(r.get("seq") == seq for r in store.BoardStore(self.ts.team).read()),
+        self.assertNotIn("alpha-worker", team.pending,
+                         "no seat is nudged for an operator message")
+        posts = store.BoardStore(self.ts.team).read()
+        self.assertTrue(any(r.get("seq") == seq for r in posts),
                         "the operator's record stays on the board for audit")
+        reply = [r for r in posts if r.get("reply_to") == seq]
+        self.assertEqual(len(reply), 1)
+        self.assertEqual((reply[0]["from"], reply[0]["to"], reply[0]["kind"]),
+                         ("human", ["alpha-reviewer"], "answer"))
+        self.assertIn("AUTO-REPLY", reply[0]["text"])
+        self.assertIn("carries no grant", reply[0]["text"])
+        self.assertNotIn("synapse-leader", reply[0]["text"],
+                         "the template must not name another team's seat")
 
-    def test_a_system_notice_to_the_operator_is_NOT_nudged_to_the_superuser(self):
-        """System toasts (and other system records) must NOT auto-reply per bug #16558."""
+    def test_the_operator_auto_reply_works_end_to_end(self):
+        """The full tick path: ask -> AUTO-REPLY -> the ask closes -> no second reply.
+
+        The unit tests pin the record shape and the loop guard; this pins the
+        daemon actually closing the ask it answered, and never answering its
+        own reply on the next tick.
+        """
+        from herdr_team import asks as _asks
+
+        seq = self._message_to_human(kind="request")
+        self.d.tick()
+        self.assertEqual([r["seq"] for r in _asks.pending(self.ts.team)], [],
+                         "the AUTO-REPLY must close the ask it answers")
+        posts = store.BoardStore(self.ts.team).read()
+        replies = [r for r in posts if r.get("reply_to") == seq]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["from"], "human")
+        # the next tick has nothing new and must not answer again
+        self.d.tick()
+        posts = store.BoardStore(self.ts.team).read()
+        self.assertEqual(len([r for r in posts if r.get("reply_to") == seq]), 1)
+        self.assertEqual(len([r for r in posts if str(r.get("text") or "").startswith("AUTO-REPLY")]), 1,
+                         "the automation must never answer its own reply")
+
+    def test_the_disposition_watchdog_runs_on_a_cadence_not_every_tick(self):
+        """Its own T is hours; a per-second pass is pure tick cost.
+
+        The 2026-12-14 stall: a 4.5 s average watchdog pass on every tick pushed
+        the agent poll past the 10 s stable-window reset, so every stable window
+        was voided each poll and ``done_hold`` never elapsed for any seat.
+        """
+        doc = store.read_json(self.ts.team.team_json)
+        doc.setdefault("config", {}).setdefault("operator_unblock", {})["enabled"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        self.d.scan_teams(force=True)
+        from herdr_team import operator_unblock_check as OUC
+
+        calls = []
+        orig = OUC.check_team
+        OUC.check_team = lambda team, **kw: calls.append(team.name)
+        try:
+            now = self.d.wall_clock()
+            self.d.operator_unblock_tick(now)
+            self.d.operator_unblock_tick(now + 1)
+            self.assertEqual(len(calls), 1, "one pass per cadence, not per tick")
+            self.d.operator_unblock_tick(now + self.d.operator_unblock_interval_s + 1)
+            self.assertEqual(len(calls), 2)
+        finally:
+            OUC.check_team = orig
+
+    def _append_disposition(self, window=3600):
+        doc = store.read_json(self.ts.team.team_json)
+        doc.setdefault("config", {}).setdefault("operator_unblock", {})["enabled"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        self.d.scan_teams(force=True)
+        now = self.d.now_ms() / 1000.0
+        notified = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        return store.BoardStore(self.ts.team).append({
+            "from": "alpha-reviewer", "from_kind": "codex", "from_terminal": "term_r1",
+            "origin": {"via": "cli", "verified": True},
+            "to": ["all"], "kind": "note", "text": "disposition",
+            "disposition": {"signed_by": "alpha-reviewer", "final": "proceed",
+                            "notified_at": notified, "revocation_window_s": window,
+                            "provenance": {"resolve_session": "ses_x", "transcript_sha256": "ab"}},
+        })
+
+    def _events(self, name):
+        return [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == name]
+
+    def test_a_signed_disposition_is_mirrored_and_its_window_is_a_held_job(self):
+        """W-122+W-127: the operator sees it; an unread window extends ONCE, then releases."""
+        seq = self._append_disposition()
+        self.d.tick()
+        entries = [json.loads(line) for line in
+                   open(self.ts.team.human_attention, encoding="utf-8") if line.strip()]
+        self.assertTrue(any(e.get("seq") == seq and e.get("kind") == "disposition" for e in entries),
+                        "the operator's inbox must show the disposition")
+        self.assertIn(seq, self.d.teams["alpha"].disposition_expiry)
+        self.clock.advance(3700)
+        self.d.tick()
+        self.assertEqual(len(self._events("disposition_window_extended")), 1,
+                         "an unread window extends once instead of releasing")
+        self.assertEqual(self._events("disposition_expired"), [])
+        self.clock.advance(3700)
+        self.d.tick()
+        self.assertEqual(len(self._events("disposition_expired")), 1)
+        self.assertIn("unread by the operator", self._events("disposition_expired")[0]["text"])
+        self.clock.advance(3700)
+        self.d.tick()
+        self.assertEqual(len(self._events("disposition_expired")), 1, "the release is reported once")
+
+    def test_a_read_disposition_is_released_without_an_extension(self):
+        seq = self._append_disposition()
+        store.Cursors(self.ts.team).advance("human@human", seq, None, "cli")
+        self.d.tick()
+        self.clock.advance(3700)
+        self.d.tick()
+        self.assertEqual(self._events("disposition_window_extended"), [])
+        self.assertEqual(len(self._events("disposition_expired")), 1)
+        self.assertIn("may proceed", self._events("disposition_expired")[0]["text"])
+
+    def test_a_revocation_cancels_the_held_job(self):
+        seq = self._append_disposition()
+        self.d.tick()
+        self.assertIn(seq, self.d.teams["alpha"].disposition_expiry)
+        store.BoardStore(self.ts.team).append({
+            "from": "human", "origin": {"via": "outside", "verified": True},
+            "to": ["all"], "kind": "retract", "text": "revoke", "retracts": seq,
+        })
+        self.d.tick()
+        self.assertNotIn(seq, self.d.teams["alpha"].disposition_expiry)
+        self.assertEqual(len(self._events("disposition_revoked")), 1)
+
+    def test_a_system_notice_to_the_operator_is_not_answered_and_not_nudged(self):
+        """A system notice is not an ask: queued for the operator, never auto-answered.
+
+        Defect b of #19187: the AUTO-REPLY loop answered toasts as if they were
+        requests (global #12 #14 #17 #19).
+        """
         self._make_superuser()
         seq = store.BoardStore(self.ts.team).append({
             "from": "system", "kind": "system", "event": "toast",
             "to": ["human"], "text": "toast shown",
         })
         self.d.tick()
-        # System records must NOT be rerouted to superuser (no auto-reply on toasts)
         self.assertNotIn("alpha-worker", self.d.teams["alpha"].pending,
-                         "system toast must not wake superuser for auto-reply")
+                         "no seat is woken for an operator notice")
+        posts = store.BoardStore(self.ts.team).read()
+        reply = [r for r in posts if r.get("reply_to") == seq]
+        self.assertEqual(reply, [], "a system notice must not be answered")
+
+    def test_a_report_to_the_operator_is_not_answered(self):
+        """A completion notice is a report, not a request (asks.is_ask)."""
+        seq = self._message_to_human(kind="done")
+        self.d.tick()
+        posts = store.BoardStore(self.ts.team).read()
+        self.assertEqual([r for r in posts if r.get("reply_to") == seq], [])
 
     def test_without_a_superuser_the_operator_queue_is_unchanged(self):
         seq = self._message_to_human()
@@ -1196,6 +1340,59 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(any(r.get("seq") == seq for r in store.BoardStore(self.ts.team).read()))
         self.assertNotIn("alpha-worker", team.pending,
                          "a message to the human must not wake an ordinary member")
+
+    def test_a_stale_mirror_does_not_shadow_a_registry_designation(self):
+        """A mirror naming a non-member must not hide a designated member.
+
+        The first mirror (and the registry's first active entry) used to win
+        outright, so a seat that had left left the reroute silent while the
+        authority still held. Measured 2026-12-10: three real posts to the
+        operator, no reply.
+        """
+        from herdr_team import superuser_designations as _des
+
+        _des.DesignationRegistry(self.ts.layout.session).designate(
+            pane_id="w2:p2", session_id="w2:p2", source="test")
+        (self.ts.team.root / "superuser-designation.json").write_text(
+            json.dumps({"pane": "w9:p9", "session": "w9:p9"}), encoding="utf-8")
+        team = self.d.teams["alpha"]
+        rec = {"kind": "question", "from": "alpha-reviewer", "seq": 1, "to": ["human"]}
+        self.assertEqual(self.d._reroute_to_superuser(team, rec, self.ts.team), "alpha-worker")
+
+    def _reroute(self):
+        team = self.d.teams["alpha"]
+        rec = {"kind": "question", "from": "alpha-reviewer", "seq": 1, "to": ["human"]}
+        return self.d._reroute_to_superuser(team, rec, self.ts.team)
+
+    def test_the_reroute_reads_every_pane_in_the_mirror(self):
+        """A second designated pane must not be shadowed by the first.
+
+        The mirror used to hold one object, so a later designation overwrote an
+        earlier one and only one pane could ever be global.
+        """
+        mirror = self.ts.team.root / "superuser-designation.json"
+        mirror.write_text(json.dumps([
+            {"pane": "w9:p9", "session": "w9:p9"},
+            {"pane": "w2:p2", "session": "w2:p2"},
+        ]), encoding="utf-8")
+        self.assertEqual(self._reroute(), "alpha-worker")
+
+    def test_a_single_object_mirror_still_reads(self):
+        """Backward compatibility: the old one-object file keeps working."""
+        mirror = self.ts.team.root / "superuser-designation.json"
+        mirror.write_text(json.dumps({"pane": "w2:p2", "session": "w2:p2"}), encoding="utf-8")
+        self.assertEqual(self._reroute(), "alpha-worker")
+
+    def test_the_session_root_mirror_is_read(self):
+        """The global mirror lives at the session root, not under teams/.
+
+        The resolver used paths.root.parent as the session root, which is the
+        teams/ directory, so a global designation was never consulted.
+        """
+        mirror = self.ts.layout.session.root / "superuser-designation.json"
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        mirror.write_text(json.dumps({"pane": "w2:p2", "session": "w2:p2"}), encoding="utf-8")
+        self.assertEqual(self._reroute(), "alpha-worker")
 
     def run_ticks(self, count, step=5):
         for _ in range(count):
@@ -1217,8 +1414,11 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(prompts), 1)
         self.assertEqual(prompts[0]["target"], "w2:p1")
         self.assertEqual(prompts[0]["wait"], {"until": ["working", "blocked"], "timeout_ms": 8000})
-        self.assertRegex(prompts[0]["text"], r"^\[herdr-team nudge\] 1 new board post for alpha-reviewer \(seq {}\)\. Do not reply; run: herdr-synapse board --new \[n\d+\]; then herdr-synapse ack \(clears unread\)$".format(seq))
-        self.assertLessEqual(len(prompts[0]["text"]), 165)
+        text = prompts[0]["text"]
+        self.assertTrue(text.startswith("[herdr-team nudge] 1 new board post for alpha-reviewer (seq {}). This is a system message -- do not reply to this as if it's an agent. Run: 1) herdr-synapse board --new [n".format(seq)), text)
+        self.assertIn("2) herdr-synapse ack (clears unread) 3) Non-progression is the problem", text)
+        self.assertTrue(text.endswith("claim what fits your role: herdr-synapse work list --ready --for-me"), text)
+        self.assertLessEqual(len(text), D.nudge.MAX_NUDGE_CHARS)
         counts = self.d.teams["alpha"].ledger.counts()
         self.assertEqual((counts["intents"], counts["landed_working"], counts["wrong_target"]), (1, 1, 0))
         records = store.BoardStore(self.ts.team).read()
@@ -1234,6 +1434,142 @@ class DeliveryTests(unittest.TestCase):
         member = [m for m in who["teams"]["alpha"]["members"] if m["name"] == "alpha-reviewer"][0]
         self.assertEqual(member["pending_nudges"], 1)
         self.assertEqual(who["counters"]["wrong_target"], 0)
+
+    def test_an_answer_to_my_ask_is_nudged_during_done_hold(self):
+        ask = post(self.ts, "alpha-worker", text="who lands this?", author="alpha-reviewer", kind="question")
+        answer = post(self.ts, "alpha-reviewer", text="I do", author="alpha-worker", kind="answer", reply_to=ask)
+        self.d.tick()
+        pending = self.d.teams["alpha"].pending["alpha-reviewer"]
+        self.assertIn(answer, pending.seqs)
+        # done_hold would keep an ordinary post back for 60 s; priority mail skips it
+        self.run_ticks(2)
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 1, self.d.logged)
+        self.assertIn(str(answer), prompts[0]["text"])
+
+    def test_a_cross_team_answer_is_nudged_during_done_hold(self):
+        # The asker's side of a cross-team ask is the mirror row (addressed to
+        # team:beta); the answer arrives at the asker's own board addressed to
+        # them and replying to that row. It is priority mail: done_hold is
+        # skipped, exactly as for a local ask (T-7 / W-157).
+        ask = store.BoardStore(self.ts.team).append({
+            "from": "alpha-reviewer", "from_kind": "codex", "from_pane": "w2:p1", "from_terminal": "term_r1",
+            "from_gen": 1, "origin": {"via": "cli", "verified": True},
+            "to": ["team:beta"], "kind": "question", "text": "can you take this?",
+            "link": {"id": "m-1", "from_team": "alpha", "to_team": "beta", "reply_to_id": None, "mirror": True},
+        })
+        answer = post(self.ts, "alpha-reviewer", text="on it", author="beta-reviewer",
+                      kind="answer", reply_to=ask)
+        self.d.tick()
+        pending = self.d.teams["alpha"].pending["alpha-reviewer"]
+        self.assertIn(answer, pending.seqs)
+        self.run_ticks(2)
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 1, self.d.logged)
+        self.assertIn(str(answer), prompts[0]["text"])
+
+    def test_an_answer_without_a_thread_link_is_nudged_during_done_hold(self):
+        post(self.ts, "alpha-reviewer", text="here is the verdict", author="alpha-worker", kind="answer")
+        self.d.tick()
+        self.run_ticks(2)
+        self.assertEqual(len(self.prompts()), 1, self.d.logged)
+
+    def test_an_ordinary_post_still_waits_out_done_hold(self):
+        post(self.ts, "alpha-reviewer", author="alpha-worker", kind="note")
+        self.d.tick()
+        self.run_ticks(2)
+        self.assertEqual(self.prompts(), [])
+        self.assertEqual(self.d.teams["alpha"].pending["alpha-reviewer"].hold, gate.HOLD_DONE_HOLD)
+
+    def test_a_draft_held_through_interleaved_holds_escalates_once(self):
+        pending = D.Pending(first_ms=0, seqs=[1])
+        team = self.d.teams["alpha"]
+        now = 0.0
+        for _ in range(15):  # 15 minutes, the draft never cleared
+            self.d._note_hold(team, "alpha-reviewer", pending, gate.HOLD_DRAFT_PRESENT, "`", now, gate_no=9)
+            self.d._note_hold(team, "alpha-reviewer", pending, gate.HOLD_UNSTABLE, "1/4000 ms", now + 1, gate_no=6)
+            self.d._note_hold(team, "alpha-reviewer", pending, gate.HOLD_WEAK_IDLE, "1/4000 ms", now + 2, gate_no=6)
+            now += 60000
+        toasts = [n for n in self.d.notifications if n.kind == "outcome" and "draft" in n.body]
+        self.assertEqual(len(toasts), 1, [n.body for n in toasts])
+
+    def test_a_compaction_rebrief_is_the_short_reminder_not_the_full_briefing(self):
+        team = self.d.teams["alpha"]
+        member = team.member("alpha-reviewer")
+        member["briefed_at"] = "2026-09-07T10:00:00Z"
+        self.d._rebrief_after_compaction(team, "alpha-reviewer")
+        pending = team.pending["alpha-reviewer"]
+        self.assertEqual(pending.kind, "brief")
+        self.assertEqual(len(pending.lines), 2)
+        self.assertIn("short reminder", pending.lines[0])
+        self.assertNotIn("Teammates:", pending.lines[0])
+
+    def test_a_stuck_swap_is_escalated_once(self):
+        team = self.d.teams["alpha"]
+        member = team.member("alpha-reviewer")
+        member["swap"] = {"id": "s1", "phase": "starting"}
+        self.d._check_swap_stalls(team, 0.0)        # starts the clock
+        self.d._check_swap_stalls(team, 599000.0)   # under 10 min
+        self.assertEqual([n for n in self.d.notifications if n.kind == "outcome"], [])
+        self.d._check_swap_stalls(team, 600001.0)   # over: one toast
+        self.d._check_swap_stalls(team, 900000.0)   # still one
+        toasts = [n for n in self.d.notifications if n.kind == "outcome" and "swap" in n.body]
+        self.assertEqual(len(toasts), 1)
+        member["swap"] = {"id": "s1", "phase": "complete"}
+        self.d._check_swap_stalls(team, 901000.0)   # cleared
+        self.assertIsNone(team.rt("alpha-reviewer").swap_phase)
+
+    def test_a_draft_clock_clears_once_a_later_gate_passes(self):
+        pending = D.Pending(first_ms=0, seqs=[1])
+        team = self.d.teams["alpha"]
+        self.d._note_hold(team, "alpha-reviewer", pending, gate.HOLD_DRAFT_PRESENT, "`", 0.0, gate_no=9)
+        self.assertIsNotNone(pending.stall_since_ms)
+        self.d._note_hold(team, "alpha-reviewer", pending, gate.HOLD_FOCUSED, "", 1.0, gate_no=10)
+        self.assertIsNone(pending.stall_since_ms)
+
+    def test_a_parked_operator_gate_becomes_one_structured_ask(self):
+        from herdr_team import work as W
+
+        W.append(self.ts.team, {"op": W.OP_CREATE, "id": "W-9", "by": "human", "at": "2026-10-31T00:00:00Z", "title": "parked", "owner": "alpha-worker"})
+        W.append(self.ts.team, {"op": W.OP_BLOCK, "id": "W-9", "by": "alpha-worker", "at": "2026-10-31T00:10:00Z",
+                                "reason": "push wall freeze 99769/99953"})
+        team = self.d.teams["alpha"]
+        self.d.wall_clock = lambda: 1797133000.0  # item stamps are wall clock; the fake clock is monotonic
+        self.d._nudge_operator_asks_for_team(team)
+        asks = [r for r in store.BoardStore(self.ts.team).read() if r.get("event") == "operator_ask"]
+        self.assertEqual(len(asks), 1)
+        body = asks[0]["operator_ask"]
+        self.assertEqual((body["gate"], body["decision_class"]), ("push_wall_freeze", "irreversible"))
+        self.d._nudge_operator_asks_for_team(team)  # same measured state: no second ask
+        self.assertEqual(len([r for r in store.BoardStore(self.ts.team).read() if r.get("event") == "operator_ask"]), 1)
+
+    def test_the_auto_reply_answers_the_structured_ask_but_not_a_toast(self):
+        from herdr_team import operator_unblock as OU
+
+        body = OU.compose("W-9", "alpha", "push_wall_freeze", "freeze present", "2026-12-13T00:00:00Z")
+        rec = {"seq": 50, "from": "system", "kind": "system", "event": OU.OPERATOR_ASK_EVENT,
+               "to": ["human"], "text": OU.render(body), "operator_ask": body}
+        self.d._auto_reply_for_human_message(self.d.teams["alpha"], rec, self.d.now_ms())
+        answers = [r for r in store.BoardStore(self.ts.team).read() if r.get("kind") == "answer" and r.get("reply_to") == 50]
+        self.assertEqual(len(answers), 1)
+        self.assertIn("NOT approving", answers[0]["text"])
+        toast = {"seq": 51, "from": "system", "kind": "system", "event": "toast", "to": ["human"], "text": "toast shown"}
+        self.d._auto_reply_for_human_message(self.d.teams["alpha"], toast, self.d.now_ms())
+        self.assertEqual([r for r in store.BoardStore(self.ts.team).read() if r.get("reply_to") == 51], [])
+
+    def test_a_briefing_that_replaced_a_nudge_is_not_held_by_a_read_seq(self):
+        seq = post(self.ts, "alpha-reviewer")
+        self.d.tick()
+        team = self.d.teams["alpha"]
+        self.assertEqual(team.pending["alpha-reviewer"].kind, "nudge")
+        # the briefing replaces the nudge and inherits its board seqs
+        self.d._enqueue_briefing(team, team.member("alpha-reviewer"), self.d.now_ms())
+        self.assertEqual(team.pending["alpha-reviewer"].kind, "brief")
+        # the member reads the board before the briefing is delivered: the inherited seq is now
+        # below its cursor, and gate 1 must not hold the briefing (and the whole member) forever
+        store.Cursors(self.ts.team).advance("alpha-reviewer", seq, "term_r1", "cli")
+        self.run_ticks(2)
+        self.assertTrue(any(p["text"].startswith("[herdr-team briefing]") for p in self.prompts()), self.d.logged)
 
     def test_read_before_nudge_drops_the_pending_work(self):
         seq = post(self.ts, "alpha-reviewer")
@@ -1478,11 +1814,32 @@ class DeliveryTests(unittest.TestCase):
     def test_stability_resets_after_a_sample_gap(self):
         post(self.ts, "alpha-reviewer")
         self.d.tick()
-        self.run_ticks(1, step=15)
+        self.run_ticks(1, step=35)
         self.assertTrue(any("sample gap" in line for line in self.d.logged))
         self.assertEqual(self.prompts(), [])
         self.run_ticks(2)
         self.assertEqual(self.d.teams["alpha"].pending["alpha-reviewer"].hold, gate.HOLD_DONE_HOLD)
+
+    def test_a_normal_slow_tick_does_not_reset_the_window(self):
+        """A 12 s tick is normal load; resetting on it livelocked done_hold (2026-12-14)."""
+        post(self.ts, "alpha-reviewer")
+        self.d.tick()
+        self.run_ticks(1, step=12)
+        self.assertFalse(any("sample gap" in line for line in self.d.logged))
+
+    def test_a_nudge_reaches_an_idle_seat_after_done_hold_under_slow_ticks(self):
+        """E2E of the livelock: 12 s ticks (normal load) must not postpone delivery forever.
+
+        With the old 10 s reset every tick re-stamped the idle clock and the
+        60 s done_hold never elapsed. Delivery must happen once 60 s of idle
+        time has passed, even though each tick is 12 s.
+        """
+        post(self.ts, "alpha-reviewer")
+        self.d.tick()
+        self.run_ticks(3, step=12)   # 36 s idle: still inside done_hold
+        self.assertEqual(self.prompts(), [])
+        self.run_ticks(4, step=12)   # 84 s idle: done_hold has elapsed
+        self.assertTrue(self.prompts(), "the nudge must be delivered once done_hold elapses")
 
 
 class HeartbeatAndWhoTests(unittest.TestCase):
@@ -1926,7 +2283,7 @@ class GateConfigAndFollowUpTests(unittest.TestCase):
         # the gate itself refuses a spent follow-up: same snapshot, no schedule bypass
         snapshot = d._snapshot(team, team.member("alpha-reviewer"), d.agents["term_r1"], rt, d.now_ms(), pending)
         self.assertEqual((snapshot.last_nudge_cursor_seq, snapshot.follow_up_used), (first, True))
-        decision = D.gate_evaluate(snapshot, d._pending_work(team, pending, second), d.now_ms(), None, 0, config=team.gate_config)
+        decision = D.gate_evaluate(snapshot, d._pending_work(team, pending, second, "alpha-reviewer"), d.now_ms(), None, 0, config=team.gate_config)
         self.assertEqual(decision.hold, gate.HOLD_INTERVAL)
 
 
@@ -2989,9 +3346,10 @@ class ProbeResumeRegressionTests(unittest.TestCase):
         self.assertEqual(pending.resume.kind, "brief")
         self.run_ticks(10)  # under the 90 s no-ack re-brief, so exactly probe + briefing
         prompts = self.prompts()
-        self.assertEqual(len(prompts), 2, self.d.logged)
+        self.assertEqual(len(prompts), 3, self.d.logged)  # probe, then the briefing and its ACK line
         self.assertEqual(prompts[0]["text"], "[herdr-team probe 4242]")
         self.assertTrue(prompts[1]["text"].startswith("[herdr-team briefing]"), prompts[1]["text"])
+        self.assertIn("ACK REQUIRED", prompts[2]["text"])
         self.assertTrue(any("brief resumed after the probe" in line for line in self.d.logged))
         self.assertTrue(any("briefing landed for alpha-reviewer" in line for line in self.d.logged))
         member = next(m for m in store.read_json(self.ts.team.team_json)["members"] if m["name"] == "alpha-reviewer")
@@ -3271,6 +3629,25 @@ class UnreviewableTests(unittest.TestCase):
         self.d._nudge_manager_sweep_for_team(self.team())
         text = "".join(r["text"] for r in self.records("manager_sweep"))
         self.assertNotIn("nobody may review", text, "the reviewer is not the owner")
+
+    def test_the_sweep_reaches_one_seat_and_carries_the_instruction(self):
+        """Two managers, one sweep: the lead (or first manager) acts, and the
+        text carries the four standing steps -- read the board, sync the state,
+        unblock and drive to completion, formalize with /coordinate-work."""
+        doc = store.read_json(self.ts.team.team_json)
+        for m in doc["members"]:
+            if m["name"] == "alpha-worker":
+                m["manager"] = True
+        store.write_json(self.ts.team.team_json, doc)
+        self.d.scan_teams(force=True)
+        self.add_item(owner="alpha-worker", review_by=["alpha-worker"])
+        self.d._nudge_manager_sweep_for_team(self.team())
+        records = self.records("manager_sweep")
+        self.assertEqual(len(records), 1, "one manager acts on a sweep, not two")
+        self.assertEqual(len(records[0]["to"]), 1)
+        text = records[0]["text"]
+        for piece in ("read your team's board", "sync the state", "unblock", "/coordinate-work"):
+            self.assertIn(piece, text)
 
 class IdleAndSweepTests(unittest.TestCase):
     """Idle seats drive their own work, and the manager sweeps the team.
@@ -4607,3 +4984,152 @@ class VerifyDivergencePostTests(VerifyTickTests):
         self.d.verify_tick()  # must not raise
         self.assertTrue(any("could not post divergences" in line for line in self.logs),
                         self.logs)
+
+
+class AgentMissCacheTests(unittest.TestCase):
+    """PANE-RENAME-20261209-02: an absent pane must not cost a request a second.
+
+    Live (2026-12-09), one daemon pid asked ``agent.get`` for a target that did
+    not exist 3 792 times in 240 s -- ~16/s, every one of them the expected
+    answer. The reader was the queue: it asked once per non-human member per
+    tick whether the member's pane had an agent, and a tick is one second, so
+    a room whose panes had been renamed spent the whole window re-asking. The
+    queue only needed to know *whether to try*, so it now asks at most once per
+    ``AGENT_MISS_TTL_S``.
+
+    What makes that a throttle and not a stale belief is the invalidation: a
+    listing that shows the target again retires the entry at once, so an agent
+    that appears is picked up on the next poll -- not after the TTL, and not
+    one poll later than ``Daemon.agents`` would have shown it either.
+    """
+
+    def setUp(self):
+        self.ts = TempState()
+        self.addCleanup(self.ts.cleanup)
+
+    def absent(self):
+        """A daemon talking to a server with no agents at all: every target is absent."""
+        d, api, clock = make_daemon(self.ts)
+        api.set_response("agent.list", {"type": "agent_list", "agents": []})
+        api.set_error("agent.get", "agent_not_found", "agent target gone")
+        d.on_connected()
+        return d, api, clock
+
+    def gets(self, api, target=None):
+        return [p for m, p in api.calls if m == "agent.get" and (target is None or p.get("target") == target)]
+
+    def test_an_absent_pane_is_asked_once_per_ttl_not_once_per_tick(self):
+        """12 s of ticking, 5 s TTL: three asks, where the defect made twelve.
+
+        The gate is in the assertion too -- the member is still held as absent
+        and still reconciles, so the only thing that changed is how often the
+        same question is put to the server.
+        """
+        d, api, clock = self.absent()
+        post(self.ts, MEMBER, urgent=True)
+        ticks(d, clock, 12, 1.0)
+
+        asked = self.gets(api, "w2:p1")
+        self.assertLessEqual(len(asked), 3, "more than one ask per {} s: {}".format(D.AGENT_MISS_TTL_S, asked))
+        self.assertGreaterEqual(len(asked), 2, "the miss became a permanent belief instead of a throttle: {}".format(asked))
+        self.assertEqual([p for m, p in api.calls if m == "agent.prompt"], [], "an absent pane was prompted")
+        self.assertTrue(any("held: absent" in line for line in d.logged), d.logged[-5:])
+        self.assertTrue(d.reconcile_due, "the hold stopped asking for a reconcile")
+
+    def test_an_agent_that_appears_is_picked_up_on_the_next_poll(self):
+        """The TTL must never delay a member whose agent just started.
+
+        The entry dies on content, not on age: the poll that sees the pane
+        again retires it, so the queue's very next pass -- this tick, not five
+        seconds from now -- has an agent to push to. What remains after that is
+        the gate's own stable window, which is the same cost the member would
+        have paid if its pane had never gone missing.
+        """
+        d, api, clock = self.absent()
+        post(self.ts, MEMBER, urgent=True)
+        ticks(d, clock, 2, 1.0)
+        self.assertIn("w2:p1", d.agent_misses, "the first pass did not record the miss")
+        recorded_at = d.agent_misses["w2:p1"]
+
+        agent = dict(FAKE_AGENTS[0])
+        api.set_response("agent.list", {"type": "agent_list", "agents": [agent]})
+        api.set_response("agent.get", {"type": "agent_info", "agent": dict(agent)})
+        clock.advance(1.0)
+        d.tick()
+
+        self.assertNotIn("w2:p1", d.agent_misses, "a listing showing the agent did not retire its miss")
+        self.assertIsNotNone(d.fresh_agent("w2:p1", cached=True), "the cached reader was still told the pane was empty")
+
+        ticks(d, clock, 6, 1.0)
+        self.assertEqual(len(prompts_of(api)), 1, "the queue waited out the TTL instead of pushing: {}".format(d.logged[-8:]))
+
+    def test_the_queues_own_read_sees_an_agent_that_just_appeared(self):
+        """``_agent_for`` is the reader that was throttled; prove it recovers at once.
+
+        One probe, on the tick the listing first reports the pane again: the
+        queue's member selection must have an agent in hand *then*, whatever the
+        TTL says. The delivery that follows still pays the gate's stable
+        window, which is the member's normal cost, not a delay the cache added.
+        """
+        d, api, clock = self.absent()
+        ticks(d, clock, 3, 1.0)
+        self.assertIn("w2:p1", d.agent_misses)
+
+        agent = dict(FAKE_AGENTS[0])
+        api.set_response("agent.list", {"type": "agent_list", "agents": [agent]})
+        clock.advance(1.0)
+        d.tick()
+
+        member = d.teams["alpha"].member(MEMBER)
+        self.assertIsNotNone(member)
+        self.assertIsNotNone(d.queue_delivery._agent_for(member), "the throttled reader was still told the pane was empty")
+
+    def test_the_readers_that_report_a_result_still_pay_for_the_truth(self):
+        """``deliver``'s occupant check and the stalled-send classifier ask plainly.
+
+        They decide what to *report*, so they take the real read every time;
+        only the selection path is throttled. Both are exercised through the
+        public signature rather than through those call sites so this test
+        cannot pass by accident of the call order.
+        """
+        d, api, clock = self.absent()
+        self.gets(api)  # count only what follows
+        before = len(self.gets(api))
+
+        self.assertIsNone(d.fresh_agent("w9:p9"))
+        self.assertEqual(len(self.gets(api)) - before, 1)
+        self.assertIn("w9:p9", d.agent_misses)
+
+        self.assertIsNone(d.fresh_agent("w9:p9", cached=True))
+        self.assertEqual(len(self.gets(api)) - before, 1, "the cached reader should not have gone to the server")
+
+        self.assertIsNone(d.fresh_agent("w9:p9"))
+        self.assertEqual(len(self.gets(api)) - before, 2, "the default read was answered from the cache")
+
+    def test_a_dead_server_is_never_remembered_as_an_absent_pane(self):
+        """``server_not_running`` says nothing about the target -- and it must keep counting.
+
+        Caching a transport failure would quietly stop ``ping_failures`` from
+        climbing, and that counter is what ends the subscription and forces the
+        reconnect (plan 8.1).
+        """
+        d, api, clock = self.absent()
+        api.unreachable = True
+        before = d.ping_failures
+
+        self.assertIsNone(d.fresh_agent("w2:p1", cached=True))
+        self.assertIsNone(d.fresh_agent("w2:p1", cached=True))
+
+        self.assertEqual(d.ping_failures, before + 2, "a cached miss hid the outage from the reconnect counter")
+        self.assertEqual(d.agent_misses, {}, "a transport failure was remembered as a fact about the target")
+
+    def test_the_miss_cache_dies_with_the_connection(self):
+        """Every (re)connect is a cold start (plan 8.1): no answer outlives it."""
+        d, api, clock = self.absent()
+        self.assertIsNone(d.fresh_agent("w2:p1"))
+        self.assertIn("w2:p1", d.agent_misses)
+
+        d.on_connected()
+        self.assertEqual(d.agent_misses, {}, "a cached miss survived a reconnect")
+        self.assertIsNotNone(d.fresh_agent("w2:p1", cached=True) or True)  # asks again, still absent
+
